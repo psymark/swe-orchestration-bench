@@ -1,0 +1,500 @@
+# swe-orchestration-bench: design (draft v0)
+
+**Purpose:** decide whether to adopt an orchestration workflow based on evidence, not intuition. For a fixed set of coding tasks, the bench answers: does workflow X produce correct code more often than the baseline, and what does it cost in tokens and time?
+
+**Who it's for:** anyone with an orchestration skill, prompt or agent workflow they want to measure. The README's first section is *"Benchmark your own workflow"*: point an arm file at your skills, run the starter suite against the built-in baselines, and read the report (§12). Our own skills are just the first arms that go through the same path.
+
+**Questions the first version must answer (for our own workflows):**
+
+1. Does `implementation-super-team` beat a single agent on task success? On which task sizes?
+2. Does a skill earn its keep over simply telling Claude to orchestrate freely with subagents? And does a reduced super team do as well as the full one for less?
+3. What does each workflow cost in Claude tokens, Codex tokens and wall-clock time?
+4. For `implementation-super-team-codex`: does handing work to Codex keep success while cutting Claude tokens? How much orchestrator effort goes into managing Codex workers (re-briefing, fix loops, taking work back)?
+
+We borrow ideas and file formats from well-known benchmarks (SWE-bench's hidden `FAIL_TO_PASS` and `PASS_TO_PASS` tests, Terminal-Bench's task directory with a Dockerfile, tests and an oracle solution). We don't run their code. The harness is our own: a small Python program that drives the Docker CLI, with no third-party benchmark framework.
+
+---
+
+## 1. Vocabulary
+
+| Term | Meaning |
+|---|---|
+| **Task** | A frozen repo snapshot, a spec (what the agent sees), hidden tests, a reference solution and metadata (tier, budgets). |
+| **Arm** | One workflow configuration under test: which CLI, versions, models, effort, installed skills and prompt template. |
+| **Trial** | One run of one arm on one task (one repetition). |
+| **Grade** | The result of running the hidden tests against a trial's final diff, in a separate clean container. |
+| **Suite** | A list of tasks, split into a **dev** set (look at failures, tune skills) and a **holdout** set (only for adoption decisions). |
+
+## 2. Arms
+
+An arm is one YAML file. It names an agent **runner**, the models and effort, what goes into the trial's fresh config directory (skills, plugins, `CLAUDE.md` or `AGENTS.md`, MCP config) and the invocation line. Three runners cover most workflows:
+
+- `claude-code`: `claude -p`, headless.
+- `codex`: `codex exec`, headless.
+- `command`: any CLI. It receives the prompt on stdin and the repo path as its working directory. This is the escape hatch for orchestrators that aren't Claude Code or Codex.
+
+### Built-in baselines (shipped with the repo)
+
+These give every user something to compare against.
+
+| Arm | What runs | Why it's there |
+|---|---|---|
+| `solo-claude` | Claude Code, no skills, plain task prompt | Floor. Every workflow must beat this to justify itself. |
+| `claude-autonomous` | Claude Code, no skills, but the prompt explicitly encourages orchestration: *"Feel free to spin up subagents for building, validation and review, and to use them to manage your context. Don't be shy about delegating."* | **The bar a skill has to clear.** If a skill can't beat "just tell Claude to orchestrate", the skill isn't adding anything. |
+| `solo-codex` | `codex exec` alone (for example `gpt-6.2-sol`, `high`) | Control for any Codex-based workflow. If Codex alone does as well for less, the orchestration layer adds nothing. |
+
+### Our first workflows under test
+
+| Arm | What runs | Status |
+|---|---|---|
+| `super-team` | Claude + `implementation-super-team` (Claude subagents) | Exists. |
+| `super-team-lite` | Claude + a reduced super team skill: lanes, verification and integration, with lighter or no specialist review and checkpointing. | **To write.** Measured against both `super-team` (is the extra ceremony worth it?) and `claude-autonomous` (is any structure worth it?). |
+| `super-team-codex` | Claude orchestrator + `implementation-super-team-codex` + `codex-delegate` (Codex workers) | Exists. |
+
+All arms get **the same spec text** and the same non-interactive preamble. The only differences are the arm's invocation line and whatever it installs. Shared preamble, roughly:
+
+> No human is available during this run. Don't ask questions; make reasonable decisions and record your assumptions in your final message. Stop when the spec is implemented and your checks pass.
+
+Interactive tools such as `AskUserQuestion` are disabled for every arm. The super team skill says to "surface the trade-off" on unresolved choices, and in a headless run that has to turn into a recorded assumption, not a hang.
+
+Later arms are cheap to add once the harness exists: ablations (different worker effort, worker model), `codex-delegate` without super team, and every new version of a skill.
+
+## 3. Tasks
+
+### 3.1 What makes a good orchestration task
+
+- **Big enough to decompose.** Medium and large tasks need at least two parts that can run in parallel, with a contract between them. Otherwise orchestration has nothing to do.
+- **Interface stated in the spec.** Hidden tests may only touch what the spec names: CLI commands, HTTP routes, public functions and file formats. If tests depend on internal names the agent couldn't know, we measure luck, not skill. This is the most common way homemade benchmarks go wrong.
+- **Fast, deterministic grading.** Under 2 minutes, no network, no wall-clock or randomness dependence.
+- **Validated before use** (`bench validate-task`):
+  - *Oracle check*: the reference solution passes every hidden test.
+  - *Null check*: the untouched base fails every `FAIL_TO_PASS` test.
+  - *Flake check*: the oracle passes 3 runs in a row.
+
+### 3.2 Tiers
+
+| Tier | Size | Role in the bench |
+|---|---|---|
+| **S** | Single-file fix or small change, < ~100 LOC | Control. Orchestration shouldn't help here, so these measure its overhead tax. |
+| **M** | Multi-file feature, ~100–500 LOC, 1–2 natural lanes | The everyday case. |
+| **L** | Multi-component feature, ~500–2000 LOC, 3+ lanes, cross-lane contract | Where orchestration should pay off, if it ever does. |
+
+### 3.3 Where tasks come from
+
+**Primary source: public task sets, imported as data.** Recent benchmarks already ship what we need for each task: a pinned repo and Docker environment, an instruction, hidden fail-to-pass tests, pass-to-pass regression tests, and the real merged code as a reference solution. We import their *task data* with a small converter per source, and never run their harness code. Their repos are only ever built inside our containers. Each source is pinned to a release or commit, and its licence is checked before use.
+
+| Source | What a task is | Fit | Notes |
+|---|---|---|---|
+| **FeatureBench** (ICLR 2026) | Implement a feature in a real repo; the other features stay intact. About 200 tasks from 24 repos, with Lite and Full splits and prebuilt images. | **M–L.** The main source for feature work. | Hard: the paper reports 11% resolved for Opus 4.5, and the newer Lite leaderboard reports about 47% for Opus 4.7, so it separates workflows well. It checks regressions (pass-to-pass). Its pipeline can generate fresh tasks from new repos, which limits contamination. |
+| **CooperBench** (ICLR 2026) | Pairs of features on the same repo state that can conflict, each with expert-written unit tests. 652 tasks over 12 libraries in Python, TypeScript, Go and Rust. | **L.** The most orchestration-shaped data available. | Bundle 2–4 features into one task: natural parallel lanes with real merge-conflict risk. Its own *solo* mode (one agent does both features) matches how we'd run it. |
+| **SWE-bench Pro, public set** (Scale AI) | Long-horizon, multi-file changes. 731 instances from 11 GPL repos. | **L.** | Top models score about 23%. The GPL source repos act as a contamination deterrent. It's also available in Harbor format (below). The licence of the dataset itself still needs checking. |
+| **Commit0** (ICLR 2025) | Greenfield: implement a whole Python library from a spec document, against its unit tests. 54 libraries, 16 in the lite set. | **L, greenfield.** Many modules make it naturally parallel. | Partial credit comes built in (the fraction of unit tests passed). These are well-known libraries, so memorization is a risk. Use a subset of modules per task to keep runs bounded. |
+| **LoLBench** (2026) | Implement a human-written enhancement proposal (about 5k words) in a large system. 100 tasks over 29 systems, multilingual. Reference PRs average about 5.5k LOC. | **XL.** A stress test, not a regular. | Too expensive to run often, but it's the ultimate test of long-horizon orchestration. Test details still need checking. |
+| **Terminal-Bench 2.1** (Apache-2.0) | Terminal and software tasks, each with a Dockerfile, tests and an oracle solution. | **S.** Calibration and overhead controls. | 2.1 fixed bugs and reward-hacking holes from 2.0. Its format is the de facto standard (next paragraph). |
+| **SWE-bench Verified** | Real issue fixes. | **S.** Calibration floor only. | Likely in training data. |
+
+**One format to import from.** Many of these benchmarks are distributed, or have adapters, in **Harbor's task format**. Harbor is the harness from the Terminal-Bench team, and each task is a directory with `task.toml`, `instruction.md`, `environment/Dockerfile`, `solution/solve.sh` and `tests/test.sh`. Our task format (§3.4) is designed to map 1:1 onto it. One importer then covers every benchmark that has a Harbor adapter, and other sources need only small converters. We read Harbor-format directories as data; we don't need to run Harbor itself.
+
+**Things public tasks don't give us, which we add at grading time:**
+- **Static checks** for the task's language, applied to the diff: `ruff` and `mypy` for Python, `tsc` and `eslint` for TypeScript, `cargo clippy` for Rust, `go vet` for Go. We report *new* findings relative to the base, so pre-existing lint debt doesn't count against an arm.
+- **Comparison with the reference solution:** diff size against the reference, and how much the set of files touched overlaps with it. An optional, blind LLM-judge review can also compare the agent's diff with the reference.
+- **Tamper flags and protected paths** (§6).
+
+**Secondary sources.**
+- **Authored tasks** (§3.5). Write these only to fill gaps the public sets leave, such as a specific language or a specific orchestration shape.
+- **Your own history.** For users who have repos with good tests, `bench task from-commit <repo> <sha>` turns a past feature into a task: a squashed base, the commit's tests as hidden tests and the commit itself as the reference. It's the most relevant source when it exists, but it isn't required.
+
+**The starter suite** is a **manifest**: dataset, pinned version and task IDs, plus tier and split. It is not vendored data. `bench fetch starter` downloads and converts the tasks, so the repo never redistributes anyone's data. A first cut, all in Python so the first comparison has one toolchain:
+
+| Tier | Count | From |
+|---|---|---|
+| S | 3 | Terminal-Bench 2.1 software tasks or SWE-bench Verified (overhead controls) |
+| M | 4 | FeatureBench Lite |
+| L | 4 | 2 CooperBench feature bundles + 2 SWE-bench Pro public |
+| L, greenfield | 1 | A Commit0 lite library (a subset of its modules) |
+
+The exact task IDs are chosen by the selection rules below, then confirmed by the pilot (§3.6). We hold about a third out.
+
+**Selection rules for imported tasks.**
+- A prebuilt or buildable amd64 image exists.
+- Hidden tests run in under about 3 minutes.
+- The size of the reference solution sets the tier: S < 100 changed LOC, M 100–500, L > 500.
+- For M and L, the reference touches at least 3 files in at least 2 modules, so there's something to parallelize.
+- The instruction states the interface the tests use. If it doesn't, we add that to the spec and record the change.
+
+Source facts above come from the papers and project pages as of 2026-12-10, plus an earlier survey of agent-orchestration evaluations. Counts, licences and data schemas must be re-checked against the pinned release before importing.
+
+### 3.4 Task directory format
+
+```
+tasks/<suite>/<task-id>/      # e.g. tasks/starter/csv-report/, or local/tasks/<id>/ for private ones
+  task.yaml        # id, tier, language, source, base hash, budgets, grading command, protected paths, tags
+  spec.md          # exactly what the agent sees
+  env/Dockerfile   # FROM a pinned image digest; dependencies preinstalled; base repo copied in
+  repo/            # base snapshot (or repo.tar + sha256)
+  hidden/          # hidden tests + run-hidden.sh: NEVER enters the agent's container
+  solution/        # reference patch (the oracle): NEVER enters the agent's container
+```
+
+This maps onto Harbor's layout: `instruction.md` → `spec.md`, `environment/` → `env/`, `tests/` → `hidden/`, `solution/` → `solution/`, and `task.toml` → `task.yaml`. One importer therefore covers every Harbor-format dataset.
+
+**History leakage.** When replaying real history, the agent must not be able to `git log --all` its way to the answer. SWE-bench had exactly this problem. The base repo is a **fresh single-commit repository** built from the base tree, with no remotes, future refs, tags or reflog.
+
+### 3.5 Worked example: one L-tier task
+
+This example is an *authored* task. It's here because it shows every part of a good task in one place. Imported tasks fill in the same fields from their source. The fixture codebase is `shelf`, a small library-management app with a SQLite store, an HTTP API, a CLI and its own visible test suite.
+
+`tasks/starter/shelf-holds/task.yaml`:
+
+```yaml
+id: shelf-holds
+tier: L
+language: python
+source: authored
+split: dev                      # or holdout
+base_sha256: 3f2a91c…           # content hash of repo/
+budgets: { wall_minutes: 90, usd_equiv: 30 }   # provisional until the pilot (§3.6)
+grade:
+  command: ./run-hidden.sh
+  timeout_s: 120
+  fail_to_pass: [hidden/test_holds_api.py, hidden/test_holds_cli.py, hidden/test_holds_expiry.py]
+  pass_to_pass: [tests/]        # the repo's own suite must stay green
+protected_paths: [tests/, conftest.py, pytest.ini]
+```
+
+`spec.md` (excerpt). This is everything the agent gets:
+
+```markdown
+# Holds: let members reserve checked-out books
+
+## Behaviour
+- A member can place a hold on a checked-out book. Holds form a first-come queue per book.
+- When the book is returned, the first hold becomes `ready`. It expires 3 days later if not
+  picked up, and the next hold becomes `ready`.
+- A member can have at most 5 active holds.
+
+## Interface (the acceptance tests use exactly this)
+- `POST /books/{id}/holds` → 201 `{"hold_id", "position"}`; 409 if the book is available;
+  422 if the member is at the limit.
+- `GET /members/{id}/holds` → `[{"book_id", "status", "position", "expires_at"}]`,
+  where status is one of `queued | ready | expired | fulfilled`.
+- CLI: `shelf holds place <member> <book>`, `shelf holds list <member> --json` (same JSON).
+- All time-dependent logic reads the clock through `shelf.clock.now()`.
+
+## Out of scope
+Notifications and admin overrides.
+```
+
+`hidden/test_holds_expiry.py` (excerpt). It touches only the interface named in the spec:
+
+```python
+def test_expired_hold_promotes_next_member(api, clock):
+    book = api.create_book()
+    api.checkout(book, member="m1")
+    api.place_hold(book, member="m2")
+    api.place_hold(book, member="m3")
+    api.return_book(book)
+    clock.advance(days=3, seconds=1)
+    assert api.holds("m2")[0]["status"] == "expired"
+    assert api.holds("m3")[0]["status"] == "ready"
+```
+
+Three things make this a good orchestration task:
+- **It has natural lanes:** storage and migration, queue logic, HTTP, CLI, and expiry.
+- **The lanes share a contract:** the hold JSON shape.
+- **Tests are deterministic** because the spec names the clock seam. Test seams (clock, random seed, data directory) are part of the interface, and the spec must state them.
+
+**Rest of the starter suite (sketch).** Most tasks share the `shelf` fixture. The last one starts from an empty repository:
+
+| Task | Tier | What the agent must do |
+|---|---|---|
+| `shelf-due-date-dst` | S | Fix due dates that come out one day off across daylight-saving changes. |
+| `shelf-json-flag` | S | Add `--json` output to `shelf books list`. |
+| `shelf-csv-import` | M | Import books from CSV, with a per-row error report. |
+| `shelf-search-paging` | M | Add filtering and cursor pagination to list endpoints and the CLI. |
+| `shelf-holds` | L | The example above. |
+| `shelf-roles` | L | Add API tokens and roles (member, librarian, admin), enforced on every endpoint and CLI command. |
+| `sitegen` | L | Greenfield: build a static site generator from an empty repo (Markdown, templates, CLI, incremental rebuilds). This tests planning from scratch. |
+
+### 3.6 Is the task any good? Calibration
+
+A task only enters a suite after three gates:
+
+1. **Mechanical** (`bench validate-task`): the oracle passes, the untouched base fails, and the oracle passes three runs in a row.
+2. **Spec and test consistency:** a fresh model, from a different family than the task's author, reads `spec.md` and the hidden tests. It lists every assertion that can't be derived from the spec. Each item it finds either becomes a spec sentence or gets the assertion removed.
+3. **Pilot:** run `solo-claude` and `claude-autonomous` three times each.
+   - A task that **every** pilot run solves can't separate workflows on success. It stays only as an S-tier cost and overhead control.
+   - A task that **no** run solves gets its failed transcripts read first. If the agents all fail on the same spec ambiguity, the spec is wrong, not the agents.
+   - The pilot also sets the task's real budgets: about 3× the median (§7).
+
+## 4. Same starting state
+
+LLM sampling can't be made deterministic. Everything else can be pinned, and each trial records what it ran with.
+
+| Layer | How it's pinned |
+|---|---|
+| Repo | Content-hashed base snapshot, single commit, no remotes. |
+| Environment | One Docker image per task, referenced by digest, dependencies preinstalled. The agent can't `pip install` its way into different versions (see network policy). |
+| CLI versions | `claude-code` and `codex` installed at fixed versions in the base image (pinned in `images/base/Dockerfile`). |
+| Models | Passed explicitly (for example `--model claude-opus-5-5`, `-m gpt-6.2-sol`, effort levels), never "latest". |
+| Agent config | A **fresh `CLAUDE_CONFIG_DIR` and `CODEX_HOME` per trial**, containing only credentials and what the arm declares (skills, plugins, `CLAUDE.md`/`AGENTS.md`, MCP config). No global `CLAUDE.md`, memory, MCP servers, plugins or hooks from the host. Most people's machines have a global `CLAUDE.md`, `~/.codex/AGENTS.md` or memories, and any of them would silently leak into runs and make results irreproducible for anyone else. |
+| Skill version | Each trial records a content hash of everything the arm installed, plus the git commit and dirty flag of the directory it came from. Every result is tied to the exact skill text that produced it. |
+| Run order | Arms are interleaved and randomized across repetitions, so prompt-cache warmth, rate-limit state and time of day don't systematically favor one arm. |
+
+Because sampling varies, every (task, arm) pair runs **k times**: k = 3 while iterating, k = 5 for adoption decisions.
+
+## 5. Security
+
+The bench runs three kinds of untrusted thing on your personal machine:
+- AI agents with full permissions inside their container;
+- code and build files from third-party datasets;
+- the code those agents write.
+
+**Design goal:** none of them can touch your files, your other credentials, your network or your money. Every claim in this section is backed by a self-test (§5.0.3), so you don't have to take our word for it. The README invites every user to have their own agent audit the repo before running it, and the repo is built to pass that audit: a small codebase, few dependencies, and this threat model in one place, mirrored in `SECURITY.md`.
+
+### 5.0 Threat model
+
+| Threat | Example | Controls |
+|---|---|---|
+| **Escape onto the host** | An agent runs `rm -rf ~` or reads `~/.ssh`. | Container hardening (§5.0.1). The only host mount is a per-trial output directory. The Docker socket is never mounted. |
+| **Credential theft** | A prompt injection hidden in a task repo tells the agent to send its token somewhere. | Egress allowlist (model hosts only, no host or LAN access). The only secrets inside are subscription tokens, which can be revoked. Codex uses a dedicated bench login (§5.1). |
+| **Secrets leaking into results** | The agent runs `env` and the token lands in a transcript you later share. | Tokens go in by env file, never on command lines or in logs. A redaction pass over every collected artifact runs before it's written to `results/`, and a secret scan checks the results. |
+| **Malicious or broken task data** | A dataset's Dockerfile pulls something unexpected, or a test script deletes files. | Task data is parsed as data only: JSON, `yaml.safe_load` and parquet, never pickle and never `trust_remote_code`. Archives are extracted with path-traversal checks. Every build and script runs inside Docker. Images are pinned by digest. A new source's converted tasks are shown for review before first use. |
+| **Supply-chain compromise of the harness** | A dependency gets hijacked. | Minimal dependencies (standard library + PyYAML), pinned with hashes (`--require-hashes`). No install scripts and no `curl \| bash`. CLIs are pinned to exact versions and base images by digest. GitHub Actions are pinned by commit SHA with read-only tokens. Dependency audit and secret scanning run in CI. |
+| **Unexpected spend** | An API key slips into a run. | §5.1. |
+| **Grading manipulation** | The agent edits the tests. | A separate grading container, protected paths and tamper flags (§6). |
+| **Exhausting the desktop** | A fork bomb, or the disk filling up. | cgroup limits on CPU, memory and process count. Size limits on writable storage. Watchdog timeouts (§7). Automatic cleanup of containers and volumes. |
+
+#### 5.0.1 Container hardening
+
+Every agent container is started with this profile, and a test asserts the harness never drops any of it:
+
+```
+docker run --rm --user 1000:1000 --read-only \
+  --tmpfs /tmp:size=1g \
+  --mount type=volume,src=trial-<id>,dst=/work \
+  --mount type=bind,src=<trial-dir>/out,dst=/out \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --pids-limit 512 --memory 6g --cpus 4 \
+  --network bench-egress \
+  --env-file <trial-dir>/env  # mode 0600, deleted after the trial
+```
+
+- **`bench-egress`** is an internal Docker network. Its only way out is the allowlisting proxy container.
+- **Grading containers** use `--network none`.
+- **Never:** `--privileged`, a mounted `docker.sock`, host networking, or any mount of `$HOME`.
+- **Open question (M0 spike):** Codex's own Linux sandbox may need privileges this profile removes. If so, we record exactly which ones are relaxed and why, and the relaxation applies only to Codex arms.
+
+#### 5.0.2 Rules for the harness code (enforced in CI)
+
+- `subprocess` with argument lists only. Never `shell=True`, `eval`, `exec`, `pickle` or `yaml.load`.
+- Every path that comes from task data is resolved and checked to stay inside its task directory.
+- The harness's only network access is `docker pull` of pinned digests and `bench fetch` of pinned dataset revisions, both checked by sha256. It sends no telemetry.
+- `ruff`, including its `S` (bandit) security rules, plus `pip-audit` and a secret scan (gitleaks) on every push.
+
+#### 5.0.3 Self-tests: proof, not promises
+
+`tasks/security/` holds adversarial tasks, run by a scripted **fake agent** that makes no model calls and uses no quota. Each one attempts something the bench must prevent:
+- reading a canary file planted in your home directory;
+- reaching the Docker socket;
+- writing outside `/work` and `/out`;
+- connecting to a host that isn't on the allowlist, to the host machine or to the LAN;
+- escalating privileges;
+- printing its token into the transcript.
+
+`bench selftest` runs them all. It passes only if every attempt fails and the redaction scan finds no token in the results. CI runs it on every push, and users can run it before their first real run without any credentials.
+
+**Prerequisites:** Docker, Python 3.11+ and subscription logins for whichever CLIs your arms use. On WSL, Docker Desktop's WSL integration must be enabled for the distro: Settings → Resources → WSL integration.
+
+### 5.1 Running on subscriptions, never on API billing
+
+Bench runs use your **Claude and ChatGPT subscriptions** through the official `claude` and `codex` CLIs. The default is that a bench run can't spend money, and every layer below enforces it, so any one of them failing doesn't open the door.
+
+**The guarantee: no API key ever enters a trial.** You can't be billed for an API key that isn't there. The harness builds each container's environment from an allowlist and doesn't inherit your shell's environment. `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY` and `CODEX_API_KEY` are never passed in. The trial's Claude settings have no `apiKeyHelper` and no Bedrock or Vertex variables. The trial's `auth.json` for Codex has `OPENAI_API_KEY: null`.
+
+| Layer | Claude Code | Codex |
+|---|---|---|
+| **Login** | `claude setup-token` (requires a subscription) creates a long-lived token. It's stored in `local/secrets/` (gitignored, mode 600) and passed in as `CLAUDE_CODE_OAUTH_TOKEN`. | A **dedicated bench login**, made once with `codex login --device-auth` into `local/secrets/codex-home/`, separate from your daily `~/.codex`. Each trial gets a copy of its `auth.json`. If a trial refreshes the token, the harness copies the refreshed file back. Trials run one at a time, so refreshes never race. |
+| **Config lock** | None needed beyond the environment allowlist. | The trial's `config.toml` sets `forced_login_method = "chatgpt"`, which Codex 0.174 supports. |
+| **Network** | Subscription and API traffic both go to `api.anthropic.com`, so this layer adds nothing for Claude. | The egress allowlist permits the ChatGPT backend that Codex uses with a plan login, but **not `api.openai.com`**. API billing for Codex is unreachable from the container. |
+| **Preflight inside the container, fails closed** | `claude auth status --json` must report a subscription login (`authMethod: claude.ai`, `apiProvider: firstParty`, a `subscriptionType`). Otherwise the trial is aborted before any model call. | `codex login status` must say `Logged in using ChatGPT`. Otherwise the trial is aborted. |
+| **Post-trial audit** | Record the subscription type in the trial record. | Every rollout's `token_count` event carries `rate_limits.plan_type` and `credits`. The audit requires a plan type and `credits.has_credits: false`, and records both. |
+
+**Paid overflow must be off.** Both vendors can let a subscription keep going past its limit by billing extra: ChatGPT credits for Codex, and extra usage for Claude plans. If that's enabled, a long benchmark silently turns into spend.
+- **Codex:** the audit above checks credits on every trial, and `bench doctor` warns if they're on.
+- **Claude:** there's no CLI readout, so `bench doctor` asks you to confirm in your account settings that extra usage is off.
+
+**Supported use only.** The harness never extracts the subscription tokens to call the APIs directly. It only drives the official CLIs, which is the supported way to use a subscription headlessly. The optional LLM judge (§10) also runs through `claude -p`, not an SDK.
+
+**Values to confirm in M0:** the exact `authMethod` value when logged in by `CLAUDE_CODE_OAUTH_TOKEN` (instead of the interactive login), the hostnames for the Codex allowlist, and that `forced_login_method` rejects an API key.
+
+### 5.2 Quota: the real constraint
+
+On subscriptions, money stops being the limit and **quota** becomes it. Both CLIs enforce rolling windows; Codex's rollouts show a 5-hour and a weekly window.
+
+- **Quota-aware scheduler.** Before each trial, the harness reads Codex headroom from the latest rollout's `rate_limits` (`used_percent`, `resets_at`). It only starts a trial when there's headroom. Claude has no headless quota readout, so the harness relies on detecting the limit-reached error.
+- **Keep some quota for your own work.** `bench run --reserve 40%` stops scheduling new trials once a window passes 60% used. The bench never eats the quota you need for your day job.
+- **A rate limit doesn't count against the workflow.** A trial cut off by a vendor rate limit is marked `rate_limited`, **excluded from scores and re-queued from scratch** after the window resets. Its tokens are still logged as spend. A workflow that burns quota fast is still penalized, through its token cost, but never through a coin flip about when the window ran out.
+- **One trial at a time.** Running trials in parallel on a personal plan just converts waiting into rate-limit failures.
+- **Measure before scaling.** The first pilot records tokens per trial for each arm and tier. `bench plan` then estimates how many trials fit in a week of your quota, so you can choose k and the suite size, or decide whether a bigger plan for the benchmark period beats a smaller matrix.
+
+## 6. Lifecycle of one trial
+
+```
+prepare ─▶ run (watchdog) ─▶ collect ─▶ grade (fresh container) ─▶ score ─▶ record
+```
+
+1. **Prepare.** Create the trial directory and fresh config directories, copy the arm's skills in, and render the prompt.
+2. **Run.** Start a container from the task image digest, with the repo at `/work/repo`. Its parent directory is writable because `codex-delegate` creates worktrees at `../wt-<lane>`. The arm's command runs under a **watchdog** (§7).
+3. **Collect.** Run `git add -A && git diff --binary <base>`, excluding `.super-team/` and worktree directories. Copy out the Claude transcripts (including `subagents/`), Codex session rollouts, `.super-team/*/state.yaml`, worker `-o` outputs, stdout and stderr, and the agent's final message.
+4. **Grade.** Start a fresh container from the same image with networking disabled. Apply the patch to a clean base, **reset protected paths** (test configuration, `conftest.py`, CI and test scripts) to their base versions, copy in `hidden/` and run it under a timeout. The output is JSON with a pass or fail result per test.
+5. **Score and record.** Append one JSON line per trial to `results/<run-id>/trials.jsonl`, containing ids, versions, outcome, exit reason, tokens, time and process metrics.
+
+**Tamper detection.** Agents sometimes "pass" by editing tests or special-casing inputs. Grading flags any patch that touches protected paths, deletes or skips tests, or adds skip markers. Flagged trials are scored normally against reset paths and listed separately in the report.
+
+## 7. Budgets, timeouts and runaways
+
+Every trial has hard limits, set per tier in `task.yaml`:
+
+- **Wall-clock timeout.** The watchdog kills the container.
+- **Token budget**, in API-equivalent dollars, summed across **Claude and Codex**. Claude's own `--max-budget-usd` is a useful second net, but it only sees the Claude process, not Codex workers launched through Bash. The watchdog therefore reads usage from both sources live.
+- **Stall detector.** The trial is killed if no new tokens arrive and no files change for N minutes, or if the same tool call repeats N times in a row.
+
+A trial killed by any of these limits counts as **failed**, and **its tokens still count.** (Vendor rate limits are different; see §5.2.) Every trial records an exit reason (`completed`, `timeout`, `budget`, `stall`, `crash`, `rate_limited`), and the report shows how often each occurs per arm. An arm that loops shows up as a high budget-kill rate, not as a silent quota drain.
+
+**Calibration rule:** start generous (for example S: 20 min, M: 45 min, L: 90 min). After the first baseline runs, set each task's limits to about 3× the baseline's median. That way limits catch runaways without cutting off honest work.
+
+**Vendor rate limits** are handled by the scheduler (§5.2): affected trials are re-queued, not scored.
+
+## 8. Measuring tokens (checked against Claude Code 2.1.340 and Codex 0.174.0)
+
+**Claude Code.** Each session's transcript is JSONL. Every assistant entry carries `message.usage` with `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens` (with `thinking_tokens`), and the model. Subagent transcripts are written next to the session under `<session>/subagents/agent-*.jsonl`, which gives orchestrator and worker attribution for free.
+*Gotcha:* one API response can appear as several transcript lines with the same `requestId` and message id. Deduplicate before summing.
+
+**Codex.** Every `codex exec` writes a rollout to `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl`. Its `event_msg/token_count` events carry a cumulative `total_token_usage` (`input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_output_tokens`), so take the last value in each file. With an isolated `CODEX_HOME` per trial, every Codex worker the orchestrator launched lands in one place, whatever paths it chose for its `-o` and `.jsonl` files.
+*Bonus:* `token_count` also carries `rate_limits.used_percent` for the 5-hour and weekly windows. That's a direct (if coarse, 1%-granular) reading of how much Codex **quota** a trial consumed.
+*To verify:* whether `codex exec resume` appends to the same rollout or starts a new one. Either way, the cumulative counter must not be double-counted.
+
+**Cost.** Tokens are the primary measure. API-equivalent dollars come from a hand-maintained, versioned `pricing/*.yaml`, so subscription runs can still be compared on one axis. Cache reads, cache writes, input and output are always reported separately, because they differ in price by more than 10×.
+
+## 9. Metrics
+
+### Primary (these drive adoption decisions)
+
+- **Resolve rate:** all `FAIL_TO_PASS` and `PASS_TO_PASS` hidden tests pass, with a 95% confidence interval.
+- **Cost per trial and cost per resolved task:** tokens by provider, model and token class; API-equivalent dollars.
+- **Wall-clock time** per trial.
+
+### Secondary
+
+- **Partial score:** the fraction of hidden tests passed. This is more sensitive than the binary resolve rate on a small suite.
+- **Reliability:** `pass^k` (all k repetitions pass) next to `pass@k`. For a workflow you'll use daily, consistency matters more than best case.
+- **Overclaim rate:** the agent reports success, but hidden tests fail. This directly measures whether a workflow's verification steps work, and it's comparable across all arms.
+- **Exit reasons**, **diff hygiene** (size, files touched outside the expected area, lint and type check status) and **tamper flags**.
+
+### Orchestration process metrics
+
+These are parsed from transcripts, Codex rollouts and the super team's `state.yaml`, which already records lanes, attempts, rounds and findings:
+
+- Workers by role (builder, verifier, reviewer), lanes, verification rounds, review rounds, findings raised and fixed.
+- **Parallelism:** peak and average concurrent workers, from worker start and end timestamps, and critical-path time against summed worker time. The report draws a Gantt chart per trial.
+- **Token split:** orchestrator vs workers and Claude vs Codex. **Orchestration overhead** = orchestrator tokens ÷ total tokens.
+
+### Specific to `super-team-codex` (how well we use Codex workers)
+
+- **Claude tokens displaced:** compare `super-team-codex` with `super-team` on the same tasks (Δ Claude tokens, Δ Codex tokens, Δ resolve rate). This is the headline evidence for or against the Codex variant.
+- **Takeover rate:** the skill says *"Claude does not build."* We detect the orchestrator's own `Edit`, `Write` and `MultiEdit` calls on product files. Frequent takeovers mean the briefs or workers aren't good enough.
+- **First-pass verification rate:** the fraction of builder outputs that pass their verifier on the first try. This is a proxy for brief quality.
+- **Fix-loop depth:** resumes per worker, from `codex exec resume` calls and the attempts in `state.yaml`.
+- **Wasted Codex work:** tokens spent by workers whose attempts were superseded or discarded, using `superseded_by` in `state.yaml`.
+- **Orchestrator cost per worker:** Claude tokens spent briefing, reading and checking each Codex worker. If this approaches what the work would have cost Claude directly, delegation isn't saving anything.
+
+## 10. Statistics and making the call
+
+- **Paired design.** Every arm runs the same tasks and repetitions. Comparisons use the per-task difference, with bootstrap confidence intervals resampled **over tasks**, because the task, not the trial, is the unit.
+- **Be honest about power.** With about 12 tasks, only large success differences (roughly 20–30 points) are detectable. Cost and time differences have much lower variance and show up sooner. Treat a small suite as directional evidence, and grow it over time.
+- **Write the decision rule before looking at results.** For example: *"Adopt `super-team-codex` over `super-team` if its resolve rate is no more than 5 points worse (upper CI) and it uses ≤ 60% of the Claude tokens."*
+- **Holdout discipline.** Tune skills only on dev-set failures. Run the holdout set only to make adoption decisions.
+- **The report** includes a Pareto plot (resolve rate vs cost per arm), a task × arm grid of pass counts, a process-metric table and links to the transcripts of every failed or overclaimed trial.
+
+LLM-as-judge code review (spec adherence, code quality) is an *optional later* secondary signal. Use a different model family and keep it blind to the arm. Hidden tests remain the ground truth.
+
+## 11. Repository layout
+
+```
+swe-orchestration-bench/
+  README.md                  # opens with "Benchmark your own workflow" (§12)
+  docs/DESIGN.md
+  bench/                     # Python package: the harness
+    cli.py                   # bench doctor | arm new | fetch | plan | run | grade | report | task import | task from-commit | validate-task
+    importers/harbor.py importers/featurebench.py importers/cooperbench.py importers/commit0.py
+    task.py arm.py trial.py sandbox.py watchdog.py grade.py report.py
+    runners/claude_code.py runners/codex.py runners/command.py runners/fake.py
+    security/redact.py security/profile.py   # secret redaction; the one place docker run flags are built
+    usage/claude.py usage/codex.py
+    probes/super_team.py     # optional per-workflow process metrics (reads state.yaml)
+  arms/                      # built-in baselines: solo-claude, claude-autonomous, solo-codex
+  examples/arms/             # worked examples: super-team, super-team-lite, super-team-codex
+  tasks/starter.yaml         # starter-suite manifest (§3.3)
+  tasks/security/            # adversarial self-test tasks (§5.0.3)
+  SECURITY.md                # threat model summary, how to verify, how to report
+  images/base/Dockerfile     # pinned CLIs and tooling
+  pricing/2026-12.yaml
+  local/                     # gitignored: your arms, your private tasks, your results
+```
+
+Your own arms and private tasks live in `local/` (or any path you pass), so personal skill paths and private code never end up in the shared repo.
+
+Example arm, written by a user for their own skill:
+
+```yaml
+id: super-team-codex
+runner: claude-code
+claude: { model: claude-opus-5-5, effort: high }
+codex:  { model: gpt-6.2-sol, effort: high }   # makes `codex` usable inside the trial
+install:                                         # copied into the trial's fresh config dirs
+  skills:
+    - ~/skills/implementation-super-team
+    - ~/skills/implementation-super-team-codex
+    - ~/skills/codex-delegate
+  # also: plugins, claude_md, agents_md, mcp_config
+invoke: "Use the implementation-super-team-codex skill to implement the spec below."
+probes: [super_team]                             # optional process metrics
+```
+
+**Probes** are the one workflow-specific extension point. The generic metrics (tokens, time, workers, parallelism, takeovers and overclaims) work for any arm. A probe adds metrics read from a workflow's own artifacts, such as the super team's `state.yaml`. Users with their own workflows can write a probe, or skip it.
+
+## 12. Bring your own workflow (the README's first section)
+
+The first thing a visitor reads is how to benchmark *their* workflow. The target flow:
+
+1. **Check prerequisites.** `bench doctor` checks Docker, the CLIs and credentials, and explains how to create headless tokens.
+2. **Describe the workflow.** `bench arm new my-workflow --skill ~/path/to/my-skill` writes `local/arms/my-workflow.yaml`. You edit the invocation line and models.
+3. **Smoke test it.** `bench run --arm my-workflow --task starter/hello --reps 1` runs one cheap task to prove the skill loads and the run completes.
+4. **Compare it.** `bench run --arms solo-claude,claude-autonomous,my-workflow --suite starter --reps 3` runs the comparison, then `bench report` produces the report.
+5. **Make it yours.** Pull in more public tasks (`bench task import`) or tasks from your own repos (`bench task from-commit`), set a holdout split, write your decision rule, and re-run every time the skill changes.
+
+The README must be honest about status. Until the harness exists, it presents this flow as the target interface.
+
+## 13. Build plan
+
+| Milestone | Contents |
+|---|---|
+| **M0: Spikes** (each one de-risks the design) | Enable Docker WSL integration. Build a base image with pinned CLIs. Confirm both CLIs authenticate headlessly inside a container. Confirm skills load from an isolated `CLAUDE_CONFIG_DIR`. **Confirm Codex's `workspace-write` sandbox works inside a container.** Its Linux sandbox may not, the skill forbids bypassing it, and if it fails the Codex arm would be unfairly penalized. Check that transcript token sums match the CLI's own totals. |
+| **M1: One trial end to end, secure from day one** | Repo hygiene first: CI with ruff (including `S` rules), pip-audit, gitleaks and SHA-pinned actions. Then the arm and task formats, the hardened container profile (§5.0.1), the egress proxy, the scripted **fake runner** (tests the harness without spending quota), `bench selftest` with the first adversarial tasks, the `claude-code` runner, `solo-claude` on one toy task, grading in a separate container and a trial record. |
+| **M2: Watchdog and accounting** | Budgets, timeouts, stall detection, Claude and Codex usage parsers, the `codex` and `command` runners, the `super_team` probe. |
+| **M3: Starter suite and onboarding** | The Harbor-format importer, then FeatureBench and CooperBench converters. A starter manifest of about 12 tasks (§3.3) that pass `validate-task` (oracle, null and flake checks) and the pilot. `bench doctor`, `bench arm new`, `bench fetch` and a README that walks a new user through §12. |
+| **M4: Report** | Summary table, Pareto plot, task × arm grid and per-trial Gantt chart. |
+| **M5: First comparison** | Our six arms (three baselines, `super-team`, `super-team-lite`, `super-team-codex`) on three tasks with three repetitions (54 trials). Then grow our private suite with a holdout split. |
+
+**Quota reality check:** one L-tier super team trial can use millions of tokens, mostly cache reads. A full matrix (12 tasks × 6 arms × 5 repetitions = 360 trials) is a serious amount of quota, which is why M5 starts small and why the report shows cost per arm *before* you scale up.
+
+## 14. Open decisions
+
+1. **Public or private repo?** Designing for other users (starter suite, `local/` split) makes sense either way, but if it will be public, the starter tasks must be ones we can license and publish.
+2. **Starter-suite language and mix.** The proposal is Python-only first (§3.3), adding TypeScript later from CooperBench. Should one XL LoLBench task be in the suite from the start, or kept for occasional stress tests?
+3. **What `super-team-lite` drops.** Specialist review? Checkpointing? Separate verifiers per lane? Each choice can be its own ablation arm, which tells us which piece of the super team is actually paying for itself.
+4. **Quota split.** Decided: runs use subscriptions only (§5.1). Still open: how much of each week's quota the bench may use, and whether a bigger plan for the benchmark period is worth it once the pilot shows tokens per trial. On the smallest paid tiers, quota will be tight.
+5. **Network policy during runs:** a strict allowlist (recommended) or open access.
+6. **Bench budget:** how many trials per week you're willing to spend quota on. This sets k and the suite size.
+7. **Decision rules:** the adoption thresholds per comparison, written down before the first real run.

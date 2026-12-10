@@ -1,0 +1,97 @@
+# swe-orchestration-bench
+
+Adopt an agent orchestration workflow because the numbers say so, not because it feels faster.
+
+Point the bench at your own skill, prompt or orchestration CLI. It runs your workflow and a set of baselines on the same coding tasks, each trial starting from an identical sandboxed state. It then grades the results with hidden acceptance tests and reports how often each workflow succeeds, how many tokens it burned (Claude and Codex) and how long it took.
+
+> **Status: design stage.** Nothing below runs yet. The commands show the interface we're building toward. The full design is in [docs/DESIGN.md](docs/DESIGN.md).
+
+## Benchmark your own workflow
+
+### 0. Don't trust us? Audit us.
+
+This tool runs AI agents with full permissions on your computer, so you shouldn't install it on our word. Before running anything, open this repository in your own coding agent and paste:
+
+```text
+Audit this repository before I run it on my personal computer. Read the code; don't run anything yet.
+1. List every command it runs on my machine outside Docker containers, and every network connection it makes.
+2. For each container it starts, check the mounts, privileges, capabilities, environment variables and network access.
+3. Look for any way it could read or send my files, credentials or tokens, or spend money through API billing.
+4. Check its dependencies and install steps for anything unpinned, unverified or downloaded at runtime.
+5. Compare the code with SECURITY.md and docs/DESIGN.md section 5, and flag every claim the code doesn't back up.
+Report concrete findings with file and line, ranked by severity.
+```
+
+Then run `bench selftest`. It needs no credentials and makes no model calls; a scripted agent tries to escape its sandbox, and the bench passes only if every attempt fails. See [SECURITY.md](SECURITY.md) for what we guarantee, and please report anything you find.
+
+### 1. Check your setup
+
+You need Docker, Python 3.11+ and subscription logins (Claude and/or ChatGPT) for the CLIs your workflow uses. Bench runs use your subscriptions, never API billing. `bench doctor` checks this and walks you through creating headless logins.
+
+```bash
+bench doctor
+```
+
+### 2. Describe your workflow as an arm
+
+An arm names an agent CLI, models, what to install into a clean config (skills, plugins, `CLAUDE.md`/`AGENTS.md`, MCP servers) and the line that invokes it.
+
+```bash
+bench arm new my-workflow --skill ~/path/to/my-orchestration-skill
+```
+
+This writes `local/arms/my-workflow.yaml`, which you edit:
+
+```yaml
+id: my-workflow
+runner: claude-code            # or: codex, command (any CLI)
+claude: { model: claude-opus-5-5, effort: high }
+install:
+  skills: [~/path/to/my-orchestration-skill]
+invoke: "Use the my-orchestration-skill skill to implement the spec below."
+```
+
+### 3. Smoke test it
+
+Run it on one cheap task to prove the skill loads and a run completes:
+
+```bash
+bench run --arm my-workflow --task starter/hello --reps 1
+```
+
+### 4. Compare it with the baselines
+
+The starter suite is a pinned list of tasks from public benchmarks (FeatureBench, CooperBench, SWE-bench Pro, Commit0, Terminal-Bench). Each comes with hidden tests and a reference solution, and `bench fetch` downloads and converts them.
+
+```bash
+bench fetch starter
+```
+
+```bash
+bench run --arms solo-claude,claude-autonomous,my-workflow --suite starter --reps 3
+```
+
+```bash
+bench report
+```
+
+| Built-in baseline | What it tells you |
+|---|---|
+| `solo-claude` | The floor: Claude Code with no skills. |
+| `claude-autonomous` | The bar to clear: Claude told to orchestrate freely with subagents, no skill. If your skill can't beat this, it isn't adding anything. |
+| `solo-codex` | `codex exec` alone, the control for Codex-based workflows. |
+
+### 5. Make it yours
+
+Import more tasks from public benchmarks (`bench task import`) or replay features from your own repos (`bench task from-commit <repo> <sha>`), hold some out, write down your adoption rule before looking at results, and re-run whenever the skill changes. Your arms, private tasks and results stay in `local/`, which is gitignored.
+
+## What you get
+
+- **Success:** resolve rate on hidden tests, partial credit, consistency across repeated runs, and how often an agent claimed success but failed.
+- **Cost:** tokens by provider, model and token class (input, cache, output), with API-equivalent dollars and cost per solved task.
+- **Time:** wall-clock time, with hard timeouts, token budgets and stall detection so a looping workflow is killed and counted as failed.
+- **Process:** workers spawned, parallelism, orchestrator vs worker token split and fix loops, plus workflow-specific probes (for example, the super team's checkpoint file).
+
+## Security
+
+Every trial runs in a throwaway, locked-down Docker container: non-root, no capabilities, no host mounts except its output folder, and network access only to the model providers. No API key ever enters a container. Trials run on your subscriptions, and a quota-aware scheduler leaves headroom for your own work. The harness depends only on the Python standard library, PyYAML and the Docker CLI. See [SECURITY.md](SECURITY.md) for the full list of guarantees, how to verify them with `bench selftest`, and how to report a problem.
