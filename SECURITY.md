@@ -14,6 +14,18 @@ This bench runs AI agents with full permissions, code from third-party datasets,
 - Run code from a dataset (Dockerfiles, test scripts, solutions) anywhere but inside a container.
 - Send telemetry, or download anything that isn't pinned by version and checksum.
 
+## The one relaxation: Codex arms
+
+Codex runs every command inside its own sandbox (bubblewrap), which needs a Linux user namespace. Docker's default seccomp filter blocks that for an unprivileged container, so without a change every Codex command fails. Arms that use Codex therefore run with Docker's default seccomp profile **plus one rule** allowing `clone`, `unshare`, `mount`, `umount2` and `pivot_root`. Removing any one of them breaks the sandbox.
+
+- **What it costs:** code in those containers can create user namespaces. That exposes more of the kernel to an attacker, since namespace bugs are a recurring source of local privilege escalation.
+- **What stays:**
+  - no capabilities and `no-new-privileges`;
+  - a read-only root and the resource limits;
+  - the egress allowlist and no home or Docker-socket mounts.
+- **Where it doesn't apply:** every other arm, and every grading container, keeps Docker's default profile.
+- **How it's checked:** the self-tests run every escape attempt in a Codex container too, including from inside a new user namespace. The details and reasons are in [docs/DESIGN.md §5.0.1](docs/DESIGN.md#501-container-hardening).
+
 ## How to verify
 
 1. **Audit before you run.** Ask your own coding agent to review the repository; there's a ready-made prompt in the [README](README.md#0-dont-trust-us-audit-us). The codebase is kept small, with few dependencies, so that review is practical.

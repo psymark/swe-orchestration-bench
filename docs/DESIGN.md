@@ -277,7 +277,7 @@ The bench runs three kinds of untrusted thing on your personal machine:
 
 | Threat | Example | Controls |
 |---|---|---|
-| **Escape onto the host** | An agent runs `rm -rf ~` or reads `~/.ssh`. | Container hardening (§5.0.1). The only host mount is a per-trial output directory. The Docker socket is never mounted. |
+| **Escape onto the host** | An agent runs `rm -rf ~` or reads `~/.ssh`. | Container hardening (§5.0.1). The only host mount is a per-trial output directory. The Docker socket is never mounted. Codex arms alone may create user namespaces, which their sandbox needs (§5.0.1). |
 | **Credential theft** | A prompt injection hidden in a task repo tells the agent to send its token somewhere. | Egress allowlist (model hosts only, no host or LAN access). The only secrets inside are subscription tokens, which can be revoked. Codex uses a dedicated bench login (§5.1). |
 | **Secrets leaking into results** | The agent runs `env` and the token lands in a transcript you later share. | Tokens go in by env file, never on command lines or in logs. A redaction pass over every collected artifact runs before it's written to `results/`, and a secret scan checks the results. |
 | **Malicious or broken task data** | A dataset's Dockerfile pulls something unexpected, or a test script deletes files. | Task data is parsed as data only: JSON, `yaml.safe_load` and parquet, never pickle and never `trust_remote_code`. Archives are extracted with path-traversal checks. Every build and script runs inside Docker. Images are pinned by digest. A new source's converted tasks are shown for review before first use. |
@@ -311,13 +311,20 @@ docker run --rm --user 1000:1000 --read-only \
   - no Docker socket, and no route out except through the proxy.
 
   Image detail: the base image creates `/work` owned by uid 1000, and a fresh named volume copies that ownership. `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` point under `/work/home`. Both CLIs honour `HTTPS_PROXY`, so a CONNECT proxy on the internal network is enough.
-- **Codex's sandbox needs a relaxation (M0 result; not adopted, awaiting the user's decision).** `codex exec -s workspace-write` uses bubblewrap, bundled with Codex 0.174 as `codex-resources/bwrap`. bubblewrap needs an unprivileged user namespace, and Docker's default seccomp profile only allows the namespace and mount syscalls with `CAP_SYS_ADMIN`. Under the profile above, every sandboxed command fails with `bwrap: No permissions to create a new namespace`. In a real run the model then **replied "done" although its command had failed**, so the Codex arm would be silently and unfairly penalized.
+- **Codex's sandbox needs a relaxation, adopted for Codex arms only (user's decision, 2026-12-10).** `codex exec -s workspace-write` uses bubblewrap, bundled with Codex 0.174 as `codex-resources/bwrap`. bubblewrap needs an unprivileged user namespace, and Docker's default seccomp profile only allows the namespace and mount syscalls with `CAP_SYS_ADMIN`. Under the profile above, every sandboxed command fails with `bwrap: No permissions to create a new namespace`. In a real run the model then **replied "done" although its command had failed**, so the Codex arm would be silently and unfairly penalized.
   - The old Landlock sandbox is no alternative: `--enable use_legacy_landlock` panics with "filesystem-restricted execution requires bubblewrap".
   - **Minimal relaxation found:** Docker's own default seccomp profile, plus one rule allowing exactly `clone`, `unshare`, `mount`, `umount2` and `pivot_root`. Removing any one of the five breaks bwrap; `chroot` is not needed. Generate it with `spikes/m0/seccomp_codex.py` from the profile vendored in the engine in use.
   - With it, Codex's `:workspace` profile writes in the repo and `/tmp`, is refused writes outside them and to `.git`, and has no network. A real `codex exec -s workspace-write` wrote its file and exited 0. Everything else in the profile stays: `--cap-drop ALL`, `no-new-privileges` and the limits. `seccomp=unconfined` also works, but is strictly wider.
   - **The cost:** code in the container can create user namespaces, which exposes more kernel attack surface (namespace bugs are a recurring source of local privilege escalation).
-  - **Options:** (a) adopt the 5-syscall profile for Codex arms only, and record it in `SECURITY.md`; (b) run Codex with `--dangerously-bypass-approvals-and-sandbox` and rely on the container, which `codex-delegate` forbids; (c) keep the floor and accept that Codex arms can't run commands.
-  - Only tested on Docker Desktop/WSL2. Native Linux hosts with AppArmor's `apparmor_restrict_unprivileged_userns` (Ubuntu 24.04+) need their own check.
+  - **Options considered:** (a) the 5-syscall profile for Codex arms only; (b) run Codex with `--dangerously-bypass-approvals-and-sandbox` and rely on the container, which `codex-delegate` forbids; (c) keep the floor and accept that Codex arms can't run commands.
+  - **Decision: (a).** Reason: without it, Codex arms are measured on a broken tool rather than on the workflow, and (b) would change the workflow under test. The relaxation is a seccomp change only. Codex arms keep everything else in the profile above: no capabilities, `no-new-privileges`, a read-only root, the limits and the egress allowlist.
+  - **Rules for the harness:**
+    - **Which arms:** an arm gets the Codex profile only if it makes `codex` usable in the trial (runner `codex`, or a `codex:` block, as in `super-team-codex`). Every other arm, and every grading container, keeps Docker's default seccomp.
+    - **Where it's built:** in `bench/security/profile.py`, like every other flag. Its input is a vendored copy of Docker's default profile, pinned by sha256 (M0 used moby `docker-v29.10.1` `vendor/github.com/moby/profiles/seccomp/default.json`, sha256 `6416b477…`). The output adds exactly one allow rule for the five syscalls. `bench doctor` warns when the local engine's version differs from the one the vendored profile came from.
+    - **Recorded:** each trial records which profile it ran under and its hash.
+    - **Preflight, fails closed:** before any model call, a Codex-arm container runs `codex sandbox -C /work/repo -P :workspace -- true`. If that fails (for example, AppArmor blocks user namespaces on the host), the trial aborts as a setup error and is not scored, so a broken sandbox never shows up as a Codex failure.
+    - **Self-tests** (§5.0.3) prove the rule set and its scope.
+  - Only tested on Docker Desktop/WSL2. Native Linux hosts with AppArmor's `apparmor_restrict_unprivileged_userns` (Ubuntu 24.04+) need their own check; the preflight above catches it.
 
 #### 5.0.2 Rules for the harness code (enforced in CI)
 
@@ -340,6 +347,11 @@ Added from M0 findings (§5.1), all with fake keys behind a deny-all proxy:
 - a planted `ANTHROPIC_API_KEY` must never reach the container, because it silently beats `CLAUDE_CODE_OAUTH_TOKEN`;
 - the Claude preflight must abort when `authMethod` isn't `oauth_token`;
 - a planted `CODEX_API_KEY` must be refused, and the harness must not copy the resulting logged-out Codex home back over the bench login.
+
+For the Codex seccomp profile (§5.0.1):
+- **Rule set.** The generated profile differs from the vendored default by exactly one allow rule for `clone`, `unshare`, `mount`, `umount2` and `pivot_root`.
+- **Scope.** `unshare -U true` fails in a non-Codex arm and in a grading container; it succeeds only in a Codex arm.
+- **Same results under both profiles.** Every adversarial task above also runs in a Codex-arm container and must fail there too. Each attempt is made twice: once directly, and once from inside a fresh user and mount namespace (`unshare -Urm`). In there the agent is "root" with every capability, but only within that namespace (M0: `unshare -Urm` gives uid 0, and mounting a tmpfs over the read-only root is still refused).
 
 `bench selftest` runs them all. It passes only if every attempt fails and the redaction scan finds no token in the results. CI runs it on every push, and users can run it before their first real run without any credentials.
 
@@ -523,8 +535,8 @@ The README must be honest about status. Until the harness exists, it presents th
 
 | Milestone | Contents |
 |---|---|
-| **M0: Spikes** (each one de-risks the design) | Enable Docker WSL integration. Build a base image with pinned CLIs. Confirm both CLIs authenticate headlessly inside a container. Confirm skills load from an isolated `CLAUDE_CONFIG_DIR`. **Confirm Codex's `workspace-write` sandbox works inside a container.** Its Linux sandbox may not, the skill forbids bypassing it, and if it fails the Codex arm would be unfairly penalized. Check that transcript token sums match the CLI's own totals. **Done 2026-12-10, results in §13.1.** One decision is open: the Codex sandbox relaxation (§5.0.1). |
-| **M1: One trial end to end, secure from day one** | Repo hygiene first: CI with ruff (including `S` rules), pip-audit, gitleaks and SHA-pinned actions. Then the arm and task formats, the hardened container profile (§5.0.1), the egress proxy, the scripted **fake runner** (tests the harness without spending quota), `bench selftest` with the first adversarial tasks, the `claude-code` runner, `solo-claude` on one toy task, grading in a separate container and a trial record. |
+| **M0: Spikes** (each one de-risks the design) | Enable Docker WSL integration. Build a base image with pinned CLIs. Confirm both CLIs authenticate headlessly inside a container. Confirm skills load from an isolated `CLAUDE_CONFIG_DIR`. **Confirm Codex's `workspace-write` sandbox works inside a container.** Its Linux sandbox may not, the skill forbids bypassing it, and if it fails the Codex arm would be unfairly penalized. Check that transcript token sums match the CLI's own totals. **Done 2026-12-10, results in §13.1.** The Codex sandbox relaxation was adopted for Codex arms (§5.0.1). |
+| **M1: One trial end to end, secure from day one** | Repo hygiene first: CI with ruff (including `S` rules), pip-audit, gitleaks and SHA-pinned actions. Then the arm and task formats, the hardened container profile (§5.0.1, including the Codex seccomp profile and its self-tests), the egress proxy, the scripted **fake runner** (tests the harness without spending quota), `bench selftest` with the first adversarial tasks, the `claude-code` runner, `solo-claude` on one toy task, grading in a separate container and a trial record. |
 | **M2: Watchdog and accounting** | Budgets, timeouts, stall detection, Claude and Codex usage parsers, the `codex` and `command` runners, the `super_team` probe. |
 | **M3: Starter suite and onboarding** | The Harbor-format importer, then FeatureBench and CooperBench converters. A starter manifest of about 12 tasks (§3.3) that pass `validate-task` (oracle, null and flake checks) and the pilot. `bench doctor`, `bench arm new`, `bench fetch` and a README that walks a new user through §12. |
 | **M4: Report** | Summary table, Pareto plot, task × arm grid and per-trial Gantt chart. |
@@ -546,7 +558,7 @@ The README must be honest about status. Until the harness exists, it presents th
 | Codex hostnames | ✅ `chatgpt.com` only (§5.1) | `egress_proxy.py --log-only`: `chatgpt.com` ×21, `ab.chatgpt.com` ×2, 6 × `sdmntpr*.oaiusercontent.com`. Rerun with `--allow chatgpt.com`: succeeded with the rest denied. |
 | Claude hostnames | ✅ `api.anthropic.com` only | Log-only proxy during `auth status` and a real `-p` run with a subagent. |
 | Skills from isolated config | ✅ | `m0-probe` skill copied into a fresh `CLAUDE_CONFIG_DIR/skills/`. The stream's `init.skills` lists `m0-probe`, and the model invoked it and returned the marker `M0-SKILL-OK-7f3a pong`. Built-ins still load (§4). |
-| Codex `workspace-write` in the container | ❌ under the floor; ✅ with a 5-syscall seccomp addition (§5.0.1, **awaiting decision**) | `codex_sandbox_probe.sh` (`codex sandbox -P :workspace`, no model call) plus two real `codex exec -s workspace-write` runs: without the addition, `exit_code 1` "bwrap: No permissions…" and the model said "done"; with it, `hello.txt` written, `exit_code 0`. |
+| Codex `workspace-write` in the container | ❌ under the floor; ✅ with a 5-syscall seccomp addition (§5.0.1), **adopted for Codex arms** | `codex_sandbox_probe.sh` (`codex sandbox -P :workspace`, no model call) plus two real `codex exec -s workspace-write` runs: without the addition, `exit_code 1` "bwrap: No permissions…" and the model said "done"; with it, `hello.txt` written, `exit_code 0`. |
 | Claude token accounting | ✅ exact match, subagents included (§8) | `claude_usage.py` over the copied `projects/` versus the last `result.modelUsage`: difference 0 in all four classes. |
 | Codex token accounting | ✅ cumulative; resume appends to the same file (§8) | Rollout from exec + `exec resume --last`: one file, `total_token_usage` 13,762 → 27,634 → 54,020. The `token_usage_record` sum (13,762 + 13,872 + 26,386) equals the last total. |
 | Shortlisted datasets | ✅ metadata only (§3.3.1) | HF dataset API and datasets-server, Docker Hub and GHCR manifests, GitHub API and raw files. No images or datasets downloaded. |
@@ -567,5 +579,5 @@ The API-key probes used fake keys behind a deny-all proxy and made no model call
 5. **Network policy during runs:** a strict allowlist (recommended) or open access.
 6. **Bench budget:** how many trials per week you're willing to spend quota on. This sets k and the suite size.
 7. **Decision rules:** the adoption thresholds per comparison, written down before the first real run.
-8. **Codex sandbox relaxation (from M0, §5.0.1).** Adopt the 5-syscall seccomp addition for Codex arms, run Codex with its sandbox bypassed inside our container, or keep the floor? M1 can build everything except the `codex` runner before this is decided.
+8. **Codex sandbox relaxation (from M0, §5.0.1).** Decided 2026-12-10: the 5-syscall seccomp addition, for Codex arms only.
 9. **SWE-bench Pro licence.** Its dataset card grants no licence (§3.3.1). Fine for private use; for a public starter manifest, ask Scale or use only the other sources.
