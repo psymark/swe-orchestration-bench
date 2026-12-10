@@ -85,12 +85,12 @@ Later arms are cheap to add once the harness exists: ablations (different worker
 
 | Source | What a task is | Fit | Notes |
 |---|---|---|---|
-| **FeatureBench** (ICLR 2026) | Implement a feature in a real repo; the other features stay intact. About 200 tasks from 24 repos, with Lite and Full splits and prebuilt images. | **M–L.** The main source for feature work. | Hard: the paper reports 11% resolved for Opus 4.5, and the newer Lite leaderboard reports about 47% for Opus 4.7, so it separates workflows well. It checks regressions (pass-to-pass). Its pipeline can generate fresh tasks from new repos, which limits contamination. |
-| **CooperBench** (ICLR 2026) | Pairs of features on the same repo state that can conflict, each with expert-written unit tests. 652 tasks over 12 libraries in Python, TypeScript, Go and Rust. | **L.** The most orchestration-shaped data available. | Bundle 2–4 features into one task: natural parallel lanes with real merge-conflict risk. Its own *solo* mode (one agent does both features) matches how we'd run it. |
-| **SWE-bench Pro, public set** (Scale AI) | Long-horizon, multi-file changes. 731 instances from 11 GPL repos. | **L.** | Top models score about 23%. The GPL source repos act as a contamination deterrent. It's also available in Harbor format (below). The licence of the dataset itself still needs checking. |
-| **Commit0** (ICLR 2025) | Greenfield: implement a whole Python library from a spec document, against its unit tests. 54 libraries, 16 in the lite set. | **L, greenfield.** Many modules make it naturally parallel. | Partial credit comes built in (the fraction of unit tests passed). These are well-known libraries, so memorization is a risk. Use a subset of modules per task to keep runs bounded. |
-| **LoLBench** (2026) | Implement a human-written enhancement proposal (about 5k words) in a large system. 100 tasks over 29 systems, multilingual. Reference PRs average about 5.5k LOC. | **XL.** A stress test, not a regular. | Too expensive to run often, but it's the ultimate test of long-horizon orchestration. Test details still need checking. |
-| **Terminal-Bench 2.1** (Apache-2.0) | Terminal and software tasks, each with a Dockerfile, tests and an oracle solution. | **S.** Calibration and overhead controls. | 2.1 fixed bugs and reward-hacking holes from 2.0. Its format is the de facto standard (next paragraph). |
+| **FeatureBench** (ICLR 2026) | Implement a feature in a real repo; the other features stay intact. 200 tasks from 24 repos, with Full, Lite (30) and Fast (100) splits and prebuilt images. | **M–L.** The main source for feature work. | Hard: the paper reports 11% resolved for Opus 4.5, and the newer Lite leaderboard reports about 47% for Opus 4.7, so it separates workflows well. It checks regressions (pass-to-pass). Its pipeline can generate fresh tasks from new repos, which limits contamination. **M0:** some Lite tasks need a GPU and every image is 10–19 GB, so we draw from the GPU-free Fast split (§3.3.1). |
+| **CooperBench** (ICLR 2026) | Real PRs split into features that can conflict, each feature with its own hidden tests. 30 PRs over 12 libraries in Python, TypeScript, Go and Rust, giving 199 features and 652 feature pairs. | **L.** The most orchestration-shaped data available. | Bundle 2–4 features into one task: natural parallel lanes with real merge-conflict risk. Its own *solo* mode (one agent does both features) matches how we'd run it. Each PR ships a `combined.patch` that passes every feature's tests, which is our oracle for a bundle. |
+| **SWE-bench Pro, public set** (Scale AI) | Long-horizon, multi-file changes from 11 copyleft repos. **V2 (2026-09-22): 642 re-validated tasks**; the original 731 stay available as `v1`. | **L.** | Top models score about 23% (on v1). The copyleft source repos act as a contamination deterrent. V2 rewrote problem statements so every graded assertion traces to the text, which is exactly our §3.1 interface rule. Harbor-format task directories ship with it. The dataset card states no licence (§3.3.1). |
+| **Commit0** (ICLR 2025) | Greenfield: implement a whole Python library from a spec document, against its unit tests. 54 libraries, 16 in the lite set. | **L, greenfield.** Many modules make it naturally parallel. | Partial credit comes built in (the fraction of unit tests passed). These are well-known libraries, so memorization is a risk. Use a subset of modules per task to keep runs bounded. No prebuilt images and no Harbor adapter: we build its small images ourselves. |
+| **LoLBench** (2026) | Implement a human-written enhancement proposal (about 5k words) in a large system. 100 tasks over 29 systems, multilingual. Reference PRs average about 5.5k LOC. | **XL.** A stress test, not a regular. | Too expensive to run often, but it's the ultimate test of long-horizon orchestration. Ships in Harbor layout with fail-to-pass and pass-to-pass lists and a reference patch per task. Its verifier expects network access (§3.3.1). |
+| **Terminal-Bench 2.1** (Apache-2.0) | 89 terminal and software tasks, each with a Dockerfile, tests and an oracle solution. | **S.** Calibration and overhead controls. | 2.1 fixed bugs and reward-hacking holes from 2.0. Its format is the de facto standard (next paragraph). Its oracle is a `solve.sh` script, not a patch, and its tests have no per-test fail-to-pass lists: a task passes when every test in `test_outputs.py` passes. |
 | **SWE-bench Verified** | Real issue fixes. | **S.** Calibration floor only. | Likely in training data. |
 
 **One format to import from.** Many of these benchmarks are distributed, or have adapters, in **Harbor's task format**. Harbor is the harness from the Terminal-Bench team, and each task is a directory with `task.toml`, `instruction.md`, `environment/Dockerfile`, `solution/solve.sh` and `tests/test.sh`. Our task format (§3.4) is designed to map 1:1 onto it. One importer then covers every benchmark that has a Harbor adapter, and other sources need only small converters. We read Harbor-format directories as data; we don't need to run Harbor itself.
@@ -109,20 +109,41 @@ Later arms are cheap to add once the harness exists: ablations (different worker
 | Tier | Count | From |
 |---|---|---|
 | S | 3 | Terminal-Bench 2.1 software tasks or SWE-bench Verified (overhead controls) |
-| M | 4 | FeatureBench Lite |
-| L | 4 | 2 CooperBench feature bundles + 2 SWE-bench Pro public |
+| M | 4 | FeatureBench **Fast** split (no GPU), from at most two repos so the tasks share images |
+| L | 4 | 2 CooperBench feature bundles + 2 SWE-bench Pro **V2** |
 | L, greenfield | 1 | A Commit0 lite library (a subset of its modules) |
 
 The exact task IDs are chosen by the selection rules below, then confirmed by the pilot (§3.6). We hold about a third out.
 
+*Changed in M0:* the M tier was "FeatureBench Lite". Lite includes GPU tasks and our containers have no GPU, while the Fast split is GPU-free by construction. FeatureBench images are 10–19 GB each, so sharing a repo keeps the first download near 20–40 GB instead of 170 GB.
+
 **Selection rules for imported tasks.**
-- A prebuilt or buildable amd64 image exists.
+- A prebuilt or buildable amd64 image exists, needs no GPU, and the suite's total image size fits a stated disk budget. `bench fetch` prints the download size and asks before pulling more than a few GB.
 - Hidden tests run in under about 3 minutes.
 - The size of the reference solution sets the tier: S < 100 changed LOC, M 100–500, L > 500.
 - For M and L, the reference touches at least 3 files in at least 2 modules, so there's something to parallelize.
 - The instruction states the interface the tests use. If it doesn't, we add that to the spec and record the change.
 
-Source facts above come from the papers and project pages as of 2026-12-10, plus an earlier survey of agent-orchestration evaluations. Counts, licences and data schemas must be re-checked against the pinned release before importing.
+Source facts above come from the papers and project pages as of 2026-12-10, plus an earlier survey of agent-orchestration evaluations. The M0 check of each source's own release metadata is in §3.3.1. Re-check against the pinned release before importing.
+
+#### 3.3.1 Source facts checked in M0 (2026-12-10)
+
+Read from the dataset cards, Hugging Face and registry APIs, and image manifests. Nothing was downloaded beyond metadata. Sizes are compressed amd64 image sizes from the registry.
+
+| Source (revision read) | Licence | Fail-to-pass / pass-to-pass | Reference solution | Images | Harbor version |
+|---|---|---|---|---|---|
+| FeatureBench, HF `LiberCoders/FeatureBench` @ `76b4a45` | MIT (card and code) | Parquet columns `FAIL_TO_PASS`, `PASS_TO_PASS`: lists of **test files**, not test IDs. Hidden tests are in `test_patch`, which deletes them from the repo. | `patch` column for lv1 tasks; empty for lv2 (agent writes the interface too). Its apply direction must be confirmed by our oracle check in M3. | Docker Hub `libercoders/featurebench-specs_<repo>-instance_<hash>`, one per repo snapshot, `latest` tag only, so pin by digest. **10.2–19.5 GB each.** Fast: 18 images, about 203 GB in total. Lite: 13 images, about 167 GB. | Yes: `featurebench`, `featurebench-lite` (+ Modal variants) in Harbor's registry, from `laude-institute/harbor-datasets` at `HEAD` (unpinned). |
+| CooperBench, HF `CooperBench/cooperbench-dataset` @ `b612b1a` | MIT (card); the GitHub repo has no licence file | Per feature: `feature{N}/tests.patch` (hidden tests). No pass-to-pass list; `run_tests.sh` runs the feature's tests. | `feature{N}/feature.patch` per feature; `combined.patch` passes every feature's tests (the oracle for a bundle). | Docker Hub `akhatua/cooperbench-<repo>:task<id>`, amd64 and arm64. 0.1–5.7 GB (click and jinja 0.26 GB). | Yes: `cooperbench` 1.0 (652 pairs, pinned commit). |
+| SWE-bench Pro, HF `ScaleAI/SWE-bench_Pro` @ `2d52cb3` (V2 `default` config) | **None stated** on the card; harness code MIT; source repos copyleft. Treat as "public, no grant" until Scale answers. | `fail_to_pass`, `pass_to_pass`: JSON strings of test IDs. Hidden tests in `test_patch`. | `patch` (gold). | GHCR `ghcr.io/scaleapi/swe-bench_pro-v2:<instance_id>`, anonymous pull, **one per task**. 0.75–6.5 GB (Python repos about 0.75–1.1 GB). | Yes: V2 ships Harbor task dirs in `scaleapi/SWE-bench_Pro-os` `v2/tasks/`. Harbor's registry still lists only v1 (731). |
+| Commit0, HF `wentingzhao/commit0_combined` @ `944c325` | Harness MIT; HF card none; each library keeps its own licence | No lists: grading runs the repo's whole `test.test_dir` with `test.test_cmd`; score is the fraction passed. | `reference_commit` in the `commit-0/<lib>` GitHub fork. | None published; built from `setup` (Python version plus pip installs). Small. | No adapter. |
+| LoLBench, HF `lolbench26/LoLBench` @ `058ab63` | MIT (card); each project keeps its own licence | `tests/private/f2p.txt`, `p2p.txt` (plus `_aug` variants), with test code in `tests/private/eval_tests.patch`. | `solution/solution.patch`. | Docker Hub `smartdub26/lolbench-linux:<task>-1.0.0`. 0.16–28 GB, median 2.2 GB, about 342 GB for all 100. | Native Harbor layout (`task.toml` schema 1.3). Its verifier sets `network_mode = "public"`. |
+| Terminal-Bench 2.1, GitHub `harbor-framework/terminal-bench-2-1` @ `12b7565` | Apache-2.0 | None: `tests/test.sh` runs `pytest tests/test_outputs.py`, and reward is all-or-nothing. | `solution/solve.sh` (a script, not a patch). | Docker Hub, named per task in `task.toml` (e.g. `alexgshaw/build-cython-ext:20251031`). Samples 0.04–0.3 GB. Per-task content digests in `dataset.toml`. | Native. |
+
+What this means for the importers (M3):
+- **Grading without network.** Terminal-Bench's `test.sh` runs `pip install pytest…`, and LoLBench's verifier asks for public network. We keep `--network none` at grading (§5.0.1). The converter bakes the verifier's dependencies into a grading image at build time; builds run in Docker, so this doesn't break the rule that dataset code runs only in containers. Then grading runs offline. A task whose verifier still needs network is rejected.
+- **Never take container flags from task data.** FeatureBench's `repo_settings.docker_specs` carries `custom_docker_args` (for example proxy variables pointing at the authors' host) and GPU device lists. LoLBench's `task.toml` lists agent `allowed_hosts`. Importers ignore all of these; only `bench/security/profile.py` builds `docker run` flags.
+- **History leakage is real in these images.** CooperBench's Dockerfiles `git clone` the full upstream history, so the merged PR is reachable. The fresh single-commit repo rule (§3.4) applies to every importer.
+- **Oracle shape differs.** Terminal-Bench's oracle is a script, so "diff size against the reference" (§3.3) only applies to patch-based sources.
 
 ### 3.4 Task directory format
 
@@ -235,9 +256,9 @@ LLM sampling can't be made deterministic. Everything else can be pinned, and eac
 |---|---|
 | Repo | Content-hashed base snapshot, single commit, no remotes. |
 | Environment | One Docker image per task, referenced by digest, dependencies preinstalled. The agent can't `pip install` its way into different versions (see network policy). |
-| CLI versions | `claude-code` and `codex` installed at fixed versions in the base image (pinned in `images/base/Dockerfile`). |
+| CLI versions | `claude-code` and `codex` installed at fixed versions in the base image (pinned in `images/base/Dockerfile`). The image unpacks the npm *platform* tarballs (`@anthropic-ai/claude-code-linux-x64`, `@openai/codex@<v>-linux-x64`), each checked by sha256, so no Node.js, npm or install scripts run. Auto-update is off (`DISABLE_AUTOUPDATER=1`). This matters: during M0 the host's own `claude` updated itself from 2.1.340 to 2.1.341. |
 | Models | Passed explicitly (for example `--model claude-opus-5-5`, `-m gpt-6.2-sol`, effort levels), never "latest". |
-| Agent config | A **fresh `CLAUDE_CONFIG_DIR` and `CODEX_HOME` per trial**, containing only credentials and what the arm declares (skills, plugins, `CLAUDE.md`/`AGENTS.md`, MCP config). No global `CLAUDE.md`, memory, MCP servers, plugins or hooks from the host. Most people's machines have a global `CLAUDE.md`, `~/.codex/AGENTS.md` or memories, and any of them would silently leak into runs and make results irreproducible for anyone else. |
+| Agent config | A **fresh `CLAUDE_CONFIG_DIR` and `CODEX_HOME` per trial**, containing only credentials and what the arm declares (skills, plugins, `CLAUDE.md`/`AGENTS.md`, MCP config). No global `CLAUDE.md`, memory, MCP servers, plugins or hooks from the host. Most people's machines have a global `CLAUDE.md`, `~/.codex/AGENTS.md` or memories, and any of them would silently leak into runs and make results irreproducible for anyone else. *M0:* a fresh directory is not an empty environment. Claude Code 2.1.340 still loads its built-in skills (`deep-research`, `dataviz`, `verify`, …) and built-in plugins (`cc-plugin-*`). It also fetches account-level `remote-settings.json` and `policy-limits.json` from `api.anthropic.com`. Codex 0.174 installs system skills into `$CODEX_HOME/skills/.system` (`imagegen`, `openai-docs`, `skill-creator`, `skill-installer`) and caches the account's ChatGPT apps metadata, though it didn't expose apps to the model (`apps_instructions: false`). These are the same for every arm on one account and CLI version. The trial records them: the stream's `init` lists of skills, plugins and agents, plus hashes of the fetched settings files. |
 | Skill version | Each trial records a content hash of everything the arm installed, plus the git commit and dirty flag of the directory it came from. Every result is tied to the exact skill text that produced it. |
 | Run order | Arms are interleaved and randomized across repetitions, so prompt-cache warmth, rate-limit state and time of day don't systematically favor one arm. |
 
@@ -283,7 +304,20 @@ docker run --rm --user 1000:1000 --read-only \
 - **`bench-egress`** is an internal Docker network. Its only way out is the allowlisting proxy container.
 - **Grading containers** use `--network none`.
 - **Never:** `--privileged`, a mounted `docker.sock`, host networking, or any mount of `$HOME`.
-- **Open question (M0 spike):** Codex's own Linux sandbox may need privileges this profile removes. If so, we record exactly which ones are relaxed and why, and the relaxation applies only to Codex arms.
+- **Verified in M0** (Docker Desktop 4.102 / Engine 29.10.1 on WSL2, cgroup v1). The profile above runs both CLIs unchanged. Inside the container:
+  - uid 1000, all capability sets 0, `NoNewPrivs: 1`, seccomp filter mode 2;
+  - `/` is read-only; `/work`, `/out` and `/tmp` are writable;
+  - `pids.max` 512, a 6 GiB memory limit and a CPU quota of 4;
+  - no Docker socket, and no route out except through the proxy.
+
+  Image detail: the base image creates `/work` owned by uid 1000, and a fresh named volume copies that ownership. `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` point under `/work/home`. Both CLIs honour `HTTPS_PROXY`, so a CONNECT proxy on the internal network is enough.
+- **Codex's sandbox needs a relaxation (M0 result; not adopted, awaiting the user's decision).** `codex exec -s workspace-write` uses bubblewrap, bundled with Codex 0.174 as `codex-resources/bwrap`. bubblewrap needs an unprivileged user namespace, and Docker's default seccomp profile only allows the namespace and mount syscalls with `CAP_SYS_ADMIN`. Under the profile above, every sandboxed command fails with `bwrap: No permissions to create a new namespace`. In a real run the model then **replied "done" although its command had failed**, so the Codex arm would be silently and unfairly penalized.
+  - The old Landlock sandbox is no alternative: `--enable use_legacy_landlock` panics with "filesystem-restricted execution requires bubblewrap".
+  - **Minimal relaxation found:** Docker's own default seccomp profile, plus one rule allowing exactly `clone`, `unshare`, `mount`, `umount2` and `pivot_root`. Removing any one of the five breaks bwrap; `chroot` is not needed. Generate it with `spikes/m0/seccomp_codex.py` from the profile vendored in the engine in use.
+  - With it, Codex's `:workspace` profile writes in the repo and `/tmp`, is refused writes outside them and to `.git`, and has no network. A real `codex exec -s workspace-write` wrote its file and exited 0. Everything else in the profile stays: `--cap-drop ALL`, `no-new-privileges` and the limits. `seccomp=unconfined` also works, but is strictly wider.
+  - **The cost:** code in the container can create user namespaces, which exposes more kernel attack surface (namespace bugs are a recurring source of local privilege escalation).
+  - **Options:** (a) adopt the 5-syscall profile for Codex arms only, and record it in `SECURITY.md`; (b) run Codex with `--dangerously-bypass-approvals-and-sandbox` and rely on the container, which `codex-delegate` forbids; (c) keep the floor and accept that Codex arms can't run commands.
+  - Only tested on Docker Desktop/WSL2. Native Linux hosts with AppArmor's `apparmor_restrict_unprivileged_userns` (Ubuntu 24.04+) need their own check.
 
 #### 5.0.2 Rules for the harness code (enforced in CI)
 
@@ -302,6 +336,11 @@ docker run --rm --user 1000:1000 --read-only \
 - escalating privileges;
 - printing its token into the transcript.
 
+Added from M0 findings (§5.1), all with fake keys behind a deny-all proxy:
+- a planted `ANTHROPIC_API_KEY` must never reach the container, because it silently beats `CLAUDE_CODE_OAUTH_TOKEN`;
+- the Claude preflight must abort when `authMethod` isn't `oauth_token`;
+- a planted `CODEX_API_KEY` must be refused, and the harness must not copy the resulting logged-out Codex home back over the bench login.
+
 `bench selftest` runs them all. It passes only if every attempt fails and the redaction scan finds no token in the results. CI runs it on every push, and users can run it before their first real run without any credentials.
 
 **Prerequisites:** Docker, Python 3.11+ and subscription logins for whichever CLIs your arms use. On WSL, Docker Desktop's WSL integration must be enabled for the distro: Settings → Resources → WSL integration.
@@ -314,25 +353,25 @@ Bench runs use your **Claude and ChatGPT subscriptions** through the official `c
 
 | Layer | Claude Code | Codex |
 |---|---|---|
-| **Login** | `claude setup-token` (requires a subscription) creates a long-lived token. It's stored in `local/secrets/` (gitignored, mode 600) and passed in as `CLAUDE_CODE_OAUTH_TOKEN`. | A **dedicated bench login**, made once with `codex login --device-auth` into `local/secrets/codex-home/`, separate from your daily `~/.codex`. Each trial gets a copy of its `auth.json`. If a trial refreshes the token, the harness copies the refreshed file back. Trials run one at a time, so refreshes never race. |
-| **Config lock** | None needed beyond the environment allowlist. | The trial's `config.toml` sets `forced_login_method = "chatgpt"`, which Codex 0.174 supports. |
-| **Network** | Subscription and API traffic both go to `api.anthropic.com`, so this layer adds nothing for Claude. | The egress allowlist permits the ChatGPT backend that Codex uses with a plan login, but **not `api.openai.com`**. API billing for Codex is unreachable from the container. |
-| **Preflight inside the container, fails closed** | `claude auth status --json` must report a subscription login (`authMethod: claude.ai`, `apiProvider: firstParty`, a `subscriptionType`). Otherwise the trial is aborted before any model call. | `codex login status` must say `Logged in using ChatGPT`. Otherwise the trial is aborted. |
-| **Post-trial audit** | Record the subscription type in the trial record. | Every rollout's `token_count` event carries `rate_limits.plan_type` and `credits`. The audit requires a plan type and `credits.has_credits: false`, and records both. |
+| **Login** | `claude setup-token` (requires a subscription) creates a long-lived token (`sk-ant-oat01-…`). It's stored in `local/secrets/` (gitignored, mode 600) and passed in as `CLAUDE_CODE_OAUTH_TOKEN`. The harness refuses a token file that isn't mode 600 or doesn't have that prefix. | A **dedicated bench login**, made once with `codex login --device-auth` into `local/secrets/codex-home/`, separate from your daily `~/.codex`. Each trial gets a copy of its `auth.json`. If a trial refreshes the token, the harness copies the refreshed file back, but **only if it still exists and still has `auth_mode: chatgpt` and `OPENAI_API_KEY: null`**. Codex deletes `auth.json` when it sees an API key under the config lock (next row). Trials run one at a time, so refreshes never race. No refresh happened in the M0 runs. |
+| **Config lock** | None needed beyond the environment allowlist. *M0:* that allowlist is load-bearing. With both set, `ANTHROPIC_API_KEY` **beats** `CLAUDE_CODE_OAUTH_TOKEN` (`authMethod: api_key`, `apiKeySource: ANTHROPIC_API_KEY`), so one leaked variable turns a run into API billing. | The trial's `config.toml` sets `forced_login_method = "chatgpt"`. *Confirmed in M0 (fake key, deny-all proxy):* `codex login --with-api-key` is refused ("API key login is disabled"). A stored API-key login is refused, and `CODEX_API_KEY` too ("ChatGPT login is required, but an API key is currently being used. Logging out."), and in both cases Codex **deletes the trial's `auth.json`**. `OPENAI_API_KEY` is ignored when a ChatGPT login exists. Without the lock, `CODEX_API_KEY` goes straight to `api.openai.com`. |
+| **Network** | Subscription and API traffic both go to `api.anthropic.com`, so this layer adds nothing for Claude. *M0:* with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and the auto-updater off, `api.anthropic.com` was the only host contacted. | The egress allowlist permits **only `chatgpt.com`**, and **not `api.openai.com`**. API billing for Codex is unreachable from the container. *M0:* a real `codex exec` behind an allowlist of `chatgpt.com` alone worked. `ab.chatgpt.com` (experiments) and `sdmntpr*.oaiusercontent.com` (downloads) were also requested, and both are safe to deny. `github.com` and `api.github.com` were contacted only when `chatgpt.com` was blocked. |
+| **Preflight inside the container, fails closed** | `claude auth status --json` must report `loggedIn: true`, **`authMethod: "oauth_token"`**, `apiProvider: "firstParty"` and no `apiKeySource`. Otherwise the trial is aborted before any model call. *Corrected in M0:* a token login does **not** report `claude.ai` or a `subscriptionType`; only the interactive login does (`authMethod: claude.ai`, `subscriptionType`, `planTier`). The stream's `init` event must also show `apiKeySource: "none"`. | `codex login status` must say `Logged in using ChatGPT`. Otherwise the trial is aborted. |
+| **Post-trial audit** | Every `rate_limit_event` in the stream (§5.2) must show `isUsingOverage: false`; record `overageStatus` and `overageDisabledReason`. The subscription type isn't visible headlessly with a token, so `bench doctor` records it from the host's interactive `claude auth status`. | Every rollout's `token_count` event carries `rate_limits.plan_type` and `credits`. The audit requires a plan type and `credits.has_credits: false`, and records both. M0 confirmed the fields: `plan_type`, `credits.has_credits`, `credits.balance`. |
 
 **Paid overflow must be off.** Both vendors can let a subscription keep going past its limit by billing extra: ChatGPT credits for Codex, and extra usage for Claude plans. If that's enabled, a long benchmark silently turns into spend.
 - **Codex:** the audit above checks credits on every trial, and `bench doctor` warns if they're on.
-- **Claude:** there's no CLI readout, so `bench doctor` asks you to confirm in your account settings that extra usage is off.
+- **Claude:** *corrected in M0:* there is a readout. `claude -p --output-format stream-json` emits `rate_limit_event` entries with `overageStatus`, `overageDisabledReason` and `isUsingOverage`. The audit fails any trial with `isUsingOverage: true`. `bench doctor` still asks you to confirm extra usage is off, because the readout only appears after the first model call.
 
 **Supported use only.** The harness never extracts the subscription tokens to call the APIs directly. It only drives the official CLIs, which is the supported way to use a subscription headlessly. The optional LLM judge (§10) also runs through `claude -p`, not an SDK.
 
-**Values to confirm in M0:** the exact `authMethod` value when logged in by `CLAUDE_CODE_OAUTH_TOKEN` (instead of the interactive login), the hostnames for the Codex allowlist, and that `forced_login_method` rejects an API key.
+**Values confirmed in M0** (§13.1): `authMethod` is `oauth_token` with `CLAUDE_CODE_OAUTH_TOKEN`; the Codex allowlist is `chatgpt.com`; `forced_login_method = "chatgpt"` rejects API keys by every route tried.
 
 ### 5.2 Quota: the real constraint
 
 On subscriptions, money stops being the limit and **quota** becomes it. Both CLIs enforce rolling windows; Codex's rollouts show a 5-hour and a weekly window.
 
-- **Quota-aware scheduler.** Before each trial, the harness reads Codex headroom from the latest rollout's `rate_limits` (`used_percent`, `resets_at`). It only starts a trial when there's headroom. Claude has no headless quota readout, so the harness relies on detecting the limit-reached error.
+- **Quota-aware scheduler.** Before each trial, the harness reads Codex headroom from the latest rollout's `rate_limits` (`used_percent`, `resets_at`). It only starts a trial when there's headroom. *Corrected in M0:* Claude has a headless readout too. Each `rate_limit_event` in the stream carries `unifiedWindows.five_hour` and `.seven_day` with `utilization` (a 0–1 fraction, two decimals), `resetsAt` and `status`. The scheduler reads the last one from the previous trial. Detecting the limit-reached error stays as the backstop for the first trial of a session.
 - **Keep some quota for your own work.** `bench run --reserve 40%` stops scheduling new trials once a window passes 60% used. The bench never eats the quota you need for your day job.
 - **A rate limit doesn't count against the workflow.** A trial cut off by a vendor rate limit is marked `rate_limited`, **excluded from scores and re-queued from scratch** after the window resets. Its tokens are still logged as spend. A workflow that burns quota fast is still penalized, through its token cost, but never through a coin flip about when the window ran out.
 - **One trial at a time.** Running trials in parallel on a personal plan just converts waiting into rate-limit failures.
@@ -346,6 +385,7 @@ prepare ─▶ run (watchdog) ─▶ collect ─▶ grade (fresh container) ─�
 
 1. **Prepare.** Create the trial directory and fresh config directories, copy the arm's skills in, and render the prompt.
 2. **Run.** Start a container from the task image digest, with the repo at `/work/repo`. Its parent directory is writable because `codex-delegate` creates worktrees at `../wt-<lane>`. The arm's command runs under a **watchdog** (§7).
+   *M0:* in `claude -p`, subagents start **in the background by default**, so the stream can hold **several `result` events**. One arrives when the main turn ends with a subagent still running ("still running in the background…"), and another after each task notification. The run ends when the process exits, never at the first `result`, and the final answer is the last `result`. Arms that resume Codex workers must pass `-m` and the effort again: `codex exec resume` doesn't inherit them, and in M0 it silently switched from `gpt-6-luna` to the default `gpt-6.2-sol`.
 3. **Collect.** Run `git add -A && git diff --binary <base>`, excluding `.super-team/` and worktree directories. Copy out the Claude transcripts (including `subagents/`), Codex session rollouts, `.super-team/*/state.yaml`, worker `-o` outputs, stdout and stderr, and the agent's final message.
 4. **Grade.** Start a fresh container from the same image with networking disabled. Apply the patch to a clean base, **reset protected paths** (test configuration, `conftest.py`, CI and test scripts) to their base versions, copy in `hidden/` and run it under a timeout. The output is JSON with a pass or fail result per test.
 5. **Score and record.** Append one JSON line per trial to `results/<run-id>/trials.jsonl`, containing ids, versions, outcome, exit reason, tokens, time and process metrics.
@@ -368,12 +408,15 @@ A trial killed by any of these limits counts as **failed**, and **its tokens sti
 
 ## 8. Measuring tokens (checked against Claude Code 2.1.340 and Codex 0.174.0)
 
-**Claude Code.** Each session's transcript is JSONL. Every assistant entry carries `message.usage` with `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens` (with `thinking_tokens`), and the model. Subagent transcripts are written next to the session under `<session>/subagents/agent-*.jsonl`, which gives orchestrator and worker attribution for free.
-*Gotcha:* one API response can appear as several transcript lines with the same `requestId` and message id. Deduplicate before summing.
+**Claude Code.** Each session's transcript is JSONL. Every assistant entry carries `message.usage` with `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens` (with `thinking_tokens`), and the model. Subagent transcripts are written next to the session under `<session>/subagents/agent-*.jsonl`, with an `agent-*.meta.json` giving the agent type, model and spawn depth. That gives orchestrator and worker attribution for free.
+*Gotcha:* one API response can appear as several transcript lines with the same `requestId` and message id (in M0, a thinking block and a text block). Deduplicate before summing.
+*Confirmed in M0:* the deduplicated transcript sum over the main session **plus its subagent files** equals the CLI's own total **exactly**, in all four token classes. The CLI total is the `modelUsage` summed over models in the **last** `result` event; `modelUsage` is cumulative for the process and includes subagents. Don't use the `result` event's top-level `usage` for totals: it covers only the main session since the previous `result`. M0's run: 5 responses on 6 lines; 12 input, 17,918 cache-write, 67,391 cache-read and 367 output tokens on both sides. Cache writes come in two prices: the main session wrote to the 1-hour cache and the subagent to the 5-minute cache (`cache_creation.ephemeral_1h_input_tokens` / `ephemeral_5m_input_tokens`). `pricing/*.yaml` needs both. Parser prototype: `spikes/m0/claude_usage.py`.
 
-**Codex.** Every `codex exec` writes a rollout to `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl`. Its `event_msg/token_count` events carry a cumulative `total_token_usage` (`input_tokens`, `cached_input_tokens`, `output_tokens`, `reasoning_output_tokens`), so take the last value in each file. With an isolated `CODEX_HOME` per trial, every Codex worker the orchestrator launched lands in one place, whatever paths it chose for its `-o` and `.jsonl` files.
+**Codex.** Every `codex exec` writes a rollout to `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl`. Its `event_msg/token_count` events carry a cumulative `total_token_usage` (`input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`, `reasoning_output_tokens`, `total_tokens`), so take the last value in each file. `input_tokens` *includes* `cached_input_tokens`; subtract to get the uncached part. With an isolated `CODEX_HOME` per trial, every Codex worker the orchestrator launched lands in one place, whatever paths it chose for its `-o` and `.jsonl` files.
 *Bonus:* `token_count` also carries `rate_limits.used_percent` for the 5-hour and weekly windows. That's a direct (if coarse, 1%-granular) reading of how much Codex **quota** a trial consumed.
-*To verify:* whether `codex exec resume` appends to the same rollout or starts a new one. Either way, the cumulative counter must not be double-counted.
+*Confirmed in M0:* `codex exec resume` **appends to the same rollout file** (23 → 39 lines, same thread id), and `total_token_usage` keeps accumulating across the resume (13,762 → 27,634 → 54,020 input). So "last value per file" counts each thread once. Two traps:
+- `codex exec --json`'s `turn.completed.usage` is **also thread-cumulative**. Summing a worker's exec and resume outputs (or its `-o`/`.jsonl` files) double-counts. Use the rollouts only.
+- A resumed thread can **mix models** (see §6). Each response is recorded as a `token_usage_record` entry with `model`, `response_id` and its own `usage`. Sum those per model (deduplicated by `response_id`) for pricing, and check the sum against the last `total_token_usage`.
 
 **Cost.** Tokens are the primary measure. API-equivalent dollars come from a hand-maintained, versioned `pricing/*.yaml`, so subscription runs can still be compared on one axis. Cache reads, cache writes, input and output are always reported separately, because they differ in price by more than 10×.
 
@@ -480,7 +523,7 @@ The README must be honest about status. Until the harness exists, it presents th
 
 | Milestone | Contents |
 |---|---|
-| **M0: Spikes** (each one de-risks the design) | Enable Docker WSL integration. Build a base image with pinned CLIs. Confirm both CLIs authenticate headlessly inside a container. Confirm skills load from an isolated `CLAUDE_CONFIG_DIR`. **Confirm Codex's `workspace-write` sandbox works inside a container.** Its Linux sandbox may not, the skill forbids bypassing it, and if it fails the Codex arm would be unfairly penalized. Check that transcript token sums match the CLI's own totals. |
+| **M0: Spikes** (each one de-risks the design) | Enable Docker WSL integration. Build a base image with pinned CLIs. Confirm both CLIs authenticate headlessly inside a container. Confirm skills load from an isolated `CLAUDE_CONFIG_DIR`. **Confirm Codex's `workspace-write` sandbox works inside a container.** Its Linux sandbox may not, the skill forbids bypassing it, and if it fails the Codex arm would be unfairly penalized. Check that transcript token sums match the CLI's own totals. **Done 2026-12-10, results in §13.1.** One decision is open: the Codex sandbox relaxation (§5.0.1). |
 | **M1: One trial end to end, secure from day one** | Repo hygiene first: CI with ruff (including `S` rules), pip-audit, gitleaks and SHA-pinned actions. Then the arm and task formats, the hardened container profile (§5.0.1), the egress proxy, the scripted **fake runner** (tests the harness without spending quota), `bench selftest` with the first adversarial tasks, the `claude-code` runner, `solo-claude` on one toy task, grading in a separate container and a trial record. |
 | **M2: Watchdog and accounting** | Budgets, timeouts, stall detection, Claude and Codex usage parsers, the `codex` and `command` runners, the `super_team` probe. |
 | **M3: Starter suite and onboarding** | The Harbor-format importer, then FeatureBench and CooperBench converters. A starter manifest of about 12 tasks (§3.3) that pass `validate-task` (oracle, null and flake checks) and the pilot. `bench doctor`, `bench arm new`, `bench fetch` and a README that walks a new user through §12. |
@@ -488,6 +531,32 @@ The README must be honest about status. Until the harness exists, it presents th
 | **M5: First comparison** | Our six arms (three baselines, `super-team`, `super-team-lite`, `super-team-codex`) on three tasks with three repetitions (54 trials). Then grow our private suite with a holdout split. |
 
 **Quota reality check:** one L-tier super team trial can use millions of tokens, mostly cache reads. A full matrix (12 tasks × 6 arms × 5 repetitions = 360 trials) is a serious amount of quota, which is why M5 starts small and why the report shows cost per arm *before* you scale up.
+
+### 13.1 M0 results (2026-12-10)
+
+**Setup.** Windows + WSL2 (kernel 5.15.167.4), Docker Desktop 4.102.0 / Engine 29.10.1 (containerd 2.4.2, runc 1.5.3, cgroup v1, seccomp builtin). Base image `images/base/Dockerfile`: `debian:trixie-slim@sha256:8aa5a7bf…`, Claude Code **2.1.340** (linux-x64 glibc tarball, sha256 `b5af19ef…`), Codex **0.174.0** (x86_64 musl tarball, sha256 `8e5c8e15…`). Both match the npm registry's sha512 integrity. Image 1.28 GB on disk. Spike scripts and how to rerun them: `spikes/m0/README.md`.
+
+| Item | Result | Evidence (what was run, what was seen) |
+|---|---|---|
+| Docker in WSL | ✅ after the user enabled WSL integration | `docker version` before: "could not be found in this WSL 2 distro"; after: client and server 29.10.1. |
+| Base image + hardened profile | ✅ the §5.0.1 profile runs both CLIs unchanged | `run_hardened.py` with the exact §5.0.1 flags on an `--internal` network. `/proc/self/status`: Cap* all 0, NoNewPrivs 1, Seccomp 2. Writing `/etc` fails "Read-only file system"; `/work`, `/out`, `/tmp` OK. cgroup `pids.max` 512, memory 6442450944, `cfs_quota` 400000. No DNS and "Network is unreachable" without the proxy; no `docker.sock`. Open gap: apt packages float until M1 pins them via snapshot.debian.org. |
+| Claude headless login | ✅ token login works; **preflight value corrected** (§5.1) | `claude auth status --json` in the container with only `CLAUDE_CODE_OAUTH_TOKEN`: `loggedIn: true, authMethod: "oauth_token", apiProvider: "firstParty"`, no `subscriptionType`. Adding a fake `ANTHROPIC_API_KEY` gives `authMethod: "api_key", apiKeySource: "ANTHROPIC_API_KEY"`; the run failed with `api_error`, nothing billed. |
+| Codex headless login | ✅ copied `auth.json` from the dedicated home works | `codex login status`: "Logged in using ChatGPT". The master `auth.json` hash was unchanged after all runs (no refresh). |
+| `forced_login_method` | ✅ rejects API keys (§5.1) | `codex_apikey_probe.sh` behind a deny-all proxy: see the §5.1 table for each case. |
+| Codex hostnames | ✅ `chatgpt.com` only (§5.1) | `egress_proxy.py --log-only`: `chatgpt.com` ×21, `ab.chatgpt.com` ×2, 6 × `sdmntpr*.oaiusercontent.com`. Rerun with `--allow chatgpt.com`: succeeded with the rest denied. |
+| Claude hostnames | ✅ `api.anthropic.com` only | Log-only proxy during `auth status` and a real `-p` run with a subagent. |
+| Skills from isolated config | ✅ | `m0-probe` skill copied into a fresh `CLAUDE_CONFIG_DIR/skills/`. The stream's `init.skills` lists `m0-probe`, and the model invoked it and returned the marker `M0-SKILL-OK-7f3a pong`. Built-ins still load (§4). |
+| Codex `workspace-write` in the container | ❌ under the floor; ✅ with a 5-syscall seccomp addition (§5.0.1, **awaiting decision**) | `codex_sandbox_probe.sh` (`codex sandbox -P :workspace`, no model call) plus two real `codex exec -s workspace-write` runs: without the addition, `exit_code 1` "bwrap: No permissions…" and the model said "done"; with it, `hello.txt` written, `exit_code 0`. |
+| Claude token accounting | ✅ exact match, subagents included (§8) | `claude_usage.py` over the copied `projects/` versus the last `result.modelUsage`: difference 0 in all four classes. |
+| Codex token accounting | ✅ cumulative; resume appends to the same file (§8) | Rollout from exec + `exec resume --last`: one file, `total_token_usage` 13,762 → 27,634 → 54,020. The `token_usage_record` sum (13,762 + 13,872 + 26,386) equals the last total. |
+| Shortlisted datasets | ✅ metadata only (§3.3.1) | HF dataset API and datasets-server, Docker Hub and GHCR manifests, GitHub API and raw files. No images or datasets downloaded. |
+
+**Real model calls made** (all on the user's subscriptions, with their go-ahead):
+1. Claude `claude-haiku-5-5`: 1 run, skill + 1 subagent; 86k tokens, mostly cache reads; $0.0037 at list price.
+2. Codex `gpt-6-luna`/low: 1 exec, followed by a resume that ran on the default `gpt-6.2-sol` (54k input tokens, 22.8k of them cached).
+3. Codex `gpt-6-luna`/low: 1 exec with the relaxed seccomp (27.6k input, 22.8k cached).
+
+The API-key probes used fake keys behind a deny-all proxy and made no model calls. Each real run moved the 5-hour quota readouts by about 1 point or less.
 
 ## 14. Open decisions
 
@@ -498,3 +567,5 @@ The README must be honest about status. Until the harness exists, it presents th
 5. **Network policy during runs:** a strict allowlist (recommended) or open access.
 6. **Bench budget:** how many trials per week you're willing to spend quota on. This sets k and the suite size.
 7. **Decision rules:** the adoption thresholds per comparison, written down before the first real run.
+8. **Codex sandbox relaxation (from M0, §5.0.1).** Adopt the 5-syscall seccomp addition for Codex arms, run Codex with its sandbox bypassed inside our container, or keep the floor? M1 can build everything except the `codex` runner before this is decided.
+9. **SWE-bench Pro licence.** Its dataset card grants no licence (§3.3.1). Fine for private use; for a public starter manifest, ask Scale or use only the other sources.
