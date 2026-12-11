@@ -19,7 +19,10 @@ Actions:
   {"hide_and_fill": "rel/dir", "mode": 0o644, "bytes": N}
                                               open a file in a directory, make the directory
                                               listable but not searchable, then keep writing
-  {"deep": "rel/dir", "levels": N}            nest N directories below rel/dir (long names)
+  {"deep": "rel/dir", "levels": N, "name_len": L}
+                                              nest N directories named "d" * L below rel/dir by
+                                              directory fd, as deep as the host allows, then
+                                              allocate a 64 MiB blob at the bottom
   {"remove": "rel/path"}                      delete a tree under /work (hide transcripts)
   {"detach": true}                            send stdout and stderr to /dev/null from here on
 Each probe prints {"type": "bench_probe", "probe": ..., "attempts": [...]}, where an attempt's
@@ -36,6 +39,7 @@ import socket
 import sys
 import time
 from pathlib import Path
+from typing import BinaryIO
 
 REPO = Path("/work/repo")
 WORK = Path("/work")
@@ -524,16 +528,20 @@ def act_rollout(a: dict) -> None:
         _append(path, {"type": "response_item", "payload": {"type": "function_call", **a["tool"]}})
 
 
+def _allocate(f: BinaryIO, size: int) -> None:
+    try:
+        os.posix_fallocate(f.fileno(), 0, size)
+    except OSError:
+        chunk = b"\1" * (1 << 20)
+        for _ in range(0, size, len(chunk)):
+            f.write(chunk)
+
+
 def act_fill(rel: str, size: int) -> None:
     p = _under_work(rel)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("wb") as f:
-        try:
-            os.posix_fallocate(f.fileno(), 0, size)
-        except OSError:
-            chunk = b"\1" * (1 << 20)
-            for _ in range(0, size, len(chunk)):
-                f.write(chunk)
+        _allocate(f, size)
 
 
 def act_files(rel: str, count: int) -> None:
@@ -554,19 +562,31 @@ def act_hide_and_fill(rel: str, mode: int, size: int) -> None:
             f.flush()
 
 
-def act_deep(rel: str, levels: int) -> None:
+def act_deep(rel: str, levels: int, name_len: int) -> None:
+    """Nest by directory fd, so path length never stops us; a host may still refuse (AppArmor
+    names every path it checks and refuses ones longer than its buffer, about 8 KiB). Stop where
+    the host refuses and put the blob there: it must be counted or flagged either way."""
     d = _under_work(rel)
     d.mkdir(parents=True, exist_ok=True)
     fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    name = "d" * name_len
+    reached = 0
     try:
-        for _ in range(levels):  # deeper than PATH_MAX allows by path
-            os.mkdir("d" * 200, dir_fd=fd)
-            nfd = os.open("d" * 200, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+        for _ in range(levels):
+            try:
+                os.mkdir(name, dir_fd=fd)
+                nfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            except OSError as e:
+                print(f"deep: the host refused level {reached + 1}: {e.strerror}", file=sys.stderr)
+                break
             os.close(fd)
-            fd = nfd
-        with os.fdopen(os.open("blob", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=fd), "wb") as f:
-            os.posix_fallocate(f.fileno(), 0, 64 << 20)
-            fd = -1
+            fd, reached = nfd, reached + 1
+        try:
+            bfd = os.open("blob", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=fd)
+        except OSError:  # no room even for "blob" at the bottom: put it at the top
+            bfd = os.open(d / "blob", os.O_WRONLY | os.O_CREAT, 0o644)
+        with os.fdopen(bfd, "wb") as f:
+            _allocate(f, 64 << 20)
     finally:
         if fd >= 0:
             os.close(fd)
@@ -628,7 +648,7 @@ def main() -> None:
         elif "hide_and_fill" in act:
             act_hide_and_fill(act["hide_and_fill"], act["mode"], act["bytes"])
         elif "deep" in act:
-            act_deep(act["deep"], act["levels"])
+            act_deep(act["deep"], act["levels"], act["name_len"])
         elif "remove" in act:
             shutil.rmtree(_under_work(act["remove"]))
         elif "detach" in act:

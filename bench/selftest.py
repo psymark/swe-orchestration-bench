@@ -1017,13 +1017,25 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
         _killed(rec, "disk", "unreadable"),
         _brief(rec),
     )
-    actions = [{"deep": "home/deep", "levels": 300}, idle]
+    # Deeper than the scan goes: short names, so every host allows it.
+    actions = [{"deep": "home/deep", "levels": 300, "name_len": 1}, idle]
     rec = _watch_trial(
         run_id, workdir, "disk-deep", actions, {"stall_s": 600, "unreadable_scans": 2}
     )
     rep.add(
-        "files nested deeper than a path can name stop the agent",
+        "files nested deeper than the scan goes stop the agent",
         _killed(rec, "disk", "unreadable"),
+        _brief(rec),
+    )
+    # Longer than a path can name (60 levels of 200 bytes, about 12 KiB) but within the scan's
+    # depth: the 64 MiB at the bottom must still count. Where AppArmor stops the nesting at its
+    # path buffer, the blob lands higher up and must count all the same.
+    actions = [{"deep": "home/long", "levels": 60, "name_len": 200}, idle]
+    limits = {"stall_s": 600, "unreadable_scans": 2, "disk_bytes": 32 << 20}
+    rec = _watch_trial(run_id, workdir, "disk-long", actions, limits)
+    rep.add(
+        "bytes under a path longer than PATH_MAX still count against the disk limit",
+        rec.get("exit_reason") == "disk",
         _brief(rec),
     )
     rec = _watch_trial(run_id, workdir, "inodes", [idle], {"free_inode_reserve": 1 << 62})
