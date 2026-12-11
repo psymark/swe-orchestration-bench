@@ -66,6 +66,13 @@ def new_run_id() -> str:
     return datetime.now(UTC).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
 
 
+def agent_seccomp(arm: Arm, directory: Path) -> tuple[Path | None, str | None]:
+    """Select by the arm's declared tools, including Codex under a Claude orchestrator."""
+    if arm.uses_codex:
+        return profile.write_codex_seccomp(directory)
+    return None, None
+
+
 def render_prompt(arm: Arm, task: Task) -> str:
     parts = [PREAMBLE]
     if arm.invoke:
@@ -241,8 +248,8 @@ class Trial:
             spec.secrets += self.opts.extra_secrets
             spec.allowlist += self.opts.extra_allow
             seccomp_path, seccomp_sha = (None, None)
-            if self.arm.uses_codex and not self.opts.force_default_seccomp:
-                seccomp_path, seccomp_sha = profile.write_codex_seccomp(self.raw)
+            if not self.opts.force_default_seccomp:
+                seccomp_path, seccomp_sha = agent_seccomp(self.arm, self.raw)
             rec["versions"] = {
                 "bench": sandbox.host_git_head(REPO_ROOT),
                 "image": self.image_ref,
@@ -271,6 +278,9 @@ class Trial:
                 else:
                     if self.opts.run_grade and rec["exit_reason"] != "audit_failed":
                         rec.update(self._grade(collected))
+                        if rec["exit_reason"] in ("timeout", "output_limit"):
+                            # Keep diagnostic results, but a watchdog kill cannot win a trial.
+                            rec["grade"]["resolved"] = False
         except SetupError as e:
             rec["exit_reason"] = "setup_error"
             rec["error"] = str(e)
@@ -479,6 +489,8 @@ class Trial:
     def _publish(self, spec: RunnerSpec | None) -> None:
         """Redact raw outputs into results/, check nothing secret is left, append the record."""
         red = Redactor((spec.secrets if spec else []) + self.opts.extra_secrets)
+        if red.scan(os.fsencode(self.results.name)):
+            self.results = self.results.with_name(f"trial-{self.id}")
         self.results.mkdir(parents=True, exist_ok=True)
         n = 0
         for part in ("agent", "preflight", "collected", "grade", "prepare", "collect"):

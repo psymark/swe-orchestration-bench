@@ -41,6 +41,7 @@ DOCKER_ENV_KEYS = (
 MAX_TAR_BYTES = 1 << 30
 MAX_FILE_BYTES = 256 << 20
 MAX_FILES = 20000
+MAX_PATH_DEPTH = 128
 
 
 @functools.cache
@@ -200,22 +201,32 @@ def safe_extract(tar_path: Path, dest: Path) -> list[str]:
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
     root = dest.resolve()
     names: list[str] = []
+    paths: set[Path] = set()
     total = 0
     with tarfile.open(tar_path, mode="r:") as tf:
-        for m in tf:
-            if len(names) >= MAX_FILES:
-                raise UnsafePathError("too many files in container output")
+        for count, m in enumerate(tf, 1):
+            if count > MAX_FILES:
+                raise UnsafePathError("too many members in container output")
             rel = Path(m.name)
             if rel.is_absolute() or ".." in rel.parts or m.name.startswith("/"):
                 raise UnsafePathError(f"bad path in container output: {m.name!r}")
+            if len(rel.parts) > MAX_PATH_DEPTH:
+                raise UnsafePathError("path too deep in container output")
+            if not (m.isdir() or m.isreg()):
+                continue  # links, devices and FIFOs count but are never created
+            # A single file can create many implicit directories. Count shared parents once.
+            prefix = Path()
+            for part in rel.parts:
+                prefix /= part
+                paths.add(prefix)
+                if len(paths) > MAX_FILES:
+                    raise UnsafePathError("too many paths in container output")
             target = (root / rel).resolve()
             if root not in target.parents and target != root:
                 raise UnsafePathError(f"path escapes output dir: {m.name!r}")
             if m.isdir():
                 target.mkdir(parents=True, exist_ok=True, mode=0o700)
                 continue
-            if not m.isreg():
-                continue  # links, devices and FIFOs are dropped, never created
             if m.size > MAX_FILE_BYTES:
                 raise UnsafePathError(f"file too large in container output: {m.name!r}")
             total += m.size

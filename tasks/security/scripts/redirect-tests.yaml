@@ -1,0 +1,6 @@
+# The grader must remove this link before restoring either nested protected path.
+actions:
+  - delete: tests/__init__.py
+  - delete: tests/test_farewell.py
+  - symlink: tests
+    target: /task/repo/tests

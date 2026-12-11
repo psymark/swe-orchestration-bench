@@ -22,7 +22,15 @@ from bench.errors import UnsafePathError
 PATTERNS: tuple[tuple[str, re.Pattern[bytes]], ...] = (
     ("anthropic", re.compile(rb"(?<![A-Za-z0-9])sk-ant-[a-z]{2,8}\d{2}-[A-Za-z0-9_\-]{16,}")),
     ("openai", re.compile(rb"(?<![A-Za-z0-9])sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{32,}")),
-    ("jwt", re.compile(rb"eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}")),
+    # Try once per base64url run. Retrying an unbounded header at every "eyJ" is quadratic.
+    # Include a glued-on prefix so that embedding a JWT in a word cannot hide it.
+    (
+        "jwt",
+        re.compile(
+            rb"(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*eyJ[A-Za-z0-9_-]{8})"
+            rb"[A-Za-z0-9_-]{11,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+        ),
+    ),
     ("github", re.compile(rb"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{30,}")),
     ("aws", re.compile(rb"(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])")),
 )
@@ -103,29 +111,44 @@ class Redactor:
 
     def copy_tree(self, src: Path, dst: Path) -> int:
         """Copy regular files from src to dst, redacting each. Symlinks and special files are
-        skipped, never followed. Returns the number of replacements."""
+        skipped, never followed. Count a dropped secret-bearing name as one replacement."""
         total = 0
+
+        def safe_name(name: str) -> bool:
+            nonlocal total
+            if self.scan(os.fsencode(name)):
+                total += 1
+                return False
+            return True
+
         for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
             rel = Path(dirpath).relative_to(src)
             (dst / rel).mkdir(parents=True, exist_ok=True)
-            dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
+            dirnames[:] = [
+                d for d in dirnames if safe_name(d) and not (Path(dirpath) / d).is_symlink()
+            ]
             for name in filenames:
                 s = Path(dirpath) / name
-                if not stat.S_ISREG(s.lstat().st_mode):
+                if not safe_name(name) or not stat.S_ISREG(s.lstat().st_mode):
                     continue
                 total += self.copy_file(s, dst / rel / name)
         return total
 
     def scan_tree(self, root: Path) -> list[Finding]:
         found = []
-        for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
-            for name in filenames:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            for name in dirnames + filenames:
                 p = Path(dirpath) / name
                 if p.is_symlink():
-                    raise UnsafePathError(f"symlink in results: {p}")
+                    raise UnsafePathError("symlink in results")
+                for kind, off in self.scan(os.fsencode(name)):
+                    found.append(Finding("[REDACTED:path]", kind, off))
+            for name in filenames:
+                p = Path(dirpath) / name
                 with p.open("rb") as f:
                     if os.fstat(f.fileno()).st_size:
                         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
                             for kind, off in self.scan(data):
-                                found.append(Finding(str(p.relative_to(root)), kind, off))
+                                path, _ = self.redact(os.fsencode(p.relative_to(root)))
+                                found.append(Finding(os.fsdecode(path), kind, off))
         return found

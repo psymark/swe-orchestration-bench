@@ -29,6 +29,25 @@ def _load_container_script(name):
 class ProxyTests(unittest.TestCase):
     allow = frozenset({"api.anthropic.com"})
 
+    def test_denied_requests_never_echo_untrusted_input_to_docker_logs(self):
+        token = "private-canary"
+        for request in (
+            f"{token} / HTTP/1.1",
+            f"CONNECT {token} HTTP/1.1",
+            f"CONNECT {token}.example:443 HTTP/1.1",
+            f"CONNECT {token}:² HTTP/1.1",
+            f"CONNECT {token}:" + "9" * 5000 + " HTTP/1.1",
+        ):
+            sock = mock.Mock()
+            sock.recv.return_value = (request + "\r\n\r\n").encode("latin-1")
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as log:
+                proxy.Handler(sock, ("192.0.2.1", 1000), None)
+            event = json.loads(log.getvalue())
+            self.assertEqual(event["event"], "deny")
+            self.assertNotIn(token, log.getvalue())
+            self.assertEqual(set(event), {"ts", "event", "client", "reason"})
+            self.assertIn(sock.sendall.call_args.args[0].split()[1], (b"403", b"405"))
+
     def test_decide(self):
         self.assertIsNone(proxy.decide("api.anthropic.com:443", self.allow)[2])
         self.assertIsNone(proxy.decide("API.Anthropic.com.:443", self.allow)[2])
@@ -213,6 +232,35 @@ class ClaudeRunnerTests(unittest.TestCase):
 class PreflightTests(unittest.TestCase):
     mod = _load_container_script("preflight")
 
+    def test_network_probe_reuses_reachable_numeric_endpoint_and_fails_open_network(self):
+        endpoint = ("192.0.2.5", 3128)
+        with (
+            mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy:3128"}),
+            mock.patch.object(Path, "mkdir"),
+            mock.patch.object(Path, "unlink"),
+            mock.patch.object(self.mod.socket, "create_connection") as connect,
+            mock.patch.object(self.mod.subprocess, "run") as run,
+        ):
+            connect.return_value.__enter__.return_value.getpeername.return_value = endpoint
+            run.return_value = mock.Mock(
+                returncode=0,
+                stderr=b"",
+                stdout=b"wrote-inside blocked-outside blocked-dotgit NET-OPEN",
+            )
+            result = self.mod.check_codex_sandbox()
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["network_control"])
+            self.assertEqual(connect.call_args.args[0], ("proxy", 3128))
+            self.assertEqual(run.call_args.args[0][-2:], [endpoint[0], str(endpoint[1])])
+            run.return_value.stdout = b"wrote-inside blocked-outside blocked-dotgit net-blocked"
+            self.assertTrue(self.mod.check_codex_sandbox()["ok"])
+            connect.side_effect = OSError("no proxy")
+            with mock.patch.object(self.mod.time, "sleep"):
+                result = self.mod.check_codex_sandbox()
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["network_control"])
+            self.assertNotIn("exit", result)
+
     def _claude(self, status):
         cp = mock.Mock(stdout=json.dumps(status).encode(), returncode=0)
         with mock.patch.object(self.mod.subprocess, "run", return_value=cp):
@@ -236,6 +284,26 @@ class PreflightTests(unittest.TestCase):
 
 
 class SafeExtractTests(unittest.TestCase):
+    def test_member_and_path_limits_include_links_directories_and_implicit_parents(self):
+        directory = tarfile.TarInfo("dir")
+        directory.type = tarfile.DIRTYPE
+        link = tarfile.TarInfo("link")
+        link.type = tarfile.SYMTYPE
+        for members in ([directory] * 3, [link] * 3, [tarfile.TarInfo("one/two/file")]):
+            p, out = self._tar([(m, None) for m in members])
+            with mock.patch("bench.sandbox.MAX_FILES", 2), self.assertRaises(UnsafePathError):
+                safe_extract(p, out)
+            self.assertFalse((out / "one").exists())
+        p, out = self._tar([(tarfile.TarInfo(n), None) for n in ("dir/a", "dir/b")])
+        with mock.patch("bench.sandbox.MAX_FILES", 3):
+            self.assertEqual(safe_extract(p, out), ["dir/a", "dir/b"])
+
+    def test_extreme_depth_is_rejected_before_mkdir(self):
+        p, out = self._tar([(tarfile.TarInfo("d/" * 1500 + "x"), None)])
+        with self.assertRaises(UnsafePathError):
+            safe_extract(p, out)
+        self.assertFalse((out / "d").exists())
+
     def _tar(self, members):
         td = Path(tempfile.mkdtemp())
         p = td / "t.tar"

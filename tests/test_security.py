@@ -2,6 +2,7 @@ import json
 import os
 import stat
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -130,6 +131,40 @@ class ProfileTests(unittest.TestCase):
 
 
 class RedactTests(unittest.TestCase):
+    def test_secret_names_are_detected_and_pruned_without_collisions(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        src, dst = root / "raw", root / "published"
+        token = "synthetic-secret-for-test"
+        red = Redactor([token])
+        (src / token).mkdir(parents=True)
+        (src / token / "child").write_text(token)
+        (src / f"{token}.jsonl").write_bytes(b"")
+        (src / ("sk-proj-" + "q" * 36)).mkdir()
+        (src / "[REDACTED:secret].jsonl").write_text("keep me")
+        findings = red.scan_tree(src)
+        self.assertEqual(len(findings), 4)
+        self.assertNotIn(token, str(findings))
+        self.assertEqual(red.copy_tree(src, dst), 3)
+        self.assertEqual([p.name for p in dst.iterdir()], ["[REDACTED:secret].jsonl"])
+        self.assertEqual((dst / "[REDACTED:secret].jsonl").read_text(), "keep me")
+        self.assertFalse(red.scan_tree(dst))
+
+    def test_repeated_jwt_prefixes_do_not_rescan_the_whole_input(self):
+        red = Redactor()
+        junk = b"eyJ" * 65536
+        jwt = b"eyJabcdefgh.eyJabcdefgh.abcdefgh"
+        data = junk + b" prefix" + jwt
+        start = time.process_time()
+        self.assertEqual(red.scan(data), [("jwt", len(junk) + 1)])
+        expected = junk + b" [REDACTED:jwt]"
+        self.assertEqual(red.redact(data), (expected, 1))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "src").write_bytes(data)
+        self.assertEqual(red.copy_file(root / "src", root / "dst"), 1)
+        self.assertEqual((root / "dst").read_bytes(), expected)
+        # CPU time excludes scheduling delays. Quadratic retries took >10s for this case.
+        self.assertLess(time.process_time() - start, 2.0)
+
     def test_stream_redaction_across_blocks(self):
         secret = "test-only-credential-123"
         r = Redactor([secret])

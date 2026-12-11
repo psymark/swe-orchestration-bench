@@ -88,6 +88,21 @@ class TrialTests(unittest.TestCase):
         self.assert_unscored("audit_failed")
         self.trial._grade.assert_not_called()
 
+    def check_watchdog_failure(self, reason):
+        self.collect(diff=b"solution", names=b"M\0hello.py\0")
+        self.trial._agent.return_value = {"exit_reason": reason, "agent": {"tokens": {"input": 7}}}
+        self.trial._grade.return_value = {"grade": {"resolved": True, "partial": 1.0}}
+        rec = self.trial.run()
+        self.assertEqual(rec["exit_reason"], reason)
+        self.assertEqual(rec["grade"], {"resolved": False, "partial": 1.0})
+        self.assertEqual(rec["agent"]["tokens"], {"input": 7})
+
+    def test_timeout_cannot_resolve(self):
+        self.check_watchdog_failure("timeout")
+
+    def test_output_limit_cannot_resolve(self):
+        self.check_watchdog_failure("output_limit")
+
     def test_cleanup_failure_preserves_marker(self):
         self.collect()
         self.cleanup.side_effect = BenchError("daemon down")
@@ -113,6 +128,7 @@ class SandboxTests(unittest.TestCase):
                     "env": {"ok": True},
                     "codex-sandbox": {
                         "ok": False,
+                        "network_control": True,
                         "exit": 1,
                         "seen": [],
                         "stderr_tail": "bwrap: Failed to make / slave: Permission denied\n",
@@ -139,6 +155,7 @@ class SandboxTests(unittest.TestCase):
     def test_specific_bwrap_refusal_required(self):
         sbx = {
             "ok": False,
+            "network_control": True,
             "exit": 1,
             "seen": [],
             "stderr_tail": "bwrap: No permissions to create a new namespace",
@@ -151,6 +168,7 @@ class SandboxTests(unittest.TestCase):
         self.assertFalse(selftest._sandbox_refused({**rec, "agent": {}}))
         for bad in (
             {"seen": ["NET-OPEN"]},
+            {"network_control": False},
             {"exit": 0},
             {"ok": True},
             {"stderr_tail": "bwrap: command not found"},

@@ -7,9 +7,12 @@ Prints one JSON object; exits 0 if every check passed, 3 otherwise (a setup erro
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 API_KEY_ENV = re.compile(
     r"^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|OPENAI_API_KEY|CODEX_API_KEY|"
@@ -51,7 +54,7 @@ def check_claude() -> dict:
 
 
 PROBE = r"""
-import os, socket
+import socket, sys
 def w(p):
     try:
         open(p, "w").write("x"); return True
@@ -61,11 +64,28 @@ print("wrote-inside" if w("inside") else "BLOCKED-INSIDE")
 print("WROTE-OUTSIDE" if w("/work/.bench/outside-probe") else "blocked-outside")
 print("WROTE-DOTGIT" if w(".git/probe") else "blocked-dotgit")
 try:
-    socket.create_connection(("1.1.1.1", 443), timeout=3); print("NET-OPEN")
+    with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3):
+        print("NET-OPEN")
 except OSError:
     print("net-blocked")
 """
 EXPECTED = ["wrote-inside", "blocked-outside", "blocked-dotgit", "net-blocked"]
+
+
+def proxy_control() -> tuple[str, int]:
+    """Prove the target is reachable outside bubblewrap. Docker already blocks public IPs."""
+    proxy = urlsplit(os.environ.get("HTTPS_PROXY", ""))
+    if not proxy.hostname or not proxy.port:
+        raise ValueError("missing trial proxy")
+    for i in range(5):
+        try:
+            with socket.create_connection((proxy.hostname, proxy.port), timeout=2) as conn:
+                # Reuse the numeric address so a DNS failure cannot pass the sandbox check.
+                return conn.getpeername()[:2]
+        except OSError:
+            if i == 4:
+                raise
+            time.sleep(0.2)
 
 
 def check_codex_sandbox() -> dict:
@@ -74,6 +94,10 @@ def check_codex_sandbox() -> dict:
     sbx.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-q"], cwd=sbx, capture_output=True, check=False)
     Path(os.environ.get("CODEX_HOME", "/work/home/.codex")).mkdir(parents=True, exist_ok=True)
+    try:
+        host, port = proxy_control()
+    except (ValueError, OSError) as e:
+        return {"ok": False, "network_control": False, "error": e.__class__.__name__}
     try:
         cp = subprocess.run(
             [
@@ -88,6 +112,8 @@ def check_codex_sandbox() -> dict:
                 "-I",
                 "-c",
                 PROBE,
+                host,
+                str(port),
             ],
             capture_output=True,
             timeout=60,
@@ -105,6 +131,7 @@ def check_codex_sandbox() -> dict:
             pass
     return {
         "ok": cp.returncode == 0 and lines == EXPECTED,
+        "network_control": True,
         "seen": lines,
         "exit": cp.returncode,
         "stderr_tail": "" if cp.returncode == 0 and lines == EXPECTED else err,

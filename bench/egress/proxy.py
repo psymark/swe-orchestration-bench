@@ -58,8 +58,8 @@ def public_addresses(host: str) -> tuple[list[str], str | None]:
 def decide(target: str, allow: frozenset[str]) -> tuple[str, int, str | None]:
     """Parse a CONNECT target and apply the allowlist. Returns (host, port, deny_reason)."""
     host, sep, port_s = target.rpartition(":")
-    if not sep or not port_s.isdigit():
-        return target, 0, "bad-target"
+    if not sep or not re.fullmatch("[0-9]{1,5}", port_s):
+        return "", 0, "bad-target"
     host = host.strip("[]").lower().rstrip(".")
     port = int(port_s)
     try:
@@ -118,23 +118,15 @@ class Handler(socketserver.BaseRequestHandler):
         parts = line.split()
         client = self.client_address[0]
         if len(parts) != 3 or parts[0] != "CONNECT":
-            log(
-                {
-                    "event": "deny",
-                    "client": client,
-                    "reason": "method-not-connect",
-                    "method": parts[0][:16] if parts else "",
-                }
-            )
+            # Docker retains stdout before the host can redact it. Never echo request text.
+            log({"event": "deny", "client": client, "reason": "method-not-connect"})
             self._reply(405, "Method Not Allowed")
             return
         host, port, why = decide(parts[1], self.allow)
         if why is None:
             addrs, why = public_addresses(host)
         if why is not None:
-            log(
-                {"event": "deny", "client": client, "host": host[:253], "port": port, "reason": why}
-            )
+            log({"event": "deny", "client": client, "reason": why})
             self._reply(403, "Forbidden")
             return
         upstream = None

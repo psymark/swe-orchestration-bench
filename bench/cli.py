@@ -10,7 +10,6 @@ from pathlib import Path
 from bench import images
 from bench.arm import find_arm, load_arm
 from bench.errors import BenchError
-from bench.paths import tree_sha256
 from bench.task import find_task, load_task
 
 
@@ -21,9 +20,8 @@ def cmd_image_build(args: argparse.Namespace) -> int:
 
 
 def cmd_task_check(args: argparse.Namespace) -> int:
-    root = find_task(args.task)
-    print(f"repo/ hash: {tree_sha256(Path(root) / 'repo')}")
-    t = load_task(Path(root))
+    t = load_task(find_task(args.task))
+    print(f"repo/ hash: {t.base_sha256}")
     print(
         f"ok: {t.ref} tier {t.tier}, image {t.image}, {len(t.grade.fail_to_pass)} fail-to-pass "
         f"selector(s)"

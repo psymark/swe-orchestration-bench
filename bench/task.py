@@ -8,7 +8,7 @@ from pathlib import Path
 
 from bench.arm import ID_RE
 from bench.data import Fields, load_yaml_mapping
-from bench.errors import FormatError
+from bench.errors import FormatError, UnsafePathError
 from bench.paths import REPO_ROOT, check_relative, safe_join, tree_files, tree_sha256
 
 TIERS = ("S", "M", "L", "XL")
@@ -63,6 +63,14 @@ class Task:
 
 def load_task(root: Path, *, verify_hash: bool = True) -> Task:
     root = root.resolve()
+    # Check the original entries before resolving them. A link can cross the repo/hidden
+    # boundary without ever leaving the task directory.
+    for name in ("task.yaml", "spec.md", "repo", "hidden"):
+        entry = root / name
+        if entry.is_symlink():
+            raise UnsafePathError(f"symlinked task entry: {entry}")
+        if name in ("task.yaml", "spec.md") and not entry.is_file():
+            raise FormatError(f"{entry}: expected a regular file")
     f = Fields(str(root / "task.yaml"), load_yaml_mapping(safe_join(root, "task.yaml")))
     task_id = f.str("id")
     if not ID_RE.match(task_id):

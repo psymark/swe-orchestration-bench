@@ -1,8 +1,11 @@
+import io
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from bench import cli
 from bench.arm import check_install_source, load_arm
 from bench.data import Fields
 from bench.errors import FormatError, UnsafePathError
@@ -130,6 +133,35 @@ class TaskTests(unittest.TestCase):
         (root / "repo" / "hello.py").write_text("changed")
         with self.assertRaises(FormatError):
             load_task(root)
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(cli.main(["task", "check", str(root)]), 2)
+        self.assertIn(tree_sha256(root / "repo"), err.getvalue())
+
+    def test_task_links_are_refused_before_hashing_or_printing(self):
+        for name, target in (
+            ("repo", "hidden"),
+            ("hidden", "repo"),
+            ("repo", "../outside"),
+            ("task.yaml", "original"),
+            ("spec.md", "hidden/run_hidden.py"),
+        ):
+            root = self.copy_hello()
+            (root.parent / "outside").mkdir()
+            (root / name).rename(root / "original")
+            (root / name).symlink_to(target)
+            with (
+                self.subTest(name=name, target=target),
+                mock.patch("bench.task.tree_sha256", side_effect=AssertionError),
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+                mock.patch("sys.stderr", new_callable=io.StringIO),
+            ):
+                with self.assertRaises(UnsafePathError):
+                    load_task(root, verify_hash=False)
+                self.assertEqual(cli.main(["task", "check", str(root)]), 2)
+                self.assertEqual(out.getvalue(), "")
+            if name == "repo":
+                with self.assertRaises(UnsafePathError):
+                    tree_sha256(root / name)
 
     def test_bad_fields_refused(self):
         cases = {

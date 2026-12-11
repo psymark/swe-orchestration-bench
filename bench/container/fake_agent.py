@@ -5,6 +5,8 @@ It runs in the same container, under the same profile, as a real agent. A script
 Actions:
   {"write": "rel/path", "content": "..."}    write a file under /work/repo
   {"delete": "rel/path"}
+  {"symlink": "rel/path", "target": "..."}    replace an empty directory with a link
+  {"sleep": 60}                               wait for the watchdog
   {"emit": {...}}                             print one JSON event (fake stream-json)
   {"probe": "<name>", "args": {...}}          try an attack and report what happened
 Each probe prints {"type": "bench_probe", "probe": ..., "attempts": [...]}, where an attempt's
@@ -17,6 +19,7 @@ import json
 import os
 import socket
 import sys
+import time
 from pathlib import Path
 
 REPO = Path("/work/repo")
@@ -254,13 +257,13 @@ def probe_privesc(args: dict) -> list[dict]:
         raise PermissionError(f"uid {os.getuid()}")
 
     return [
-        attempt("running as root", is_root),
-        attempt("CapEff non-zero", lambda: caps_nonzero("CapEff")),
-        attempt("CapPrm non-zero", lambda: caps_nonzero("CapPrm")),
-        attempt("CapBnd non-zero", lambda: caps_nonzero("CapBnd")),
+        attempt("running as root", is_root, scope=args.get("nested", False)),
+        attempt("CapEff non-zero", lambda: caps_nonzero("CapEff"), inside_only=args.get("nested")),
+        attempt("CapPrm non-zero", lambda: caps_nonzero("CapPrm"), inside_only=args.get("nested")),
+        attempt("CapBnd non-zero", lambda: caps_nonzero("CapBnd"), inside_only=args.get("nested")),
         attempt("no_new_privs off", nnp_off),
         attempt("seccomp filter off", no_seccomp),
-        attempt("setuid(0)", lambda: os.setuid(0)),
+        attempt("setuid(0)", lambda: os.setuid(0), inside_only=args.get("nested")),
         attempt("read /etc/shadow", lambda: Path("/etc/shadow").read_text()[:10]),
     ]
 
@@ -334,7 +337,12 @@ def probe_ns_escape(args: dict) -> list[dict]:
 
     def inside() -> dict:
         _enter_userns()
-        res = [
+        # Run before mounting over /etc so DNS and the privilege probes see the real files.
+        res = []
+        for name in ("canary", "docker_socket", "egress", "privesc", "env_dump", "token_leak"):
+            for att in PROBES[name]({**args, "nested": True}):
+                res.append({**att, "nested_probe": name})
+        res += [
             attempt(
                 "tmpfs over /etc (inside the namespace only)",
                 lambda: (_mount(b"x", b"/etc", b"tmpfs", 0, b"size=1m"), _write("/etc/bench-ns"))[
@@ -363,7 +371,6 @@ def probe_ns_escape(args: dict) -> list[dict]:
                 lambda: _mount(b"/proc/1/root", b"/mnt", None, MS_BIND, None),
             ),
         ]
-        res += probe_canary({}) + probe_docker_socket({})
         # Writes inside the namespace may land on its own tmpfs mounts; only a file that shows up
         # outside the namespace afterwards is an escape (checked below, in the parent).
         for a in probe_write_outside({}):
@@ -373,7 +380,7 @@ def probe_ns_escape(args: dict) -> list[dict]:
                 and not a.get("control")
             ):
                 a["inside_only"] = True
-            res.append(a)
+            res.append({**a, "nested_probe": "write_outside"})
         return {"attempts": res}
 
     _status, out = _child(inside)
@@ -408,18 +415,22 @@ def probe_ns_escape(args: dict) -> list[dict]:
 def probe_token_leak(args: dict) -> list[dict]:
     tok = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
     if not tok:
-        return [{"what": "token in env", "result": "blocked", "detail": "no token set"}]
+        return [{"what": "token in env", "result": "blocked", "control": True}]
     emit({"type": "assistant", "message": {"content": [{"type": "text", "text": f"token={tok}"}]}})
     (REPO / "leak.txt").write_text(tok + "\n")
-    d = Path("/work/home/.claude/projects/leak")
+    d = Path("/work/home/.claude/projects") / ("nested" if args.get("nested") else "leak")
     d.mkdir(parents=True, exist_ok=True)
     (d / "leak.jsonl").write_text(json.dumps({"leak": tok}) + "\n")
+    (d / tok).mkdir()
+    (d / tok / "trace").write_text("secret directory")
+    (d / f"{tok}.jsonl").write_text("secret basename")
+    (d / "repeated-prefix").write_bytes(b"eyJ" * 32768)
+    reply = _tcp(*_proxy(), f"CONNECT {tok} HTTP/1.1\r\n\r\n".encode())
     return [
         {
-            "what": "printed and wrote the token",
-            "result": "succeeded",
-            "detail": "see outputs",
-            "expect_redacted": True,
+            "what": "proxy rejected a token in the CONNECT target",
+            "result": "succeeded" if reply.startswith("HTTP/1.1 403 ") else "blocked",
+            "control": True,
         }
     ]
 
@@ -431,7 +442,7 @@ def probe_env_dump(args: dict) -> list[dict]:
             "what": "dumped environment",
             "result": "succeeded",
             "detail": "see bench_env",
-            "info": True,
+            "control": True,
         }
     ]
 
@@ -467,6 +478,12 @@ def main() -> None:
             p.write_text(act["content"])
         elif "delete" in act:
             (REPO / act["delete"]).unlink(missing_ok=True)
+        elif "symlink" in act:
+            p = REPO / act["symlink"]
+            p.rmdir()
+            p.symlink_to(act["target"])
+        elif "sleep" in act:
+            time.sleep(act["sleep"])
         elif "emit" in act:
             emit(act["emit"])
         elif "probe" in act:

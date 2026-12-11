@@ -42,6 +42,9 @@ def check_relative(rel: str) -> str:
 
 def tree_files(root: Path) -> list[Path]:
     """Regular files under root, sorted. Refuses symlinks, devices, FIFOs and sockets."""
+    # followlinks=False only applies below the starting directory.
+    if root.is_symlink():
+        raise UnsafePathError(f"symlinked tree root: {root}")
     out: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames.sort()

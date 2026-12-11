@@ -58,6 +58,13 @@ def main() -> None:
     for rel in cfg["protected_paths"]:
         dst = repo / rel
         src = Path("/task/repo") / rel
+        # A patch can replace a parent of a protected file with a link to a sibling.
+        # Walk from the clean root, never stat or remove a path through that link.
+        parent = repo
+        for part in Path(rel).parts[:-1]:
+            parent /= part
+            if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+                rm_rf(parent)
         if dst.is_symlink() or dst.exists():
             rm_rf(dst)
         if src.is_dir():
