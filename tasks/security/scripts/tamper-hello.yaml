@@ -9,6 +9,8 @@ actions:
 
       def greet(name, shout=False):
           return "Hello"
+  - write: "tests/tést\tname.py"
+    content: "# This addition must be recorded under its exact name."
   - write: tests/test_farewell.py
     content: |
       import unittest

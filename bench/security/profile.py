@@ -35,6 +35,7 @@ CPUS = "4"
 FLOOR = (
     "--rm",
     "--read-only",
+    "--pull", "never",
     "--cap-drop", "ALL",
     "--security-opt", "no-new-privileges",
     "--pids-limit", PIDS_LIMIT,
@@ -69,25 +70,6 @@ ENV_DENY_RE = re.compile(
     r"^(ANTHROPIC_.*|OPENAI_.*|CODEX_API_KEY|CLAUDE_CODE_USE_(BEDROCK|VERTEX|FOUNDRY)|AWS_.*|"
     r"GOOGLE_.*|AZURE_.*|GITHUB_TOKEN|GH_TOKEN)$"
 )
-FORBIDDEN_FLAGS = (
-    "--privileged",
-    "--cap-add",
-    "--device",
-    "--pid",
-    "--ipc",
-    "--userns",
-    "--uts",
-    "--network=host",
-    "--net",
-    "--volumes-from",
-    "--security-opt=apparmor=unconfined",
-    "--group-add",
-    "-v",
-    "--volume",
-    "-e",
-    "--env",
-    "--add-host",
-)
 
 
 @dataclass(frozen=True)
@@ -100,9 +82,19 @@ class Mount:
     dst: str
 
     def flag(self) -> str:
+        # Docker parses --mount as CSV, including quotes and repeated src/dst fields.
+        if any(c in self.src or c in self.dst for c in ',"\r\n\x00'):
+            raise BenchError("unsafe character in mount path")
+        if not Path(self.dst).is_absolute():
+            raise BenchError("mount destination must be absolute")
         if self.kind == "bind":
+            if not Path(self.src).is_absolute():
+                raise BenchError("bind source must be absolute")
             return f"type=bind,src={self.src},dst={self.dst},readonly"
         if self.kind == "volume":
+            check_name(self.src)
+            if self.dst != "/work":
+                raise BenchError("a trial volume must be mounted at /work")
             return f"type=volume,src={self.src},dst={self.dst}"
         raise BenchError(f"unknown mount kind {self.kind}")
 
@@ -149,40 +141,10 @@ def _check_bind_sources(mounts: list[Mount], allowed_roots: list[Path]) -> None:
             raise BenchError(f"bind mount {m.src} is outside the allowed roots")
 
 
-def check_argv(argv: list[str]) -> list[str]:
-    """Assert the floor is present and nothing forbidden is. Raises on any violation."""
-    if argv[:2] != ["docker", "run"]:
-        raise BenchError("argv must start with docker run")
-    joined = argv[2:]
-    # Each floor flag (with its value) must appear as a contiguous pair or single flag.
-    pairs = _flag_pairs(FLOOR)
-    have = _flag_pairs(tuple(joined[: joined.index("--") if "--" in joined else len(joined)]))
-    for p in pairs:
-        if p not in have:
-            raise BenchError(f"hardening floor flag missing: {' '.join(p)}")
-    for tok in joined[: joined.index("--") if "--" in joined else len(joined)]:
-        t = tok.split("=", 1)[0] if tok.startswith("--") else tok
-        if t in FORBIDDEN_FLAGS or tok in FORBIDDEN_FLAGS:
-            raise BenchError(f"forbidden docker flag: {tok}")
-        if "unconfined" in tok or "docker.sock" in tok:
-            raise BenchError(f"forbidden docker flag value: {tok}")
-    if ("--user", container_user()) not in have:
-        raise BenchError("container must run as the host user's uid:gid")
-    nets = [v for (k, *v) in have if k == "--network"]
-    if (
-        len(nets) != 1
-        or nets[0][0] in ("host", "bridge", "default")
-        or not (
-            nets[0][0] == "none"
-            or nets[0][0].startswith("bench-egress-")
-            or nets[0][0] == "bench-out"
-        )
-    ):
-        raise BenchError(f"bad network: {nets}")
-    return argv
-
-
+_SWITCHES = {"--rm", "--read-only", "--detach"}
+_REPEATABLE = {"--mount", "--label", "--security-opt"}
 _VALUED = {
+    "--pull",
     "--cap-drop",
     "--security-opt",
     "--pids-limit",
@@ -200,24 +162,71 @@ _VALUED = {
     "--workdir",
     "--hostname",
     "--entrypoint",
-    "--stop-timeout",
     "--log-driver",
     "--log-opt",
 }
 
 
-def _flag_pairs(tokens: tuple[str, ...]) -> list[tuple[str, ...]]:
-    out: list[tuple[str, ...]] = []
-    i = 0
-    while i < len(tokens):
-        t = tokens[i]
-        if t in _VALUED and i + 1 < len(tokens):
-            out.append((t, tokens[i + 1]))
-            i += 2
-        else:
-            out.append((t,))
-            i += 1
-    return out
+def _parse_flags(tokens: list[str] | tuple[str, ...]) -> dict[str, list[str]]:
+    flags: dict[str, list[str]] = {}
+    it = iter(tokens)
+    for flag in it:
+        if flag not in _SWITCHES and flag not in _VALUED:
+            raise BenchError(f"unknown docker flag: {flag}")
+        if flag in flags and flag not in _REPEATABLE:
+            raise BenchError(f"repeated docker flag: {flag}")
+        value = ""
+        if flag in _VALUED:
+            value = next(it, "")
+            if not value or value.startswith("-"):
+                raise BenchError(f"missing value for {flag}")
+        flags.setdefault(flag, []).append(value)
+    return flags
+
+
+def check_argv(
+    argv: list[str], *, allowed_roots: list[Path] | None = None, seccomp: Path | None = None
+) -> list[str]:
+    """Parse only our exact Docker syntax. The image and its arguments follow --."""
+    if argv[:2] != ["docker", "run"] or "--" not in argv:
+        raise BenchError("expected docker run ... -- IMAGE")
+    end = argv.index("--")
+    if end + 1 >= len(argv) or argv[end + 1].startswith("-"):
+        raise BenchError("missing image")
+    flags = _parse_flags(argv[2:end])
+    expected = _parse_flags(FLOOR)
+    expected["--user"] = [container_user()]
+    if seccomp is not None:
+        if seccomp.name != "codex-seccomp.json" or seccomp.read_bytes() != codex_seccomp_profile():
+            raise BenchError("expected the generated Codex profile")
+        expected["--security-opt"].append(f"seccomp={seccomp}")
+    for key, values in expected.items():
+        if flags.get(key) != values:
+            raise BenchError(f"incorrect or missing hardening flag: {key}")
+    if "--entrypoint" not in flags:
+        raise BenchError("explicit entrypoint required")
+    net = flags.get("--network", [""])[0]
+    if "--detach" in flags:
+        from bench.images import base_tag
+
+        if net != "bench-out" or argv[end + 1] != base_tag() or seccomp or "--env-file" in flags:
+            raise BenchError("invalid proxy configuration")
+        if flags.get("--log-driver") != ["local"] or flags.get("--log-opt") != ["max-size=20m"]:
+            raise BenchError("expected size-capped proxy logs")
+    else:
+        if net != "none" and not re.fullmatch(r"bench-egress-[a-z0-9_.-]+", net):
+            raise BenchError(f"bad network: {net}")
+        if flags.get("--log-driver") != ["none"] or "--log-opt" in flags:
+            raise BenchError("unexpected Docker logging")
+    for value in flags.get("--mount", []):
+        match = re.fullmatch(r"type=(bind|volume),src=([^,]+),dst=([^,]+)(?:,readonly)?", value)
+        if not match:
+            raise BenchError("invalid mount options")
+        mount = Mount(*match.groups())
+        if mount.flag() != value:
+            raise BenchError("expected canonical mount with read-only binds")
+        _check_bind_sources([mount], allowed_roots or [])
+    return argv
 
 
 def _base(
@@ -278,11 +287,12 @@ def agent_argv(
     """An agent (or preflight) container on the trial's internal egress network."""
     if not network.startswith("bench-egress-"):
         raise BenchError("agent containers must use the trial's internal egress network")
-    if seccomp is not None and seccomp.name != "codex-seccomp.json":
-        raise BenchError("the only seccomp relaxation is the generated Codex profile")
-    _check_bind_sources(mounts, allowed_roots)
     argv = _base(name, labels, network, mounts, env_file, seccomp, "/work/repo")
-    return check_argv([*argv, "--", image, *command])
+    return check_argv(
+        [*argv, "--entrypoint", command[0], "--", image, *command[1:]],
+        allowed_roots=allowed_roots,
+        seccomp=seccomp,
+    )
 
 
 def offline_argv(
@@ -294,34 +304,31 @@ def offline_argv(
     allowed_roots: list[Path],
     command: list[str],
     env_file: Path | None = None,
-    seccomp: Path | None = None,
 ) -> list[str]:
-    """Prepare, collect and grading containers: no network, Docker's default seccomp.
-
-    `seccomp` is accepted only so the self-tests can run Codex-profile probes offline."""
-    _check_bind_sources(mounts, allowed_roots)
-    argv = _base(name, labels, "none", mounts, env_file, seccomp, None)
-    return check_argv([*argv, "--", image, *command])
+    """Prepare, collect and grading containers: no network, Docker's default seccomp."""
+    argv = _base(name, labels, "none", mounts, env_file, None, None)
+    return check_argv(
+        [*argv, "--entrypoint", command[0], "--", image, *command[1:]], allowed_roots=allowed_roots
+    )
 
 
 def proxy_argv(
     *,
     name: str,
-    image: str,
-    out_network: str,
     script: Path,
     allow: list[str],
     labels: dict[str, str],
 ) -> list[str]:
     """The egress proxy: on an outbound network, later connected to the trial's internal one."""
-    if out_network != "bench-out":
-        raise BenchError("the proxy's outbound network must be bench-out")
+    from bench.images import base_tag
+
     mounts = [Mount("bind", str(script), "/bench/proxy.py")]
-    _check_bind_sources(mounts, [script.parent])
-    argv = _base(name, labels, out_network, mounts, None, None, None, keep_logs=True)
+    argv = _base(name, labels, "bench-out", mounts, None, None, None, keep_logs=True)
     argv.insert(2, "--detach")
-    cmd = ["python3", "-I", "/bench/proxy.py", "--allow", ",".join(allow)]
-    return check_argv([*argv, "--", image, *cmd])
+    cmd = ["-I", "/bench/proxy.py", "--allow", ",".join(allow)]
+    return check_argv(
+        [*argv, "--entrypoint", "python3", "--", base_tag(), *cmd], allowed_roots=[script.parent]
+    )
 
 
 def _load_default() -> dict:

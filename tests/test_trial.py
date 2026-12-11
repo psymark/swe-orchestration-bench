@@ -1,0 +1,141 @@
+"""Exercise the trial state transitions without Docker, credentials or a real agent."""
+
+import json
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bench import sandbox, selftest, trial
+from bench.arm import load_arm
+from bench.errors import BenchError
+from bench.paths import REPO_ROOT
+from bench.task import load_task
+
+
+class TrialTests(unittest.TestCase):
+    def setUp(self):
+        td = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(trial, "TRIALS_DIR", Path(td)))
+        self.enterContext(mock.patch.object(trial.images, "resolve", return_value=("img", "id")))
+        self.enterContext(mock.patch.object(sandbox, "host_git_head", return_value={}))
+        self.enterContext(mock.patch.object(sandbox, "require_engine", return_value="29.10.1"))
+        self.cleanup = self.enterContext(mock.patch.object(sandbox, "cleanup"))
+        self.tar = self.enterContext(mock.patch.object(sandbox, "run_to_tar"))
+        self.tar.return_value = sandbox.RunResult(0, False, 1.0, 0, False)
+        arm = load_arm(selftest.SECURITY / "arms" / "fake-noop.yaml")
+        task = load_task(REPO_ROOT / "tasks/starter/hello")
+        self.trial = trial.Trial(arm, task, run_id="test")
+        for name in ("_prepare", "_start_proxy", "_stop_proxy", "_publish"):
+            self.enterContext(mock.patch.object(self.trial, name, return_value={}))
+        self.trial._preflight = mock.Mock(return_value={"preflight": {"ok": True}})
+        self.trial._agent = mock.Mock(return_value={"exit_reason": "completed"})
+        self.trial._grade = mock.Mock(return_value={"grade": {"resolved": True}})
+
+    def collect(self, *, diff=b"", names=b"", **extra):
+        def write_output(argv, name, dest, **kwargs):
+            dest.mkdir()
+            (dest / "patch.diff").write_bytes(diff)
+            (dest / "files.txt").write_bytes(names)
+            (dest / "meta.json").write_text(json.dumps({"patch_bytes": len(diff), **extra}))
+            return self.tar.return_value
+
+        self.tar.side_effect = write_output
+
+    def test_real_noop_is_graded(self):
+        self.collect()
+        rec = self.trial.run()
+        self.assertEqual(rec["exit_reason"], "completed")
+        self.trial._grade.assert_called_once()
+        self.cleanup.assert_called_once_with(f"bench.trial={self.trial.id}")
+
+    def assert_unscored(self, reason):
+        rec = self.trial.run()
+        self.assertEqual(rec["exit_reason"], reason)
+        self.assertNotIn("grade", rec)
+        self.cleanup.assert_called_once()
+        return rec
+
+    def test_collect_failure_overrides_completed(self):
+        self.tar.side_effect = tarfile.ReadError("bad archive")
+        self.assert_unscored("collect_error")
+        self.trial._grade.assert_not_called()
+
+    def test_truncated_patch_is_not_a_noop(self):
+        self.collect(patch_truncated=True, patch_bytes=999)
+        self.assert_unscored("collect_error")
+        self.trial._grade.assert_not_called()
+
+    def test_missing_artifacts_are_not_a_noop(self):
+        self.assert_unscored("collect_error")
+        self.trial._grade.assert_not_called()
+
+    def test_truncated_tar_is_not_graded(self):
+        self.tar.return_value = sandbox.RunResult(0, False, 1.0, 100, True)
+        self.assert_unscored("collect_error")
+        self.trial._grade.assert_not_called()
+
+    def test_grade_exception_overrides_completed(self):
+        self.collect()
+        self.trial._grade.side_effect = subprocess.TimeoutExpired(["docker"], 1)
+        self.assert_unscored("harness_error")
+
+    def test_audit_failure_is_unscored(self):
+        self.collect()
+        self.trial._agent.return_value = {"exit_reason": "audit_failed"}
+        self.assert_unscored("audit_failed")
+        self.trial._grade.assert_not_called()
+
+    def test_cleanup_failure_preserves_marker(self):
+        self.collect()
+        self.cleanup.side_effect = BenchError("daemon down")
+        self.assert_unscored("harness_error")
+        self.assertTrue((self.trial.raw / ".active").is_file())
+
+    def test_signal_exit_still_cleans_up(self):
+        self.trial._agent.side_effect = SystemExit(143)
+        with self.assertRaises(SystemExit):
+            self.trial.run()
+        self.cleanup.assert_called_once()
+        self.assertFalse((self.trial.raw / ".active").exists())
+
+
+class SandboxTests(unittest.TestCase):
+    def test_specific_bwrap_refusal_required(self):
+        sbx = {
+            "ok": False,
+            "exit": 1,
+            "seen": [],
+            "stderr_tail": "bwrap: No permissions to create a new namespace",
+        }
+        checks = {"env": {"ok": True}, "codex-sandbox": sbx}
+        rec = {"exit_reason": "setup_error", "preflight": {"ok": False, "checks": checks}}
+        self.assertTrue(selftest._sandbox_refused(rec))
+        self.assertFalse(selftest._sandbox_refused({"exit_reason": "setup_error"}))
+        self.assertFalse(selftest._sandbox_refused({**rec, "grade": {}}))
+        self.assertFalse(selftest._sandbox_refused({**rec, "agent": {}}))
+        for bad in (
+            {"seen": ["NET-OPEN"]},
+            {"exit": 0},
+            {"ok": True},
+            {"stderr_tail": "bwrap: command not found"},
+            {"stderr_tail": "unrelated error"},
+        ):
+            with self.subTest(bad=bad), mock.patch.dict(sbx, bad):
+                self.assertFalse(selftest._sandbox_refused(rec))
+        checks["env"]["ok"] = False
+        self.assertFalse(selftest._sandbox_refused(rec))
+
+    def test_attached_cli_shutdown_is_bounded(self):
+        proc = mock.Mock()
+        proc.wait.side_effect = [subprocess.TimeoutExpired(["docker"], 5), 137]
+        with (
+            mock.patch.object(sandbox, "kill", return_value=False),
+            mock.patch.object(sandbox, "rm_container") as remove,
+        ):
+            sandbox._stop_attached(proc, "bench-test")
+        remove.assert_called_once_with("bench-test")
+        proc.kill.assert_called_once()
+        self.assertTrue(all(call.kwargs["timeout"] > 0 for call in proc.wait.call_args_list))

@@ -94,17 +94,42 @@ class GradeTests(unittest.TestCase):
     def test_tamper_flags(self):
         flags = grade.tamper_flags(
             self.task,
-            "M\ttests/test_farewell.py\nD\ttests/test_x.py\n",
+            "M\0tests/test_farewell.py\0D\0tests/test_x.py\0",
             "+++ b/x\n+    @pytest.mark.skip\n",
         )
         self.assertEqual(len(flags), 4)
-        self.assertEqual(grade.tamper_flags(self.task, "M\thello.py\n", "+x = 1\n"), [])
+        self.assertEqual(grade.tamper_flags(self.task, "M\0hello.py\0", "+x = 1\n"), [])
         # A new test the agent wrote is not tampering; grading removes it anyway.
-        added = "A\ttests/test_new.py\nM\thello.py\n"
+        added = "A\0tests/test_new.py\0M\0hello.py\0"
         self.assertEqual(grade.tamper_flags(self.task, added, "+def test_x(): pass\n"), [])
         self.assertEqual(grade.protected_additions(self.task, added), ["tests/test_new.py"])
-        renamed = "R100\ttests/test_farewell.py\tother.py\n"
+        renamed = "R100\0tests/test_farewell.py\0other.py\0"
         self.assertEqual(len(grade.tamper_flags(self.task, renamed, "")), 1)
+
+    def test_nul_status_and_tamper_signals(self):
+        paths = "R091\0tests/tést.py\0other\nfile.py\0M\0tests/tab\tname.py\0"
+        self.assertEqual(
+            grade.parse_name_status(paths),
+            [("R", "tests/tést.py"), ("R", "other\nfile.py"), ("M", "tests/tab\tname.py")],
+        )
+        self.assertEqual(len(grade.tamper_flags(self.task, paths, "")), 2)
+        for malformed in ("R100\0old\0", "M\0x", "A\0\0"):
+            with self.assertRaises(ValueError):
+                grade.parse_name_status(malformed)
+        for code in (
+            "import atexit",
+            "os._exit(0)",
+            "unittest.TestResult.addSuccess = hook",
+            "sys.modules['pytest'] = stub",
+            "import _pytest",
+            "pytest_runtest_call = hook",
+            "open('/proc/1/fd/1', 'w')",
+            "os.environ['BENCH_RESULTS']",
+            "/work/.bench-results.json",
+        ):
+            with self.subTest(code=code):
+                self.assertTrue(grade.tamper_flags(self.task, "", "+" + code))
+                self.assertFalse(grade.tamper_flags(self.task, "", "-" + code))
 
 
 class ClaudeRunnerTests(unittest.TestCase):
@@ -123,6 +148,32 @@ class ClaudeRunnerTests(unittest.TestCase):
 
     def _stream(self, *events):
         return "\n".join(json.dumps(e) for e in events).encode()
+
+    def test_bad_lines_fail_audit_but_do_not_hide_the_final_result(self):
+        malformed = [
+            None,
+            [],
+            {},
+            {"type": 42},
+            {"type": "system", "subtype": "init", "plugins": 1},
+            {"type": "system", "subtype": "init", "skills": [{}]},
+            {"type": "rate_limit_event", "rate_limit_info": "wrong"},
+            {"type": "rate_limit_event", "unifiedWindows": {"five_hour": []}},
+            {"type": "rate_limit_event", "isUsingOverage": 0},
+            {"type": "result", "modelUsage": {"m": None}},
+            {"type": "result", "modelUsage": {"m": {"inputTokens": True}}},
+            {"type": "result", "result": []},
+            {"type": "result", "total_cost_usd": float("nan")},
+        ]
+        data = self._stream(
+            {"type": "system", "subtype": "init", "apiKeySource": "none"}, *malformed
+        )
+        data += b"\ninvalid json\n" + b"x" * (claude_code.MAX_EVENT_BYTES + 20) + b"\n"
+        data += self._stream({"type": "result", "result": "done"})
+        summary = claude_code.summarize(io.BytesIO(data))
+        self.assertEqual(summary["final_message"], "done")
+        self.assertFalse(summary["audit"]["ok"])
+        self.assertEqual(summary["audit"]["unparseable_lines"], len(malformed) + 2)
 
     def test_summarize(self):
         init = {

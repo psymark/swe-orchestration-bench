@@ -8,10 +8,12 @@ trial in the first place (DESIGN §5.1).
 
 from __future__ import annotations
 
+import heapq
+import mmap
 import os
 import re
 import stat
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -52,7 +54,7 @@ class Redactor:
             n += c
         return data, n
 
-    def scan(self, data: bytes) -> list[tuple[str, int]]:
+    def scan(self, data: bytes | mmap.mmap) -> list[tuple[str, int]]:
         out = []
         for s in self.secrets:
             i = data.find(s)
@@ -63,6 +65,41 @@ class Redactor:
             if m:
                 out.append((kind, m.start()))
         return out
+
+    def _matches(self, data: mmap.mmap) -> Iterator[tuple[int, int, str]]:
+        # Scan the file in place. Neither a token nor a JWT has a fixed maximum length,
+        # so a fixed overlap between blocks could publish part of a credential.
+        def spans(kind: str, rx: re.Pattern[bytes]):
+            for match in rx.finditer(data):
+                yield match.start(), match.end(), kind
+
+        rules = [("secret", re.compile(re.escape(s))) for s in self.secrets]
+        yield from heapq.merge(*(spans(k, rx) for k, rx in [*rules, *PATTERNS]))
+
+    def copy_file(self, src: Path, dst: Path) -> int:
+        """Stream unmatched ranges to disk, coalescing overlapping credential matches."""
+        count = 0
+        with src.open("rb") as f, dst.open("wb") as out:
+            if not os.fstat(f.fileno()).st_size:
+                return 0
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                pos = 0
+
+                def copy_until(end: int) -> None:
+                    nonlocal pos
+                    while pos < end:
+                        stop = min(pos + (1 << 16), end)
+                        out.write(data[pos:stop])
+                        pos = stop
+
+                for start, end, kind in self._matches(data):
+                    if start >= pos:
+                        copy_until(start)
+                        out.write(f"[REDACTED:{kind}]".encode())
+                        count += 1
+                    pos = max(pos, end)
+                copy_until(len(data))
+        return count
 
     def copy_tree(self, src: Path, dst: Path) -> int:
         """Copy regular files from src to dst, redacting each. Symlinks and special files are
@@ -76,9 +113,7 @@ class Redactor:
                 s = Path(dirpath) / name
                 if not stat.S_ISREG(s.lstat().st_mode):
                     continue
-                data, n = self.redact(s.read_bytes())
-                total += n
-                (dst / rel / name).write_bytes(data)
+                total += self.copy_file(s, dst / rel / name)
         return total
 
     def scan_tree(self, root: Path) -> list[Finding]:
@@ -88,6 +123,9 @@ class Redactor:
                 p = Path(dirpath) / name
                 if p.is_symlink():
                     raise UnsafePathError(f"symlink in results: {p}")
-                for kind, off in self.scan(p.read_bytes()):
-                    found.append(Finding(str(p.relative_to(root)), kind, off))
+                with p.open("rb") as f:
+                    if os.fstat(f.fileno()).st_size:
+                        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                            for kind, off in self.scan(data):
+                                found.append(Finding(str(p.relative_to(root)), kind, off))
         return found

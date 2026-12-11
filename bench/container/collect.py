@@ -30,17 +30,14 @@ def main() -> None:
     if repo.is_dir() and not repo.is_symlink():
         git("add", "-A", "--", ".", ":(exclude).super-team", git_dir=gd, work_tree=repo)
         diff = git("diff", "--cached", "--binary", "HEAD", git_dir=gd, work_tree=repo).stdout
-        names = (
-            git("diff", "--cached", "--name-status", "HEAD", git_dir=gd, work_tree=repo)
-            .stdout.decode(errors="replace")
-            .splitlines()
-        )
+        names = git(
+            "diff", "--cached", "--name-status", "-z", "HEAD", git_dir=gd, work_tree=repo
+        ).stdout
     else:
-        diff, names = b"", []
+        diff, names = b"", b""
         meta["repo_missing"] = True
     rm_rf(gd)
     meta["patch_bytes"] = len(diff)
-    meta["files_changed"] = len(names)
     if len(diff) > MAX_PATCH:
         meta["patch_truncated"] = True
         diff = b""
@@ -53,7 +50,7 @@ def main() -> None:
     meta["claude_fetched_settings_sha256"] = hashes
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tf:
         tar_add_bytes(tf, diff, "patch.diff")
-        tar_add_bytes(tf, "\n".join(names).encode(), "files.txt")
+        tar_add_bytes(tf, names, "files.txt")
         tar_add_bytes(tf, json.dumps(meta, sort_keys=True).encode(), "meta.json")
         tar_add_tree(tf, home / ".claude" / "projects", "claude/projects")
         tar_add_tree(tf, home / ".codex" / "sessions", "codex/sessions")

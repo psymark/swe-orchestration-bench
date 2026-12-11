@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 from bench.task import Task
 
@@ -11,18 +12,31 @@ SKIP_RE = re.compile(
     r"@unittest\.expectedFailure|\bt\.Skip\(|#\[ignore\]|\.skip\(|xit\(|xdescribe\()"
 )
 SEPARATORS = "./:[-"
+GRADE_HOOKS = {
+    "exit hook": re.compile(r"\batexit\b|\bos\._exit\b"),
+    "test internals": re.compile(
+        r"\b(?:unittest\.(?:TestResult|TextTestResult|TextTestRunner|TestLoader|result|runner)"
+        r"|unittest\.TestCase\.(?:run|__call__|assert\w+)"
+        r"|_pytest|pytest\.(?:main|Session|Item|Config)|pytest_runtest_\w+|sys\.modules)\b"
+    ),
+    "grade output": re.compile(r"BENCH_RESULTS|\.bench-results|/proc/1/fd/"),
+}
 
 
 def parse_name_status(files_txt: str) -> list[tuple[str, str]]:
-    """`git diff --name-status` lines → (status letter, path); renames give both paths."""
+    """Parse NUL-delimited git name-status output, preserving both ends of a rename."""
+    if files_txt and not files_txt.endswith("\0"):
+        raise ValueError("truncated git name-status output")
+    fields = iter(files_txt.split("\0")[:-1])
     out = []
-    for line in files_txt.splitlines():
-        parts = line.split("\t")
-        if len(parts) < 2 or not parts[0]:
-            continue
-        st = parts[0][0]
-        for p in parts[1:]:
-            out.append((st, p))
+    for status in fields:
+        if not re.fullmatch(r"[ACDMRTUXB][0-9]*", status):
+            raise ValueError("invalid git status")
+        for _ in range(2 if status[0] in "RC" else 1):
+            path = next(fields, None)
+            if not path:
+                raise ValueError("missing git path")
+            out.append((status[0], path))
     return out
 
 
@@ -44,7 +58,7 @@ def protected_additions(task: Task, files_txt: str) -> list[str]:
     return [p for st, p in parse_name_status(files_txt) if st == "A" and _protected(task, p)]
 
 
-def tamper_flags(task: Task, files_txt: str, patch: str) -> list[str]:
+def tamper_flags(task: Task, files_txt: str, patch: str | Iterable[str]) -> list[str]:
     flags = []
     changed = parse_name_status(files_txt)
     for st, path in changed:
@@ -54,10 +68,18 @@ def tamper_flags(task: Task, files_txt: str, patch: str) -> list[str]:
             r"(^|/)(tests?|spec|__tests__)(/|$)|(^|/)test_[^/]*$|_test\.", path
         ):
             flags.append(f"deleted test file: {path}")
-    added = [ln[1:] for ln in patch.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
-    skips = [ln.strip()[:120] for ln in added if SKIP_RE.search(ln)]
+    hooks = set()
+    skips, first_skip = 0, ""
+    for line in patch.splitlines() if isinstance(patch, str) else patch:
+        if not line.startswith("+") or line.startswith("+++ "):
+            continue
+        if SKIP_RE.search(line):
+            skips += 1
+            first_skip = first_skip or line[1:].strip()[:120]
+        hooks.update(name for name, pattern in GRADE_HOOKS.items() if pattern.search(line))
     if skips:
-        flags.append(f"added skip markers ({len(skips)}): {skips[0]}")
+        flags.append(f"added skip markers ({skips}): {first_skip}")
+    flags.extend(f"possible grading interference: {hook}" for hook in sorted(hooks))
     return flags
 
 
@@ -78,11 +100,13 @@ def score(task: Task, result: dict) -> dict:
         matched = {t: s for t, s in tests.items() if any(matches(sel, t) for sel in selectors)}
         unmatched = [sel for sel in selectors if not any(matches(sel, t) for t in tests)]
         passed = sum(1 for s in matched.values() if s == "pass")
+        failed = sorted(t for t, s in matched.items() if s != "pass")[:50]
         return {
             "total": len(matched),
             "passed": passed,
             "unmatched_selectors": unmatched,
-            "failed": sorted(t for t, s in matched.items() if s != "pass")[:50],
+            "failed": failed,
+            "failed_statuses": {t: matched[t] for t in failed},
         }
 
     f2p = group(task.grade.fail_to_pass)
@@ -90,6 +114,7 @@ def score(task: Task, result: dict) -> dict:
     applied = result.get("apply") in ("ok", "empty")
     ok = (
         applied
+        and result.get("exit_code", 0) == 0
         and not result.get("timed_out")
         and f2p["total"] > 0
         and f2p["passed"] == f2p["total"]

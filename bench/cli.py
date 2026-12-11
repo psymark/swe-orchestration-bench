@@ -59,7 +59,12 @@ def cmd_run(args: argparse.Namespace) -> int:
             ),
             flush=True,
         )
-        failures += rec.get("exit_reason") in ("setup_error", "harness_error")
+        failures += rec.get("exit_reason") in (
+            "setup_error",
+            "harness_error",
+            "audit_failed",
+            "collect_error",
+        )
     return 1 if failures else 0
 
 

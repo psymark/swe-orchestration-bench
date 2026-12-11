@@ -7,6 +7,7 @@ can reach a container even through a mistake elsewhere.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -104,46 +105,74 @@ def run_container(
     timeout_s: float,
     max_stdout: int = 512 << 20,
 ) -> RunResult:
-    """Run an attached container, streaming its stdout and stderr to files (mode 0600).
-
-    Kills the container on timeout or when stdout passes max_stdout."""
+    """Drain both pipes under one byte budget, including the collector's tar and diagnostics."""
     t0 = time.monotonic()
-    out_fd = os.open(stdout_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    err_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    deadline = t0 + timeout_s
     timed_out = truncated = False
-    written = 0
-    try:
+    remaining = max_stdout
+    with contextlib.ExitStack() as stack:
+
+        def output(path: Path):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            return stack.enter_context(os.fdopen(fd, "wb"))
+
+        out, err = output(stdout_path), output(stderr_path)
         proc = subprocess.Popen(
             _argv(argv),
             env=docker_env(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=err_fd,
+            stderr=subprocess.PIPE,
         )
-        if proc.stdout is None:
-            raise BenchError("no stdout pipe")
-        fd = proc.stdout.fileno()
-        while True:
-            ready, _, _ = select.select([fd], [], [], 0.5)
-            if ready:
-                chunk = os.read(fd, 1 << 16)
-                if not chunk:
-                    break  # EOF: the container exited
-                room = max_stdout - written
-                if room > 0:
-                    os.write(out_fd, chunk[:room])
-                    written += min(len(chunk), room)
-                if len(chunk) > room and not truncated:
-                    truncated = True
-                    kill(name)
-            if not timed_out and time.monotonic() - t0 > timeout_s:
-                timed_out = True
-                kill(name)
-        code = proc.wait()
+        try:
+            streams = {proc.stdout: out, proc.stderr: err}
+            while streams:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    timed_out = True
+                    break
+                ready, _, _ = select.select(list(streams), [], [], min(left, 0.5))
+                for pipe in ready:
+                    chunk = os.read(pipe.fileno(), 1 << 16)
+                    if not chunk:
+                        del streams[pipe]
+                        continue
+                    n = streams[pipe].write(chunk[:remaining])
+                    remaining -= n
+                    if n < len(chunk):
+                        truncated = True
+                        break
+                if truncated:
+                    break
+            if not timed_out and not truncated:
+                try:
+                    proc.wait(timeout=max(0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+        finally:
+            proc.stdout.close()
+            proc.stderr.close()
+            if timed_out or truncated or proc.poll() is None:
+                _stop_attached(proc, name)
+        return RunResult(proc.returncode, timed_out, time.monotonic() - t0, out.tell(), truncated)
+
+
+def _stop_attached(proc: subprocess.Popen, name: str) -> None:
+    """Bound each stop attempt, even if the Docker CLI or daemon is wedged."""
+    try:
+        if kill(name):
+            proc.wait(timeout=5)
+            return
+    except (BenchError, OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        rm_container(name)
     finally:
-        os.close(out_fd)
-        os.close(err_fd)
-    return RunResult(code, timed_out, time.monotonic() - t0, written, truncated)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def run_to_tar(
@@ -203,8 +232,8 @@ def safe_extract(tar_path: Path, dest: Path) -> list[str]:
     return names
 
 
-def kill(name: str) -> None:
-    docker("kill", check_name(name), check=False, timeout=30)
+def kill(name: str) -> bool:
+    return docker("kill", check_name(name), check=False, timeout=10).returncode == 0
 
 
 def rm_container(name: str) -> None:
@@ -231,16 +260,20 @@ def network_create(name: str, labels: dict[str, str], *, internal: bool) -> None
     still connect to services listening on the Docker host through the bridge's gateway address
     (on native Linux, your machine). Isolated mode removes that path (DESIGN §5.0.1)."""
     lab = [x for k, v in sorted(labels.items()) for x in ("--label", f"{k}={v}")]
-    flags = ["--internal", "-o", f"{ISOLATED_GATEWAY}=isolated"] if internal else []
+    flags = ["--internal", "--ipv6=false", "-o", f"{ISOLATED_GATEWAY}=isolated"] if internal else []
     docker("network", "create", "--driver", "bridge", *flags, *lab, check_name(name))
     if internal:
-        cp = docker("network", "inspect", "--format", "{{json .Options}}", check_name(name))
-        opts = json.loads(cp.stdout.decode() or "{}")
-        if opts.get(ISOLATED_GATEWAY) != "isolated":
+        cp = docker("network", "inspect", "--format", "{{json .}}", check_name(name))
+        info = json.loads(cp.stdout)
+        if (
+            (info.get("Options") or {}).get(ISOLATED_GATEWAY) != "isolated"
+            or info.get("Internal") is not True
+            or info.get("EnableIPv6") is not False
+        ):
             network_rm(name)
             raise BenchError(
-                "Docker did not accept the isolated gateway mode for the internal "
-                "network; refusing to run (needs Docker Engine 28 or newer)"
+                "Docker did not confirm an isolated IPv4 gateway and disabled IPv6 "
+                "for the internal network (needs Docker Engine 28 or newer)"
             )
 
 
@@ -273,9 +306,18 @@ def ensure_out_network() -> None:
         network_create("bench-out", {"bench.role": "egress-out"}, internal=False)
 
 
-def logs(name: str) -> bytes:
-    cp = docker("logs", check_name(name), check=False, timeout=60)
-    return cp.stdout + cp.stderr
+def save_logs(name: str, path: Path) -> None:
+    """Copy the proxy's size-limited Docker logs without accumulating them on the host."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        subprocess.run(
+            _argv(["docker", "logs", check_name(name)]),
+            env=docker_env(),
+            stdout=f,
+            stderr=subprocess.STDOUT,
+            check=True,
+            timeout=60,
+        )
 
 
 def image_id(ref: str) -> str | None:
@@ -306,15 +348,15 @@ def security_options() -> list[str]:
 
 def cleanup(label: str) -> None:
     """Remove every container, volume and network carrying the label (bench.trial=<id>)."""
-    cs = docker("ps", "-aq", "--filter", f"label={label}", check=False).stdout.decode().split()
-    if cs:
-        docker("rm", "-f", *cs, check=False, timeout=120)
-    vs = docker("volume", "ls", "-q", "--filter", f"label={label}", check=False).stdout.decode()
-    for v in vs.split():
-        docker("volume", "rm", "-f", v, check=False, timeout=120)
-    ns = docker("network", "ls", "-q", "--filter", f"label={label}", check=False).stdout.decode()
-    for n in ns.split():
-        docker("network", "rm", n, check=False, timeout=60)
+    for listing, removal in (
+        (("ps", "-aq"), ("rm", "-f")),
+        (("volume", "ls", "-q"), ("volume", "rm", "-f")),
+        (("network", "ls", "-q"), ("network", "rm")),
+    ):
+        query = (*listing, "--filter", f"label={label}")
+        ids = docker(*query).stdout.decode().split()
+        if ids and docker(*removal, *ids, check=False).returncode and docker(*query).stdout.strip():
+            raise BenchError(f"could not clean up {label} with docker {removal[0]}")
 
 
 def run_detached(argv: list[str]) -> str:

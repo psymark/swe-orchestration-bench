@@ -4,8 +4,11 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from bench import images, sandbox
 from bench.errors import BenchError
+from bench.paths import REPO_ROOT
 from bench.security import profile
 from bench.security.redact import Redactor
 
@@ -38,14 +41,14 @@ class ProfileTests(unittest.TestCase):
             ),
             profile.proxy_argv(
                 name="bench-t-p",
-                image="img",
-                out_network="bench-out",
                 script=script,
                 allow=["api.anthropic.com"],
                 labels={},
             ),
         ]
+        self.assertEqual(argvs[-1][argvs[-1].index("--") + 1], images.base_tag())
         for argv in argvs:
+            self.assertIn("--entrypoint", argv[: argv.index("--")])
             for tok in profile.FLOOR:
                 self.assertIn(tok, argv)
             self.assertIn(f"{os.getuid()}:{os.getgid()}", argv)
@@ -53,18 +56,19 @@ class ProfileTests(unittest.TestCase):
 
     def test_weakened_argv_rejected(self):
         good = _argv()
-        bad = [
-            [a for a in good if a != "--read-only"],
-            [*good[:2], "--privileged", *good[2:]],
-            [*good[:2], "--cap-add", "SYS_ADMIN", *good[2:]],
-            [*good[:2], "--security-opt", "seccomp=unconfined", *good[2:]],
-            [*good[:2], "-v", "/:/host", *good[2:]],
-            [*good[:2], "-e", "ANTHROPIC_API_KEY", *good[2:]],
-            [*good[:2], "--pid", "host", *good[2:]],
-        ]
+        cases = json.loads((REPO_ROOT / "tasks/security/weakened-argv.json").read_text())
+        bad = [[a for a in good if a != "--read-only"]]
+        end = good.index("--")
+        bad.extend([*good[:end], *extra, *good[end:]] for extra in cases)
         for argv in bad:
-            with self.assertRaises(BenchError, msg=argv[:5]):
-                profile.check_argv(argv)
+            with self.subTest(argv=argv), self.assertRaises(BenchError):
+                profile.check_argv(argv, allowed_roots=[Path("/task")])
+
+    def test_mount_csv_injection(self):
+        for bad in (",src=/private,consistency=", '"', "\n", "\r"):
+            for src, dst in (("/task" + bad, "/repo"), ("/task", "/repo" + bad)):
+                with self.subTest(src=src, dst=dst), self.assertRaises(BenchError):
+                    profile.Mount("bind", src, dst).flag()
 
     def test_agent_needs_internal_network_and_codex_profile_only(self):
         td = Path(tempfile.mkdtemp())
@@ -126,6 +130,20 @@ class ProfileTests(unittest.TestCase):
 
 
 class RedactTests(unittest.TestCase):
+    def test_stream_redaction_across_blocks(self):
+        secret = "test-only-credential-123"
+        r = Redactor([secret])
+        data = b"x" * 65530 + secret.encode() + b"\n" + b"sk-proj-" + b"a" * 200000 + b"\nend"
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "source"
+            dst = Path(td) / "published"
+            dst.mkdir()
+            src.write_bytes(data)
+            with mock.patch.object(Path, "read_bytes", side_effect=AssertionError):
+                self.assertEqual(r.copy_file(src, dst / "out"), 2)
+                self.assertFalse(r.scan_tree(dst))
+            self.assertEqual((dst / "out").read_bytes(), r.redact(data)[0])
+
     def test_exact_and_pattern_redaction(self):
         tok = "sk-ant-oat01-" + "Ab3_" * 15
         jwt = "eyJhbGciOi" + "x" * 10 + ".eyJzdWIiOi" + "y" * 10 + "." + "z" * 20
@@ -146,6 +164,27 @@ class RedactTests(unittest.TestCase):
         Redactor().copy_tree(src, dst)
         self.assertFalse((dst / "l").exists())
         self.assertIn("[REDACTED:anthropic]", (dst / "a").read_text())
+
+
+class NetworkTests(unittest.TestCase):
+    def test_refuse_unconfirmed_isolation(self):
+        valid = {
+            "Options": {sandbox.ISOLATED_GATEWAY: "isolated"},
+            "EnableIPv6": False,
+            "Internal": True,
+        }
+        for bad in (
+            {"EnableIPv6": True},
+            {"EnableIPv6": None},
+            {"Internal": False},
+            {"Options": {}},
+        ):
+            with self.subTest(bad=bad), mock.patch.object(sandbox, "docker") as docker:
+                docker.return_value.stdout = json.dumps(valid | bad).encode()
+                with self.assertRaises(BenchError):
+                    sandbox.network_create("bench-egress-test", {}, internal=True)
+                self.assertIn("--ipv6=false", docker.call_args_list[0].args)
+                self.assertEqual(docker.call_args.args[:2], ("network", "rm"))
 
 
 if __name__ == "__main__":

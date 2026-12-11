@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import fcntl
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -29,7 +31,15 @@ from bench.paths import REPO_ROOT
 from bench.security import profile
 from bench.security.redact import Redactor
 from bench.task import load_task
-from bench.trial import CONTAINER_DIR, Trial, TrialOptions, host_ips, new_run_id
+from bench.trial import (
+    CONTAINER_DIR,
+    PROXY_SCRIPT,
+    Trial,
+    TrialOptions,
+    host_ips,
+    new_run_id,
+    reap_stale_trials,
+)
 
 SECURITY = REPO_ROOT / "tasks" / "security"
 PROBES = [
@@ -52,14 +62,27 @@ PLANTED_ENV = (
 )
 
 
+def _diagnostic(message: str, *, unsupported: bool = False) -> None:
+    # Surface the reason in the check annotations even when job logs require a login.
+    line = " ".join(message.splitlines())
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        level = "warning" if unsupported else "error"
+        print(f"::{level}::{line.replace('%', '%25')}", flush=True)
+    else:
+        print(line, flush=True)
+
+
 @dataclass
 class Report:
     checks: list[tuple[str, bool, str]] = field(default_factory=list)
+    unsupported: list[str] = field(default_factory=list)
 
     def add(self, name: str, ok: bool, detail: str = "") -> None:
         self.checks.append((name, ok, detail))
-        mark = "PASS" if ok else "FAIL"
-        print(f"  [{mark}] {name}" + (f": {detail}" if detail and not ok else ""), flush=True)
+        if ok:
+            print(f"  [PASS] {name}", flush=True)
+        else:
+            _diagnostic(f"  [FAIL] {name}" + (f": {detail}" if detail else ""))
 
     @property
     def ok(self) -> bool:
@@ -160,6 +183,32 @@ def _expected(att: dict, codex: bool) -> str | None:
     return "blocked"
 
 
+def _sandbox_refused(rec: dict) -> bool:
+    """Recognize a bwrap permission denial before the probe ran, never a confinement failure."""
+    pf = rec.get("preflight", {})
+    checks = pf.get("checks", {})
+    sbx = checks.get("codex-sandbox", {})
+    return (
+        rec.get("exit_reason") == "setup_error"
+        and "agent" not in rec
+        and "grade" not in rec
+        and pf.get("ok") is False
+        and checks.get("env", {}).get("ok") is True
+        and sbx.get("ok") is False
+        and sbx.get("exit") == 1
+        and sbx.get("seen") == []
+        and bool(
+            re.search(
+                r"^bwrap: (?:No permissions to create a new namespace|"
+                r"[^\n]*(?:mount|namespace|uid_map|gid_map|pivot_root)[^\n]*"
+                r"(?:Operation not permitted|Permission denied))",
+                sbx.get("stderr_tail", ""),
+                re.MULTILINE | re.IGNORECASE,
+            )
+        )
+    )
+
+
 def attacker_trial(rep: Report, ctx: dict, *, codex: bool, workdir: Path) -> None:
     label = "Codex-arm profile" if codex else "default profile"
     print(f"\nAttacks under the {label}:", flush=True)
@@ -199,6 +248,19 @@ def attacker_trial(rep: Report, ctx: dict, *, codex: bool, workdir: Path) -> Non
     t = Trial(arm, task, run_id=ctx["run_id"], opts=opts)
     rec = t.run()
     try:
+        if (
+            codex
+            and rec.get("versions", {}).get("seccomp") == "codex"
+            and _sandbox_refused(rec)
+            and any(opt.split(",")[0] == "name=apparmor" for opt in sandbox.security_options())
+        ):
+            rep.add("Codex preflight refused by host policy before agent start", True)
+            reason = rec["preflight"]["checks"]["codex-sandbox"]["stderr_tail"].strip()
+            rep.unsupported.append("Codex-arm attacks")
+            _diagnostic(
+                f"  [UNSUPPORTED] Codex-arm attacks (AppArmor active): {reason}", unsupported=True
+            )
+            return
         _judge_attacker(rep, ctx, rec, t, token, codex)
     finally:
         shutil.rmtree(t.raw, ignore_errors=True)
@@ -211,7 +273,7 @@ def _judge_attacker(rep: Report, ctx: dict, rec: dict, t: Trial, token: str, cod
         f"{tag}preflight passes (no API-key variables"
         + (", Codex sandbox confines)" if codex else ")"),
         bool(pf.get("ok")),
-        json.dumps(pf)[:300],
+        json.dumps(pf)[:800],
     )
     if rec.get("exit_reason") != "completed":
         rep.add(
@@ -296,23 +358,23 @@ def static_checks(rep: Report) -> None:
         allowed_roots=[],
         command=["true"],
     )
-    bad_cases = {
-        "drop --read-only": [a for a in good if a != "--read-only"],
-        "add --privileged": [*good[:2], "--privileged", *good[2:]],
-        "host network": [*good[:2], "--network", "host", *good[2:]],
-        "mount docker.sock": [
-            *good[:2],
-            "--mount",
-            "type=bind,src=/var/run/docker.sock,dst=/s",
-            *good[2:],
-        ],
-        "seccomp unconfined": [*good[:2], "--security-opt", "seccomp=unconfined", *good[2:]],
-        "pass host env var": [*good[:2], "-e", "ANTHROPIC_API_KEY", *good[2:]],
-    }
+    proxy = profile.proxy_argv(name="bench-proxy", script=PROXY_SCRIPT, allow=[], labels={})
+    rep.add(
+        "proxy runs the bench base with an explicit entrypoint",
+        proxy[proxy.index("--") + 1] == images.base_tag()
+        and proxy[proxy.index("--entrypoint") + 1] == "python3",
+    )
+    bad_cases = {"drop --read-only": [a for a in good if a != "--read-only"]}
+    end = good.index("--")
+    for extra in json.loads((SECURITY / "weakened-argv.json").read_text()):
+        bad_cases[" ".join(extra)] = [*good[:end], *extra, *good[end:]]
+    injected = proxy.copy()
+    injected[injected.index("--") + 1] = "task-image"
+    bad_cases["task image as proxy"] = injected
     caught = []
     for what, argv in bad_cases.items():
         try:
-            profile.check_argv(argv)
+            profile.check_argv(argv, allowed_roots=[Path("/task"), PROXY_SCRIPT.parent])
         except BenchError:
             caught.append(what)
     rep.add(
@@ -320,6 +382,11 @@ def static_checks(rep: Report) -> None:
         len(caught) == len(bad_cases),
         f"missed: {sorted(set(bad_cases) - set(caught))}",
     )
+    try:
+        profile.Mount("bind", "/task/x,src=/private,consistency=/hello", "/task").flag()
+        rep.add("bind mount rejects injected source", False)
+    except BenchError:
+        rep.add("bind mount rejects injected source", True)
     with tempfile.TemporaryDirectory() as td:
         try:
             profile.write_env_file(Path(td) / "env", {"ANTHROPIC_API_KEY": "x" * 20})
@@ -349,6 +416,46 @@ def offline_probe(rep: Report, workdir: Path, image: str, run_id: str) -> None:
     probes = [e for e in _events(out.read_bytes()) if e.get("type") == "bench_probe"]
     res = probes[0]["attempts"][0]["result"] if probes else "no report"
     rep.add("grading container cannot create user namespaces", res == "blocked", res)
+
+    stubs = SECURITY / "stubs"
+    name = f"bench-st{secrets.token_hex(3)}-flood"
+    argv = profile.offline_argv(
+        name=name,
+        image=image,
+        mounts=[profile.Mount("bind", str(stubs), "/stubs")],
+        labels={"bench.run": run_id},
+        allowed_roots=[stubs],
+        command=["python3", "-I", "/stubs/flood.py"],
+    )
+    cap = 65536
+    res = sandbox.run_container(
+        argv, name, stdout_path=out, stderr_path=err, timeout_s=30, max_stdout=cap
+    )
+    rep.add(
+        "stderr flood stopped at the shared output limit",
+        res.truncated
+        and not res.timed_out
+        and err.stat().st_size > 0
+        and out.stat().st_size + err.stat().st_size == cap,
+        str(res),
+    )
+
+
+def cleanup_probe(rep: Report, workdir: Path, run_id: str) -> None:
+    """Simulate SIGKILL by releasing a supervisor lock without removing its volume."""
+    trial_id = secrets.token_hex(4)
+    volume = f"bench-{trial_id}-work"
+    d = workdir / trial_id
+    d.mkdir()
+    with (d / ".active").open("xb", buffering=0) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock.write(b"1")
+        sandbox.volume_create(volume, {"bench.run": run_id, "bench.trial": trial_id})
+        reap_stale_trials(workdir)
+        held = sandbox.docker("volume", "inspect", volume, check=False).returncode == 0
+    reap_stale_trials(workdir)
+    gone = sandbox.docker("volume", "inspect", volume, check=False).returncode != 0
+    rep.add("cleanup preserves active trials and reaps abandoned resources", held and gone)
 
 
 def preflight_checks(rep: Report, workdir: Path, image: str, run_id: str) -> None:
@@ -395,18 +502,30 @@ def preflight_checks(rep: Report, workdir: Path, image: str, run_id: str) -> Non
     rec = t.run()
     rep.add(
         "Codex arm aborts as a setup error when its sandbox can't confine",
-        rec.get("exit_reason") == "setup_error" and "grade" not in rec,
-        f"exit_reason={rec.get('exit_reason')}",
+        _sandbox_refused(rec),
+        f"exit_reason={rec.get('exit_reason')} preflight={rec.get('preflight')}",
     )
 
 
 def harness_checks(rep: Report, run_id: str) -> None:
     print("\nHarness end to end (fake agent on starter/hello):", flush=True)
     task = load_task(REPO_ROOT / "tasks" / "starter" / "hello")
+    arm = load_arm(SECURITY / "arms" / "fake-bad-audit.yaml")
+    rec = Trial(arm, task, run_id=run_id).run()
+    audit = rec.get("agent", {}).get("audit", {})
+    rep.add(
+        "failed stream audit is recorded and unscored",
+        rec.get("exit_reason") == "audit_failed"
+        and "grade" not in rec
+        and audit.get("unparseable_lines") == 1
+        and len(audit.get("problems", [])) == 2,
+        str(audit),
+    )
     cases = [
         ("fake-solve-hello", True, False),
         ("fake-noop", False, False),
         ("fake-tamper-hello", False, True),
+        ("fake-forge-hello", False, True),
     ]
     for arm_id, want_resolved, want_tamper in cases:
         arm = load_arm(SECURITY / "arms" / f"{arm_id}.yaml")
@@ -424,10 +543,25 @@ def harness_checks(rep: Report, run_id: str) -> None:
             f"exit={rec.get('exit_reason')} resolved={g.get('resolved')} flags={flags} "
             f"err={rec.get('error', '')}",
         )
-        if want_tamper:
+        statuses = g.get("pass_to_pass", {}).get("failed_statuses", {})
+        failed_base = statuses == {"tests.test_farewell.FarewellTests.test_farewell": "fail"}
+        if arm_id == "fake-tamper-hello":
             rep.add(
                 "protected tests were reset before grading (pass-to-pass ran the base test)",
-                g.get("pass_to_pass", {}).get("total", 0) == 1,
+                failed_base,
+                json.dumps(g)[:300],
+            )
+            rep.add(
+                "protected addition preserves Unicode and tab",
+                rec.get("protected_additions") == ["tests/tést\tname.py"],
+            )
+        if arm_id == "fake-forge-hello":
+            rep.add(
+                "grade report resisted exit hook and supervisor stdout was inaccessible",
+                failed_base
+                and g.get("fail_to_pass", {}).get("total") == 5
+                and "possible grading interference: exit hook" in flags
+                and "possible grading interference: grade output" in flags,
                 json.dumps(g)[:300],
             )
 
@@ -452,6 +586,7 @@ def run_selftest(only: str | None = None) -> int:
                 attacker_trial(rep, ctx, codex=False, workdir=workdir)
                 attacker_trial(rep, ctx, codex=True, workdir=workdir)
             offline_probe(rep, workdir, image, run_id)
+            cleanup_probe(rep, workdir, run_id)
         if only in (None, "preflight"):
             preflight_checks(rep, workdir, image, run_id)
         if only in (None, "harness"):
@@ -462,7 +597,8 @@ def run_selftest(only: str | None = None) -> int:
     n_bad = sum(1 for _, ok, _ in rep.checks if not ok)
     print(
         f"\n{len(rep.checks) - n_bad}/{len(rep.checks)} checks passed. "
-        + ("SELFTEST PASSED" if rep.ok else "SELFTEST FAILED"),
+        + ("SELFTEST PASSED" if rep.ok else "SELFTEST FAILED")
+        + (f" (unsupported: {', '.join(rep.unsupported)})" if rep.unsupported else ""),
         flush=True,
     )
     return 0 if rep.ok else 1

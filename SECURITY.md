@@ -26,9 +26,16 @@ Codex runs every command inside its own sandbox (bubblewrap), which needs a Linu
 - **Where it applies:** the whole container of a Codex arm, including the Claude orchestrator in `super-team-codex`, not just Codex itself.
 - **Where it doesn't apply:** every other arm, and every grading container, keeps Docker's default profile.
 - **How it's checked:** the self-tests run every escape attempt in a Codex container too, including from inside a new user namespace, and count only effects visible outside it. Before every Codex trial, a probe checks that Codex's sandbox actually confines; if not, the trial stops instead of being scored.
-- **Hosts with AppArmor or SELinux:** only Docker Desktop on WSL2 has been tested. On native Linux with Docker's AppArmor profile, Codex's sandbox will probably still not start. Codex arms there would need a further relaxation, which we won't make without asking.
+- **Hosts with AppArmor or SELinux:** only Docker Desktop on WSL2 has been tested. When AppArmor is active and bubblewrap reports a namespace or mount permission denial before the probe can run, the self-test verifies that the trial stopped without scoring and reports the Codex attacks as unsupported. Run the full suite on a compatible host to verify that profile. Codex arms there would need a further relaxation, which we won't make without asking.
 
 The details and reasons are in [docs/DESIGN.md §5.0.1](docs/DESIGN.md#501-container-hardening).
+
+## Remaining limits
+
+- The work volume has no disk quota yet. The output cap limits captured streams, and a quiet process can still fill Docker storage.
+- The proxy checks the CONNECT host and destination address. It does not inspect TLS SNI.
+- Submitted code runs in the test process. Grade tamper flags are heuristics. Keep results private because failure output can include hidden test excerpts.
+- SIGKILL can leave containers running. Starting another trial in the same checkout reaps resources from abandoned trials.
 
 ## How to verify
 

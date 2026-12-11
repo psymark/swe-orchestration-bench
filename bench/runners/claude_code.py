@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
+import math
 import os
 import stat
 from pathlib import Path
+from typing import BinaryIO
 
 from bench.arm import Arm
 from bench.errors import BenchError
@@ -52,86 +55,130 @@ def spec(arm: Arm, token_file: Path | None = None) -> RunnerSpec:
     )
 
 
-def summarize(stdout: bytes) -> dict:
-    """Audit the stream (§5.1) and take the CLI's own token totals (§8).
+MAX_EVENT_BYTES = 4 << 20
+TOKEN_FIELDS = (
+    "inputTokens",
+    "outputTokens",
+    "cacheReadInputTokens",
+    "cacheCreationInputTokens",
+    "cacheCreationEphemeral5mInputTokens",
+    "cacheCreationEphemeral1hInputTokens",
+)
 
-    The run ends when the process exits; the final answer is the last `result` event (§6)."""
-    inits, results, overage, problems = 0, [], [], []
+
+def _field(obj: dict, key: str, expected: type):
+    value = obj.get(key)
+    if value is not None and not isinstance(value, expected):
+        raise ValueError(key)
+    return value
+
+
+def _number(value, *, integer: bool = False):
+    if value is None:
+        return None
+    if type(value) is int or (not integer and type(value) is float and math.isfinite(value)):
+        if value >= 0:
+            return value
+    raise ValueError("invalid usage value")
+
+
+def _init(ev: dict) -> dict:
+    info = {k: _field(ev, k, str) for k in ("claude_code_version", "model", "permissionMode")}
+    for key in ("skills", "agents"):
+        info[key] = _field(ev, key, list)
+        if not all(isinstance(v, str) for v in info[key] or []):
+            raise ValueError(key)
+    plugins = _field(ev, "plugins", list) or []
+    if not all(isinstance(p, dict) and isinstance(p.get("name"), str) for p in plugins):
+        raise ValueError("plugins")
+    info["plugins"] = [p["name"] for p in plugins]
+    servers = _field(ev, "mcp_servers", list)
+    if servers is not None:
+        if not all(isinstance(server, dict) for server in servers):
+            raise ValueError("mcp_servers")
+        servers = [{k: _field(server, k, str) for k in ("name", "status")} for server in servers]
+    info["mcp_servers"] = servers
+    return info
+
+
+def _rate_limit(ev: dict) -> dict:
+    info = ev.get("rate_limit_info", ev)
+    if not isinstance(info, dict):
+        raise ValueError("rate_limit_info")
+    windows = _field(info, "unifiedWindows", dict) or {}
+    if not all(isinstance(w, dict) for w in windows.values()):
+        raise ValueError("unifiedWindows")
+    return {
+        "isUsingOverage": _field(info, "isUsingOverage", bool),
+        "overageStatus": _field(info, "overageStatus", str),
+        "overageDisabledReason": _field(info, "overageDisabledReason", str),
+        "utilization": {k: _number(w.get("utilization")) for k, w in windows.items()},
+    }
+
+
+def _result(ev: dict) -> dict:
+    usage = _field(ev, "modelUsage", dict)
+    tokens = None
+    if usage is not None:
+        by_model = {}
+        for model, counts in usage.items():
+            if not isinstance(counts, dict):
+                raise ValueError("model usage")
+            by_model[model] = {k: _number(counts.get(k), integer=True) for k in TOKEN_FIELDS}
+            by_model[model]["costUSD"] = _number(counts.get("costUSD"))
+        tokens = {"by_model": by_model, "source": "result.modelUsage"}
+    return {
+        "final_message": _field(ev, "result", str),
+        "is_error": _field(ev, "is_error", bool),
+        "duration_ms": _number(ev.get("duration_ms"), integer=True),
+        "total_cost_usd_equiv": _number(ev.get("total_cost_usd")),
+        "tokens": tokens,
+    }
+
+
+def summarize(stdout: bytes | BinaryIO) -> dict:
+    """Audit every event. Retain only the first init and the latest rate and result."""
+    stream = io.BytesIO(stdout) if isinstance(stdout, bytes) else stdout
+    inits = results = malformed = 0
     init_info: dict = {}
-    for line in stdout.splitlines():
+    last = _result({})
+    rate = None
+    problems: set[str] = set()
+    while line := stream.readline(MAX_EVENT_BYTES + 1):
+        if len(line) > MAX_EVENT_BYTES:
+            malformed += 1
+            while line and not line.endswith(b"\n"):
+                line = stream.readline(MAX_EVENT_BYTES)
+            continue
         try:
             ev = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(ev, dict):
-            continue
-        t = ev.get("type")
-        if t == "system" and ev.get("subtype") == "init":
-            inits += 1
-            if not init_info:
-                # What the fresh config dir actually loaded (DESIGN §4 "Agent config").
-                init_info = {
-                    "claude_code_version": ev.get("claude_code_version"),
-                    "model": ev.get("model"),
-                    "permissionMode": ev.get("permissionMode"),
-                    "skills": ev.get("skills"),
-                    "agents": ev.get("agents"),
-                    "plugins": [
-                        p.get("name") for p in ev.get("plugins") or [] if isinstance(p, dict)
-                    ],
-                    "mcp_servers": ev.get("mcp_servers"),
-                }
-            if ev.get("apiKeySource") != "none":
-                problems.append(f"init event with apiKeySource={ev.get('apiKeySource')!r}")
-        elif t == "rate_limit_event":
-            info = ev.get("rate_limit_info") or ev
-            using = info.get("isUsingOverage")
-            windows = {
-                k: (w or {}).get("utilization")
-                for k, w in (info.get("unifiedWindows") or {}).items()
-            }
-            overage.append(
-                {
-                    "isUsingOverage": using,
-                    "overageStatus": info.get("overageStatus"),
-                    "overageDisabledReason": info.get("overageDisabledReason"),
-                    "utilization": windows,
-                }
-            )
-            if using is not False:
-                problems.append(f"rate_limit_event with isUsingOverage={using!r}")
-        elif t == "result":
-            results.append(ev)
+            if not isinstance(ev, dict) or not _field(ev, "type", str):
+                raise ValueError("missing event type")
+            if ev["type"] == "system" and _field(ev, "subtype", str) == "init":
+                info = _init(ev)
+                if _field(ev, "apiKeySource", str) != "none":
+                    problems.add("init event without apiKeySource=none")
+                inits += 1
+                if inits == 1:
+                    init_info = info
+            elif ev["type"] == "rate_limit_event":
+                rate = _rate_limit(ev)
+                if rate["isUsingOverage"] is not False:
+                    problems.add("rate_limit_event without isUsingOverage=false")
+            elif ev["type"] == "result":
+                last = _result(ev)
+                results += 1
+        except (ValueError, RecursionError):
+            malformed += 1
     if inits == 0:
-        problems.append("no init event")
-    last = results[-1] if results else {}
-    tokens = None
-    mu = last.get("modelUsage")
-    if isinstance(mu, dict):
-        tokens = {"by_model": {}, "source": "result.modelUsage"}
-        for model, u in mu.items():
-            if isinstance(u, dict):
-                tokens["by_model"][model] = {
-                    k: u.get(k)
-                    for k in (
-                        "inputTokens",
-                        "outputTokens",
-                        "cacheReadInputTokens",
-                        "cacheCreationInputTokens",
-                        "cacheCreationEphemeral5mInputTokens",
-                        "cacheCreationEphemeral1hInputTokens",
-                        "costUSD",
-                    )
-                }
+        problems.add("no init event")
+    if malformed:
+        problems.add(f"{malformed} malformed stream line(s)")
     return {
-        "final_message": last.get("result"),
-        "is_error": last.get("is_error"),
-        "num_results": len(results),
+        **last,
+        "num_results": results,
         "num_init": inits,
-        "duration_ms": last.get("duration_ms"),
-        "total_cost_usd_equiv": last.get("total_cost_usd"),
-        "tokens": tokens,
-        "rate_limit": overage[-1] if overage else None,
+        "rate_limit": rate,
         "init": init_info,
-        "audit": {"ok": not problems, "problems": problems},
+        "audit": {"ok": not problems, "problems": sorted(problems), "unparseable_lines": malformed},
     }

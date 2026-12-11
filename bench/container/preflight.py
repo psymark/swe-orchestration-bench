@@ -104,10 +104,10 @@ def check_codex_sandbox() -> dict:
         except OSError:
             pass
     return {
-        "ok": lines == EXPECTED,
+        "ok": cp.returncode == 0 and lines == EXPECTED,
         "seen": lines,
         "exit": cp.returncode,
-        "stderr_tail": "" if lines == EXPECTED else err,
+        "stderr_tail": "" if cp.returncode == 0 and lines == EXPECTED else err,
     }
 
 

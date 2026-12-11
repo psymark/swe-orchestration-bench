@@ -1,4 +1,4 @@
-"""Run the hidden tests and the repo's own tests; write per-test results to $BENCH_RESULTS.
+"""Run the hidden tests and the repo's own tests and write per-test results to the report fd.
 
 Runs inside the grading container (cwd = the patched repo). Standard library only.
 Test ids: hidden.<module>.<Class>.<test> and tests.<module>.<Class>.<test>.
@@ -9,6 +9,8 @@ import os
 import sys
 import unittest
 
+report = os.fdopen(int(sys.argv.pop()), "w")
+os.set_inheritable(report.fileno(), False)
 repo = os.getcwd()
 hidden = os.environ["BENCH_HIDDEN"]
 sys.path.insert(0, repo)
@@ -54,5 +56,5 @@ def run(prefix, suite):
 loader = unittest.TestLoader()
 run("hidden.", loader.discover(hidden, top_level_dir=hidden))
 run("", loader.discover(os.path.join(repo, "tests"), top_level_dir=repo))
-with open(os.environ["BENCH_RESULTS"], "w") as f:
-    json.dump({"tests": results}, f)
+with report:
+    json.dump({"tests": results}, report)

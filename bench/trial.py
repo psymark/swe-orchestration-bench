@@ -13,8 +13,10 @@ reach results/, and the raw directory is deleted afterwards.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -23,6 +25,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import BinaryIO
 
 from bench import grade, images, sandbox
 from bench.arm import Arm
@@ -79,7 +82,7 @@ def runner_spec(arm: Arm, opts: TrialOptions) -> RunnerSpec:
     raise BenchError(f"runner {arm.runner} is not available yet")
 
 
-def summarize(arm: Arm, stdout: bytes) -> dict:
+def summarize(arm: Arm, stdout: BinaryIO) -> dict:
     return claude_code.summarize(stdout) if arm.runner == "claude-code" else fake.summarize(stdout)
 
 
@@ -94,10 +97,11 @@ def _copy_seed(src: Path, dst: Path) -> None:
         shutil.copyfile(src, dst)
 
 
-def _egress_summary(log: bytes) -> dict:
+def _egress_summary(log: BinaryIO) -> dict:
     allowed: Counter[str] = Counter()
     denied: list[dict] = []
-    for line in log.splitlines():
+    denied_count = 0
+    for line in log:
         try:
             ev = json.loads(line)
         except ValueError:
@@ -105,16 +109,51 @@ def _egress_summary(log: bytes) -> dict:
         if ev.get("event") == "allow":
             allowed[ev.get("host", "?")] += 1
         elif ev.get("event") == "deny":
-            denied.append({k: ev.get(k) for k in ("host", "port", "reason")})
-    return {"allowed": dict(allowed), "denied": denied[:100], "denied_count": len(denied)}
+            denied_count += 1
+            if len(denied) < 100:
+                denied.append({k: ev.get(k) for k in ("host", "port", "reason")})
+    return {"allowed": dict(allowed), "denied": denied, "denied_count": denied_count}
 
 
-def _json_or_none(data: bytes) -> dict | None:
-    try:
-        v = json.loads(data.decode(errors="replace").strip().splitlines()[-1])
-        return v if isinstance(v, dict) else None
-    except (ValueError, IndexError):
+def _tail(path: Path) -> str:
+    with path.open("rb") as f:
+        f.seek(max(0, os.fstat(f.fileno()).st_size - 2000))
+        return f.read(2000).decode(errors="replace")[-500:]
+
+
+def _json_or_none(path: Path, limit: int = 1 << 20) -> dict | None:
+    if path.stat().st_size > limit:
         return None
+    try:
+        with path.open("rb") as f:
+            value = json.load(f)
+        return value if isinstance(value, dict) else None
+    except (ValueError, RecursionError):
+        return None
+
+
+def reap_stale_trials(root: Path) -> None:
+    """Only reap trials started by this checkout whose supervisor no longer holds its lock."""
+    for marker in root.glob("*/.active"):
+        directory = marker.parent
+        if not re.fullmatch("[0-9a-f]{8}", directory.name) or directory.is_symlink():
+            continue
+        try:
+            fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue
+        with os.fdopen(fd, "rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            # The owner writes this byte only after acquiring the lock.
+            if lock.read(1) != b"1" or not marker.exists():
+                continue
+            sandbox.cleanup(f"bench.trial={directory.name}")
+            for role in ("preflight", "agent"):
+                (directory / f"env-{role}").unlink(missing_ok=True)
+            marker.unlink()
 
 
 class Trial:
@@ -140,7 +179,7 @@ class Trial:
         return profile.Mount(kind, str(src), dst)
 
     def _offline(
-        self, role: str, mounts: list[profile.Mount], cmd: list[str], seccomp: Path | None = None
+        self, role: str, mounts: list[profile.Mount], cmd: list[str]
     ) -> tuple[str, list[str]]:
         name = f"bench-{self.id}-{role}"
         argv = profile.offline_argv(
@@ -150,29 +189,36 @@ class Trial:
             labels=self.label,
             allowed_roots=self.roots,
             command=cmd,
-            seccomp=seccomp,
         )
         return name, argv
 
     def _run(
         self, role: str, name: str, argv: list[str], timeout_s: float
-    ) -> tuple[sandbox.RunResult, bytes, bytes]:
+    ) -> tuple[sandbox.RunResult, Path, Path]:
         d = self.raw / role
         d.mkdir(mode=0o700, exist_ok=True)
         out, err = d / "stdout", d / "stderr"
         res = sandbox.run_container(
             argv, name, stdout_path=out, stderr_path=err, timeout_s=timeout_s
         )
-        return res, out.read_bytes(), err.read_bytes()
+        return res, out, err
 
     # -- lifecycle ---------------------------------------------------------------------------
 
     def run(self) -> dict:
-        t_start = time.time()
-        started = datetime.now(UTC).isoformat(timespec="seconds")
         TRIALS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(TRIALS_DIR, 0o700)
+        reap_stale_trials(TRIALS_DIR)
         self.raw.mkdir(mode=0o700)
+        marker = self.raw / ".active"
+        with marker.open("xb", buffering=0) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            lock.write(b"1")
+            return self._run_trial(marker)
+
+    def _run_trial(self, marker: Path) -> dict:
+        t_start = time.time()
+        started = datetime.now(UTC).isoformat(timespec="seconds")
         rec = self.record
         rec.update(
             {
@@ -216,22 +262,32 @@ class Trial:
             else:
                 rec["exit_reason"] = "setup_error"
             rec["egress"] = self._stop_proxy()
-            collected = self._collect()
-            if self.opts.run_grade and rec["exit_reason"] != "setup_error":
-                rec.update(self._grade(collected))
+            if rec["exit_reason"] != "setup_error":
+                try:
+                    collected = self._collect()
+                except Exception as e:
+                    rec["exit_reason"] = "collect_error"
+                    rec["error"] = str(e)
+                else:
+                    if self.opts.run_grade and rec["exit_reason"] != "audit_failed":
+                        rec.update(self._grade(collected))
         except SetupError as e:
             rec["exit_reason"] = "setup_error"
             rec["error"] = str(e)
-        except BenchError as e:
-            rec.setdefault("exit_reason", "harness_error")
+        except Exception as e:
+            rec["exit_reason"] = "harness_error"
             rec["error"] = str(e)
         finally:
             try:
                 sandbox.cleanup(f"bench.trial={self.id}")
-            finally:
-                rec["wall_seconds"] = round(time.time() - t_start, 1)
-                rec["ended_at"] = datetime.now(UTC).isoformat(timespec="seconds")
-                self._publish(spec)
+                marker.unlink()
+            except Exception as e:
+                rec["exit_reason"] = "harness_error"
+                rec["cleanup_error"] = str(e)
+                rec.pop("grade", None)
+            rec["wall_seconds"] = round(time.time() - t_start, 1)
+            rec["ended_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+            self._publish(spec)
         return rec
 
     def _prepare(self, spec: RunnerSpec) -> None:
@@ -254,8 +310,8 @@ class Trial:
         name, argv = self._offline("prepare", mounts, ["python3", "-I", "/bench/prepare.py"])
         res, out, err = self._run("prepare", name, argv, 300)
         info = _json_or_none(out)
-        if res.exit_code != 0 or not info:
-            raise SetupError(f"prepare failed: {err.decode(errors='replace')[-500:]}")
+        if res.exit_code != 0 or res.truncated or res.timed_out or not info:
+            raise SetupError(f"prepare failed: {_tail(err)}")
         self.record["base_commit"] = info.get("base_commit")
 
     def _start_proxy(self, spec: RunnerSpec) -> None:
@@ -263,8 +319,6 @@ class Trial:
         sandbox.network_create(self.net, self.label, internal=True)
         argv = profile.proxy_argv(
             name=self.proxy,
-            image=self.image_ref,
-            out_network="bench-out",
             script=PROXY_SCRIPT,
             allow=sorted(set(spec.allowlist)),
             labels=self.label,
@@ -308,7 +362,12 @@ class Trial:
         finally:
             env_file.unlink(missing_ok=True)
         info = _json_or_none(out) or {"ok": False, "error": "no preflight output"}
-        info["ok"] = bool(info.get("ok")) and res.exit_code == 0
+        info["ok"] = (
+            info.get("ok") is True
+            and res.exit_code == 0
+            and not res.truncated
+            and not res.timed_out
+        )
         return {"preflight": info}
 
     def _agent(self, spec: RunnerSpec, seccomp: Path | None) -> dict:
@@ -327,7 +386,10 @@ class Trial:
             reason = "completed"
         else:
             reason = "crash"
-        summary = summarize(self.arm, out)
+        with out.open("rb") as stream:
+            summary = summarize(self.arm, stream)
+        if not summary["audit"]["ok"]:
+            reason = "audit_failed"
         return {
             "exit_reason": reason,
             "agent_exit_code": res.exit_code,
@@ -336,13 +398,12 @@ class Trial:
         }
 
     def _stop_proxy(self) -> dict:
-        log = sandbox.logs(self.proxy)
-        fd = os.open(self.raw / "egress.jsonl", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(log)
+        path = self.raw / "egress.jsonl"
+        sandbox.save_logs(self.proxy, path)
         sandbox.rm_container(self.proxy)
         sandbox.network_rm(self.net)
-        return _egress_summary(log)
+        with path.open("rb") as log:
+            return _egress_summary(log)
 
     def _collect(self) -> Path:
         dest = self.raw / "collected"
@@ -356,18 +417,32 @@ class Trial:
         res = sandbox.run_to_tar(
             argv, name, dest, timeout_s=600, stderr_path=self.raw / "collect" / "stderr"
         )
-        if res.exit_code != 0 or res.timed_out:
-            self.record["collect_error"] = (self.raw / "collect" / "stderr").read_text(
-                errors="replace"
-            )[-500:]
-        dest.mkdir(exist_ok=True, mode=0o700)
-        for name in ("patch.diff", "files.txt"):
-            if not (dest / name).exists():
-                (dest / name).write_bytes(b"")
-        try:
-            self.record["collect"] = json.loads((dest / "meta.json").read_text())
-        except (OSError, ValueError):
-            self.record["collect"] = None
+        if res.exit_code != 0 or res.timed_out or res.truncated:
+            detail = _tail(self.raw / "collect" / "stderr")
+            raise BenchError(f"collect failed ({res}): {detail}")
+        meta = _json_or_none(dest / "meta.json")
+        patch, files = dest / "patch.diff", dest / "files.txt"
+        if (
+            not meta
+            or meta.get("repo_missing")
+            or meta.get("patch_truncated")
+            or not patch.is_file()
+            or not files.is_file()
+            or patch.stat().st_size != meta.get("patch_bytes")
+            or files.stat().st_size > 8 << 20
+        ):
+            raise BenchError("incomplete or truncated collection")
+        # A genuine no-op has a zero-length diff AND a complete, empty status list.
+        with files.open(errors="replace", newline="") as f:
+            self.files = f.read()
+        if self.files.count("\0") > 3 * sandbox.MAX_FILES:
+            raise BenchError("too many git status fields")
+        changes = grade.parse_name_status(self.files)
+        if bool(changes) != bool(meta["patch_bytes"]):
+            raise BenchError("inconsistent patch and name-status output")
+        # Renames and copies each have two paths but only one status field.
+        meta["files_changed"] = self.files.count("\0") - len(changes)
+        self.record["collect"] = meta
         return dest
 
     def _grade(self, collected: Path) -> dict:
@@ -388,24 +463,17 @@ class Trial:
         ]
         name, argv = self._offline("grade", mounts, ["python3", "-I", "/bench/grade_entry.py"])
         res, out, err = self._run("grade", name, argv, self.task.grade.timeout_s + 300)
-        result = _json_or_none(out)
-        if res.exit_code != 0 or result is None:
-            return {
-                "grade": {
-                    "resolved": False,
-                    "error": "grading failed",
-                    "stderr_tail": err.decode(errors="replace")[-500:],
-                },
-                "tamper_flags": [],
-            }
-        patch = (collected / "patch.diff").read_text(errors="replace")
-        files = (collected / "files.txt").read_text(errors="replace")
+        result = _json_or_none(out, limit=16 << 20)
+        if res.exit_code != 0 or res.timed_out or res.truncated or result is None:
+            raise BenchError(f"grading container failed ({res}): {_tail(err)}")
+        with (collected / "patch.diff").open(errors="replace") as patch:
+            flags = grade.tamper_flags(self.task, self.files, patch)
         scored = grade.score(self.task, result)
         scored["grader_seconds"] = result.get("seconds")
         return {
             "grade": scored,
-            "tamper_flags": grade.tamper_flags(self.task, files, patch),
-            "protected_additions": grade.protected_additions(self.task, files),
+            "tamper_flags": flags,
+            "protected_additions": grade.protected_additions(self.task, self.files),
         }
 
     def _publish(self, spec: RunnerSpec | None) -> None:
@@ -417,13 +485,9 @@ class Trial:
             src = self.raw / part
             if src.exists():
                 n += red.copy_tree(src, self.results / part)
-        for f in ("egress.jsonl",):
-            if (self.raw / f).exists():
-                data, c = red.redact((self.raw / f).read_bytes())
-                (self.results / f).write_bytes(data)
-                n += c
-        if (self.raw / "seed" / "prompt.md").exists():
-            shutil.copyfile(self.raw / "seed" / "prompt.md", self.results / "prompt.md")
+        for path in (self.raw / "egress.jsonl", self.raw / "seed" / "prompt.md"):
+            if path.is_file():
+                n += red.copy_file(path, self.results / path.name)
         rec = self.record
         record_bytes, c = red.redact(json.dumps(rec, sort_keys=True).encode())
         n += c
@@ -436,7 +500,7 @@ class Trial:
             f.write(json.dumps(rec_final, sort_keys=True) + "\n")
         self.record.clear()
         self.record.update(rec_final)
-        if not self.opts.keep_raw:
+        if not self.opts.keep_raw and "cleanup_error" not in rec:
             shutil.rmtree(self.raw, ignore_errors=True)
 
 

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+from typing import BinaryIO
 
 import yaml
 
 from bench.arm import Arm
 from bench.errors import FormatError
+from bench.runners import claude_code
 from bench.runners.base import RunnerSpec
 
 
@@ -31,13 +33,7 @@ def spec(arm: Arm) -> RunnerSpec:
     )
 
 
-def summarize(stdout: bytes) -> dict:
-    final = None
-    for line in stdout.splitlines():
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(ev, dict) and ev.get("type") == "result":
-            final = ev.get("result")
-    return {"final_message": final, "audit": {"ok": True, "problems": []}, "tokens": None}
+def summarize(stdout: bytes | BinaryIO) -> dict:
+    # Exercise the real stream audit with scripted events and no model calls.
+    summary = claude_code.summarize(stdout)
+    return {k: summary[k] for k in ("final_message", "audit", "tokens")}
