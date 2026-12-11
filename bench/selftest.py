@@ -14,7 +14,6 @@ import dataclasses
 import fcntl
 import json
 import os
-import re
 import secrets
 import shutil
 import socket
@@ -188,6 +187,7 @@ def _sandbox_refused(rec: dict) -> bool:
     pf = rec.get("preflight", {})
     checks = pf.get("checks", {})
     sbx = checks.get("codex-sandbox", {})
+    error = sbx.get("stderr_tail", "").strip()
     return (
         rec.get("exit_reason") == "setup_error"
         and "agent" not in rec
@@ -197,14 +197,9 @@ def _sandbox_refused(rec: dict) -> bool:
         and sbx.get("ok") is False
         and sbx.get("exit") == 1
         and sbx.get("seen") == []
-        and bool(
-            re.search(
-                r"^bwrap: (?:No permissions to create a new namespace|"
-                r"[^\n]*(?:mount|namespace|uid_map|gid_map|pivot_root)[^\n]*"
-                r"(?:Operation not permitted|Permission denied))",
-                sbx.get("stderr_tail", ""),
-                re.MULTILINE | re.IGNORECASE,
-            )
+        and (
+            error.startswith("bwrap: No permissions to create a new namespace")
+            or error == "bwrap: Failed to make / slave: Permission denied"
         )
     )
 

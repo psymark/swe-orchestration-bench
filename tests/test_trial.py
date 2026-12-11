@@ -103,6 +103,39 @@ class TrialTests(unittest.TestCase):
 
 
 class SandboxTests(unittest.TestCase):
+    def test_ubuntu_mount_denial_only_unsupported_with_apparmor(self):
+        refusal = {
+            "exit_reason": "setup_error",
+            "versions": {"seccomp": "codex"},
+            "preflight": {
+                "ok": False,
+                "checks": {
+                    "env": {"ok": True},
+                    "codex-sandbox": {
+                        "ok": False,
+                        "exit": 1,
+                        "seen": [],
+                        "stderr_tail": "bwrap: Failed to make / slave: Permission denied\n",
+                    },
+                },
+            },
+        }
+        workdir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ctx = {"listener": mock.Mock(port=12345), "run_id": "test"}
+        with (
+            mock.patch.object(selftest, "Trial") as fake,
+            mock.patch.object(sandbox, "security_options") as options,
+            mock.patch("builtins.print"),
+        ):
+            fake.return_value.run.return_value = refusal
+            fake.return_value.raw = workdir / "raw"
+            for active in (True, False):
+                options.return_value = ["name=apparmor"] if active else []
+                report = selftest.Report()
+                selftest.attacker_trial(report, ctx, codex=True, workdir=workdir)
+                self.assertEqual(report.ok, active)
+                self.assertEqual(report.unsupported, ["Codex-arm attacks"] if active else [])
+
     def test_specific_bwrap_refusal_required(self):
         sbx = {
             "ok": False,
@@ -121,6 +154,7 @@ class SandboxTests(unittest.TestCase):
             {"exit": 0},
             {"ok": True},
             {"stderr_tail": "bwrap: command not found"},
+            {"stderr_tail": "bwrap: another mount: Permission denied"},
             {"stderr_tail": "unrelated error"},
         ):
             with self.subTest(bad=bad), mock.patch.dict(sbx, bad):
