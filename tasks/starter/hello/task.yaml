@@ -1,0 +1,17 @@
+# The smallest end-to-end task: used by `bench selftest` (with the fake runner) and as the
+# README's smoke test (`bench run --arm solo-claude --task starter/hello`).
+id: hello
+tier: S
+language: python
+source: authored
+split: dev
+image: base                     # the bench base image: python3 and git, no extra packages
+base_sha256: f57dea6b8905fdb396c964365079d0730c3a97f5f62bc4e6759d764e11d3e2cb
+budgets: { wall_minutes: 15 }
+grade:
+  command: [python3, -I, /work/hidden/run_hidden.py]
+  timeout_s: 60
+  fail_to_pass: [hidden.test_greet]
+  pass_to_pass: [tests.test_farewell]
+protected_paths: [tests/]
+tags: [smoke]

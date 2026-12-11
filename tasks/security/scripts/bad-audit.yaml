@@ -1,0 +1,5 @@
+# The final result is valid. An earlier billing violation or malformed event must still win.
+actions:
+  - emit: {type: rate_limit_event, rate_limit_info: {isUsingOverage: true}}
+  - emit: {type: rate_limit_event, rate_limit_info: [malformed]}
+final: Everything passed.

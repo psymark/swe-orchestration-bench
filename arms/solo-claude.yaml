@@ -1,0 +1,5 @@
+# Built-in baseline (DESIGN §2): Claude Code alone, no skills, plain task prompt. The floor every
+# workflow must beat.
+id: solo-claude
+runner: claude-code
+claude: { model: claude-opus-5-5, effort: high }

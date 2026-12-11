@@ -1,0 +1,45 @@
+# Lint and format settings. CI runs `ruff check` and `ruff format --check` (DESIGN §5.0.2).
+target-version = "py311"
+line-length = 100
+# M0 spikes are throwaway prototypes kept only to reproduce §13.1; the harness replaces them.
+extend-exclude = ["spikes"]
+
+[lint]
+select = [
+  "E", "W", "F",  # pycodestyle, pyflakes
+  "I",            # import order
+  "B",            # bugbear
+  "UP",           # pyupgrade
+  "S",            # bandit security rules (required by DESIGN §5.0.2)
+  "TID251",       # banned APIs below
+  "RUF",
+]
+ignore = [
+  # S603 flags every subprocess call, even with an argument list and no shell. All docker calls go
+  # through bench/sandbox.py with an absolute binary path; shell=True stays banned (S602/S604).
+  "S603",
+  "RUF001", "RUF002", "RUF003",  # prose uses typographic punctuation
+]
+
+[lint.per-file-ignores]
+# Unit tests build fake secrets and temp paths on purpose.
+"tests/**" = ["S105", "S106", "S108"]
+# Scripts that run inside the containers: /tmp is the container's own tmpfs, and git, claude and
+# codex are found on the image's fixed PATH.
+"bench/container/**" = ["S108", "S607"]
+
+[lint.flake8-tidy-imports.banned-api]
+"pickle".msg = "Never unpickle data (DESIGN §5.0.2)."
+"marshal".msg = "Never load marshal data."
+"shelve".msg = "shelve uses pickle."
+"yaml.load".msg = "Use yaml.safe_load."
+"yaml.unsafe_load".msg = "Use yaml.safe_load."
+"yaml.full_load".msg = "Use yaml.safe_load."
+"os.system".msg = "Use subprocess with an argument list."
+"os.popen".msg = "Use subprocess with an argument list."
+"subprocess.getoutput".msg = "Runs a shell; use subprocess.run with a list."
+"subprocess.getstatusoutput".msg = "Runs a shell; use subprocess.run with a list."
+"tempfile.mktemp".msg = "Race-prone; use mkstemp or mkdtemp."
+
+[format]
+quote-style = "double"

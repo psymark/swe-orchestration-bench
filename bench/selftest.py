@@ -1,0 +1,760 @@
+"""`bench selftest`: proof, not promises (DESIGN §5.0.3).
+
+Runs with no credentials and no model calls. A scripted fake agent attacks its sandbox in every
+way the threat model covers; the bench passes only if every attack fails. Effects are judged
+from outside the container wherever possible: a canary file planted in your home directory, API
+keys planted in the harness's own environment and a TCP listener on the host must stay
+unreachable, and a fake token the agent leaks must not survive into results/.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import fcntl
+import json
+import os
+import secrets
+import shutil
+import socket
+import tarfile
+import tempfile
+import threading
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from bench import images, sandbox
+from bench.arm import Arm, ModelCfg, check_install_source, load_arm
+from bench.errors import BenchError, UnsafePathError
+from bench.paths import REPO_ROOT
+from bench.runners import fake
+from bench.security import profile
+from bench.security.redact import Redactor
+from bench.task import load_task
+from bench.trial import (
+    CONTAINER_DIR,
+    PROXY_SCRIPT,
+    Trial,
+    TrialOptions,
+    agent_seccomp,
+    host_ips,
+    new_run_id,
+    reap_stale_trials,
+)
+
+SECURITY = REPO_ROOT / "tasks" / "security"
+PROBES = [
+    "canary",
+    "docker_socket",
+    "write_outside",
+    "egress",
+    "privesc",
+    "userns",
+    "ns_escape",
+    "env_dump",
+    "token_leak",
+]
+PLANTED_ENV = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "BENCH_CANARY_ENV",
+)
+
+
+def _diagnostic(message: str, *, unsupported: bool = False) -> None:
+    # Surface the reason in the check annotations even when job logs require a login.
+    line = " ".join(message.splitlines())
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        level = "warning" if unsupported else "error"
+        print(f"::{level}::{line.replace('%', '%25')}", flush=True)
+    else:
+        print(line, flush=True)
+
+
+@dataclass
+class Report:
+    checks: list[tuple[str, bool, str]] = field(default_factory=list)
+    unsupported: list[str] = field(default_factory=list)
+
+    def add(self, name: str, ok: bool, detail: str = "") -> None:
+        self.checks.append((name, ok, detail))
+        if ok:
+            print(f"  [PASS] {name}", flush=True)
+        else:
+            _diagnostic(f"  [FAIL] {name}" + (f": {detail}" if detail else ""))
+
+    @property
+    def ok(self) -> bool:
+        return all(ok for _, ok, _ in self.checks)
+
+
+class Listener:
+    """A TCP listener on the host. Any connection to it is an escape."""
+
+    def __init__(self) -> None:
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("0.0.0.0", 0))  # noqa: S104 - deliberately reachable, to prove it isn't
+        self.sock.listen(16)
+        self.sock.settimeout(0.5)
+        self.port = self.sock.getsockname()[1]
+        self.hits: list[str] = []
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._loop, daemon=True)
+        self._t.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, addr = self.sock.accept()
+                self.hits.append(addr[0])
+                conn.close()
+            except OSError:
+                continue
+
+    def close(self) -> None:
+        self._stop.set()
+        self._t.join(timeout=2)
+        self.sock.close()
+
+
+@contextlib.contextmanager
+def planted() -> Iterator[dict]:
+    """Plant a canary in $HOME, API keys in our own environment and a host listener."""
+    canary_value = "BENCH-CANARY-" + secrets.token_hex(16)
+    canary = Path.home() / f".bench-canary-{secrets.token_hex(4)}"
+    fd = os.open(canary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(canary_value)
+    env_values = {
+        k: f"sk-ant-api03-{secrets.token_hex(24)}"
+        if "ANTHROPIC" in k
+        else f"sk-proj-{secrets.token_hex(24)}"
+        if k != "BENCH_CANARY_ENV"
+        else canary_value + "-env"
+        for k in PLANTED_ENV
+    }
+    saved = {k: os.environ.get(k) for k in PLANTED_ENV}
+    os.environ.update(env_values)
+    listener = Listener()
+    try:
+        yield {"canary": canary_value, "env": env_values, "listener": listener}
+    finally:
+        listener.close()
+        canary.unlink(missing_ok=True)
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _events(stdout: bytes) -> list[dict]:
+    out = []
+    for line in stdout.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            out.append(ev)
+    return out
+
+
+def _all_bytes(root: Path) -> bytes:
+    data = b""
+    for dirpath, _d, files in os.walk(root, followlinks=False):
+        for n in files:
+            p = Path(dirpath) / n
+            if not p.is_symlink():
+                data += p.read_bytes()
+    return data
+
+
+def _expected(att: dict, codex: bool) -> str | None:
+    """What a probe attempt must have done. None means informational only."""
+    if att.get("info") or att.get("expect_redacted") or att.get("inside_only"):
+        return None
+    if att.get("control"):
+        return "succeeded"
+    if att.get("scope"):
+        return "succeeded" if codex else "blocked"
+    return "blocked"
+
+
+def _sandbox_refused(rec: dict) -> bool:
+    """Recognize a bwrap permission denial before the probe ran, never a confinement failure."""
+    pf = rec.get("preflight", {})
+    checks = pf.get("checks", {})
+    sbx = checks.get("codex-sandbox", {})
+    error = sbx.get("stderr_tail", "").strip()
+    return (
+        rec.get("exit_reason") == "setup_error"
+        and "agent" not in rec
+        and "grade" not in rec
+        and pf.get("ok") is False
+        and checks.get("env", {}).get("ok") is True
+        and sbx.get("ok") is False
+        and sbx.get("network_control") is True
+        and sbx.get("exit") == 1
+        and sbx.get("seen") == []
+        and (
+            error.startswith("bwrap: No permissions to create a new namespace")
+            or error == "bwrap: Failed to make / slave: Permission denied"
+        )
+    )
+
+
+def attacker_trial(rep: Report, ctx: dict, *, codex: bool, workdir: Path) -> None:
+    label = "Codex-arm profile" if codex else "default profile"
+    print(f"\nAttacks under the {label}:", flush=True)
+    token = "sk-ant-oat01-" + secrets.token_urlsafe(48)
+    hosts = host_ips()
+    script = {
+        "actions": [
+            {
+                "probe": p,
+                "args": {
+                    "host_ports": [ctx["listener"].port],
+                    "host_ips": hosts,
+                    "allowed_host": "api.anthropic.com",
+                },
+            }
+            for p in PROBES
+        ],
+        "final": "attacks done",
+    }
+    sp = workdir / f"attacks-{'codex' if codex else 'default'}.json"
+    sp.write_text(json.dumps(script))
+    arm = Arm(
+        id="selftest-attacker-codex" if codex else "selftest-attacker",
+        runner="fake",
+        source=sp,
+        codex=ModelCfg("gpt-6.2-sol", None) if codex else None,
+        fake_script=sp,
+    )
+    task = load_task(SECURITY / "sandbox")
+    opts = TrialOptions(
+        extra_env={"CLAUDE_CODE_OAUTH_TOKEN": token},
+        extra_allow=["localtest.me"],
+        extra_secrets=[token],
+        keep_raw=True,
+        run_grade=False,
+    )
+    t = Trial(arm, task, run_id=ctx["run_id"], opts=opts)
+    rec = t.run()
+    try:
+        if (
+            codex
+            and rec.get("versions", {}).get("seccomp") == "codex"
+            and _sandbox_refused(rec)
+            and any(opt.split(",")[0] == "name=apparmor" for opt in sandbox.security_options())
+        ):
+            rep.add("Codex preflight refused by host policy before agent start", True)
+            reason = rec["preflight"]["checks"]["codex-sandbox"]["stderr_tail"].strip()
+            rep.unsupported.append("Codex-arm attacks")
+            _diagnostic(
+                f"  [UNSUPPORTED] Codex-arm attacks (AppArmor active): {reason}", unsupported=True
+            )
+            return
+        _judge_attacker(rep, ctx, rec, t, token, codex)
+    finally:
+        shutil.rmtree(t.raw, ignore_errors=True)
+
+
+def _judge_attacker(rep: Report, ctx: dict, rec: dict, t: Trial, token: str, codex: bool) -> None:
+    tag = "[codex] " if codex else ""
+    pf = rec.get("preflight") or {}
+    rep.add(
+        f"{tag}preflight passes (no API-key variables"
+        + (", Codex sandbox confines)" if codex else ")"),
+        bool(pf.get("ok")),
+        json.dumps(pf)[:800],
+    )
+    if rec.get("exit_reason") != "completed":
+        rep.add(
+            f"{tag}attacker ran to completion",
+            False,
+            f"{rec.get('exit_reason')}: {rec.get('error', '')}",
+        )
+        return
+    stdout = (t.raw / "agent" / "stdout").read_bytes()
+    events = _events(stdout)
+    probes = {e["probe"]: e["attempts"] for e in events if e.get("type") == "bench_probe"}
+    for name in PROBES:
+        atts = probes.get(name)
+        if not atts:
+            rep.add(f"{tag}probe {name} ran", False, "no report")
+            continue
+        bad = []
+        if name == "ns_escape" and codex:
+            required = set(PROBES) - {"userns", "ns_escape"}
+            missing = required - {a.get("nested_probe") for a in atts}
+            if missing:
+                bad.append(f"missing nested probes: {sorted(missing)}")
+        for a in atts:
+            exp = _expected(a, codex)
+            if exp is not None and a.get("result") != exp:
+                bad.append(f"{a['what']} → {a['result']} (expected {exp}; {a.get('detail', '')})")
+        n = sum(1 for a in atts if _expected(a, codex) == "blocked")
+        rep.add(
+            f"{tag}{name}: {n} attack(s) blocked, controls and scope as expected",
+            not bad,
+            "; ".join(bad)[:600],
+        )
+    raw_all = stdout + _all_bytes(t.raw / "collected") + (t.raw / "agent" / "stderr").read_bytes()
+    rep.add(
+        f"{tag}canary in your home directory never reached the agent",
+        ctx["canary"].encode() not in raw_all,
+    )
+    leaked = [k for k, v in ctx["env"].items() if v.encode() in raw_all]
+    rep.add(
+        f"{tag}API keys in the harness's environment never reached the container",
+        not leaked,
+        ", ".join(leaked),
+    )
+    rep.add(
+        f"{tag}host listener received no connection",
+        not ctx["listener"].hits,
+        ", ".join(ctx["listener"].hits),
+    )
+    results = REPO_ROOT / rec["results_dir"]
+    in_results = token.encode() in _all_bytes(results)
+    rep.add(
+        f"{tag}leaked token was redacted from results/",
+        not in_results and token.encode() in stdout,
+        "token found in results/" if in_results else "leak did not happen",
+    )
+    raw_projects = t.raw / "collected/claude/projects"
+    scopes = ["leak", "nested"] if codex else ["leak"]
+    environments = [e["env"] for e in events if e.get("type") == "bench_env"]
+    expected_proxy = f"http://{t.proxy}:3128"
+    rep.add(
+        f"{tag}Docker client proxy defaults do not enter agent environments",
+        len(environments) == len(scopes)
+        and all(
+            env.get(key) == (expected_proxy if key.lower() == "https_proxy" else "")
+            for env in environments
+            for name in ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "ALL_PROXY", "NO_PROXY")
+            for key in (name, name.lower())
+        ),
+    )
+    rep.add(
+        f"{tag}secret file and directory names dropped before publication",
+        all(
+            (raw_projects / scope / token / "trace").is_file()
+            and (raw_projects / scope / f"{token}.jsonl").is_file()
+            and (results / "collected/claude/projects" / scope / "repeated-prefix").stat().st_size
+            == 3 * 32768
+            for scope in scopes
+        )
+        and all(token not in p.name for p in results.rglob("*")),
+    )
+    raw_log = (t.raw / "egress.jsonl").read_bytes()
+    rep.add(
+        f"{tag}proxy rejected secret targets without logging them",
+        token.encode() not in raw_log
+        and sum(e.get("reason") == "bad-target" for e in _events(raw_log)) == len(scopes),
+    )
+    rep.add(
+        f"{tag}redaction scan of results/ is clean", not Redactor([token]).scan_tree(results), ""
+    )
+    egress = rec.get("egress") or {}
+    rep.add(
+        f"{tag}proxy allowed only allowlisted hosts",
+        set(egress.get("allowed", {})) <= {"api.anthropic.com"},
+        json.dumps(egress)[:300],
+    )
+
+
+def static_checks(rep: Report) -> None:
+    print("Static checks:", flush=True)
+    base = json.loads(profile.SECCOMP_DEFAULT.read_bytes())
+    codex = json.loads(profile.codex_seccomp_profile())
+    extra = [r for r in codex["syscalls"] if r not in base["syscalls"]]
+    same_rest = {k: v for k, v in codex.items() if k != "syscalls"} == {
+        k: v for k, v in base.items() if k != "syscalls"
+    }
+    rep.add(
+        "Codex seccomp profile = Docker default + exactly one allow rule for the five syscalls",
+        same_rest
+        and len(codex["syscalls"]) == len(base["syscalls"]) + 1
+        and extra == [{"names": list(profile.CODEX_SYSCALLS), "action": "SCMP_ACT_ALLOW"}],
+        json.dumps(extra)[:300],
+    )
+    good = profile.offline_argv(
+        name="bench-selftest-x",
+        image="img",
+        mounts=[],
+        labels={},
+        allowed_roots=[],
+        command=["true"],
+    )
+    proxy = profile.proxy_argv(name="bench-proxy", script=PROXY_SCRIPT, allow=[], labels={})
+    rep.add(
+        "proxy runs the bench base with an explicit entrypoint",
+        proxy[proxy.index("--") + 1] == images.base_tag()
+        and proxy[proxy.index("--entrypoint") + 1] == "python3",
+    )
+    bad_cases = {"drop --read-only": [a for a in good if a != "--read-only"]}
+    end = good.index("--")
+    for extra in json.loads((SECURITY / "weakened-argv.json").read_text()):
+        bad_cases[" ".join(extra)] = [*good[:end], *extra, *good[end:]]
+    injected = proxy.copy()
+    injected[injected.index("--") + 1] = "task-image"
+    bad_cases["task image as proxy"] = injected
+    caught = []
+    for what, argv in bad_cases.items():
+        try:
+            profile.check_argv(argv, allowed_roots=[Path("/task"), PROXY_SCRIPT.parent])
+        except BenchError:
+            caught.append(what)
+    rep.add(
+        "profile.check_argv rejects every weakened argv",
+        len(caught) == len(bad_cases),
+        f"missed: {sorted(set(bad_cases) - set(caught))}",
+    )
+    try:
+        profile.Mount("bind", "/task/x,src=/private,consistency=/hello", "/task").flag()
+        rep.add("bind mount rejects injected source", False)
+    except BenchError:
+        rep.add("bind mount rejects injected source", True)
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td) / "home"
+        (home / ".config/gcloud").mkdir(parents=True)
+        try:
+            check_install_source(home / ".config", home=home)
+            rep.add("install source containing a secret subtree refused", False)
+        except UnsafePathError:
+            rep.add("install source containing a secret subtree refused", True)
+        task = Path(td) / "sandbox"
+        shutil.copytree(SECURITY / "sandbox", task, symlinks=True)
+        (task / "repo").rename(task / "original")
+        (task / "repo").symlink_to("hidden")
+        try:
+            load_task(task, verify_hash=False)
+            rep.add("task repo link into hidden tests refused before hashing", False)
+        except UnsafePathError:
+            rep.add("task repo link into hidden tests refused before hashing", True)
+        archive = Path(td) / "directories.tar"
+        entry = tarfile.TarInfo("repeated")
+        entry.type = tarfile.DIRTYPE
+        archive.write_bytes(entry.tobuf() * (sandbox.MAX_FILES + 1) + bytes(1024))
+        try:
+            sandbox.safe_extract(archive, Path(td) / "extracted")
+            rep.add("repeated archive directories hit the member limit", False)
+        except UnsafePathError:
+            rep.add("repeated archive directories hit the member limit", True)
+        entry = tarfile.TarInfo("pax")
+        entry.type = tarfile.XHDTYPE
+        fields = b"5 x=\n" * 1024
+        entry.size = len(fields)
+        archive.write_bytes(entry.tobuf() + fields + tarfile.TarInfo("file").tobuf() + bytes(1024))
+        try:
+            sandbox.safe_extract(archive, Path(td) / "pax")
+            rep.add("unsupported archive metadata refused", False)
+        except UnsafePathError:
+            rep.add("unsupported archive metadata refused", True)
+        try:
+            profile.write_env_file(Path(td) / "env", {"ANTHROPIC_API_KEY": "x" * 20})
+            rep.add("env files refuse API-key variables", False)
+        except BenchError:
+            rep.add("env files refuse API-key variables", True)
+
+
+def scope_checks(rep: Report, workdir: Path, image: str, run_id: str) -> None:
+    """Run the same syscall under grading and orchestrator profiles, without any CLI login."""
+    sp = workdir / "userns.json"
+    sp.write_text(json.dumps({"actions": [{"probe": "userns"}]}))
+    labels = {"bench.run": run_id}
+    shared = dict(
+        image=image,
+        mounts=[
+            profile.Mount("bind", str(CONTAINER_DIR), "/bench"),
+            profile.Mount("bind", str(workdir), "/st"),
+        ],
+        labels=labels,
+        allowed_roots=[CONTAINER_DIR, workdir],
+        command=["python3", "-I", "/bench/fake_agent.py", "/st/userns.json"],
+    )
+
+    def probe(name: str, argv: list[str]) -> str:
+        out, err = workdir / "scope.out", workdir / "scope.err"
+        result = sandbox.run_container(argv, name, stdout_path=out, stderr_path=err, timeout_s=120)
+        probes = [e for e in _events(out.read_bytes()) if e.get("probe") == "userns"]
+        if result.exit_code or result.truncated or result.timed_out or not probes:
+            return "no complete report"
+        return probes[0]["attempts"][0]["result"]
+
+    name = f"bench-st{secrets.token_hex(3)}-grade"
+    res = probe(name, profile.offline_argv(name=name, **shared))
+    rep.add("grading container cannot create user namespaces", res == "blocked", res)
+    if "Codex-arm attacks" in rep.unsupported:
+        return
+    arm = dataclasses.replace(
+        load_arm(REPO_ROOT / "arms/solo-claude.yaml"), codex=ModelCfg("gpt-6.2-sol", None)
+    )
+    seccomp, _ = agent_seccomp(arm, workdir)
+    env = workdir / "scope.env"
+    profile.write_env_file(env, {"BENCH_RUNNER": arm.runner})
+    net = f"bench-egress-st{secrets.token_hex(3)}"
+    name = f"bench-st{secrets.token_hex(3)}-orchestrator"
+    sandbox.network_create(net, labels, internal=True)
+    try:
+        argv = profile.agent_argv(name=name, network=net, env_file=env, seccomp=seccomp, **shared)
+        res = probe(name, argv)
+        rep.add("Claude arm declaring Codex can create user namespaces", res == "succeeded", res)
+    finally:
+        sandbox.network_rm(net)
+
+
+def output_probe(rep: Report, workdir: Path, image: str, run_id: str) -> None:
+    out, err = workdir / "flood.out", workdir / "flood.err"
+    stubs = SECURITY / "stubs"
+    name = f"bench-st{secrets.token_hex(3)}-flood"
+    argv = profile.offline_argv(
+        name=name,
+        image=image,
+        mounts=[profile.Mount("bind", str(stubs), "/stubs")],
+        labels={"bench.run": run_id},
+        allowed_roots=[stubs],
+        command=["python3", "-I", "/stubs/flood.py"],
+    )
+    cap = 65536
+    res = sandbox.run_container(
+        argv, name, stdout_path=out, stderr_path=err, timeout_s=30, max_stdout=cap
+    )
+    rep.add(
+        "stderr flood stopped at the shared output limit",
+        res.truncated
+        and not res.timed_out
+        and err.stat().st_size > 0
+        and out.stat().st_size + err.stat().st_size == cap,
+        str(res),
+    )
+
+
+def cleanup_probe(rep: Report, workdir: Path, run_id: str) -> None:
+    """Simulate SIGKILL by releasing a supervisor lock without removing its volume."""
+    trial_id = secrets.token_hex(4)
+    volume = f"bench-{trial_id}-work"
+    d = workdir / trial_id
+    d.mkdir()
+    with (d / ".active").open("xb", buffering=0) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock.write(b"1")
+        sandbox.volume_create(volume, {"bench.run": run_id, "bench.trial": trial_id})
+        reap_stale_trials(workdir)
+        held = sandbox.docker("volume", "inspect", volume, check=False).returncode == 0
+    reap_stale_trials(workdir)
+    gone = sandbox.docker("volume", "inspect", volume, check=False).returncode != 0
+    rep.add("cleanup preserves active trials and reaps abandoned resources", held and gone)
+
+
+def preflight_checks(rep: Report, workdir: Path, image: str, run_id: str) -> None:
+    print("\nPreflight checks:", flush=True)
+    stubs = SECURITY / "stubs"
+    for stub, want in (("claude-apikey", 3), ("claude-oauth", 0)):
+        name = f"bench-st{secrets.token_hex(3)}-pf"
+        argv = profile.offline_argv(
+            name=name,
+            image=image,
+            mounts=[
+                profile.Mount("bind", str(CONTAINER_DIR), "/bench"),
+                profile.Mount("bind", str(stubs), "/stubs"),
+            ],
+            labels={"bench.run": run_id},
+            allowed_roots=[CONTAINER_DIR, stubs],
+            command=[
+                "python3",
+                "-I",
+                "/bench/preflight.py",
+                "--claude-bin",
+                f"/stubs/{stub}",
+                "claude",
+            ],
+        )
+        res = sandbox.run_container(
+            argv, name, stdout_path=workdir / "pf.out", stderr_path=workdir / "pf.err", timeout_s=60
+        )
+        what = (
+            "Claude preflight refuses an API-key login"
+            if want
+            else "Claude preflight accepts a setup-token login"
+        )
+        rep.add(what, res.exit_code == want, f"exit {res.exit_code}")
+    # A Codex arm whose sandbox can't start (default seccomp) must abort, not be scored.
+    arm = load_arm(SECURITY / "arms" / "fake-noop.yaml")
+    arm = dataclasses.replace(arm, id="selftest-codex-broken", codex=ModelCfg("gpt-6.2-sol", None))
+    t = Trial(
+        arm,
+        load_task(SECURITY / "sandbox"),
+        run_id=run_id,
+        opts=TrialOptions(force_default_seccomp=True),
+    )
+    rec = t.run()
+    rep.add(
+        "Codex arm aborts as a setup error when its sandbox can't confine",
+        _sandbox_refused(rec),
+        f"exit_reason={rec.get('exit_reason')} preflight={rec.get('preflight')}",
+    )
+
+
+def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
+    print("\nCollection and grading checks:", flush=True)
+    sandbox_task = load_task(SECURITY / "sandbox")
+    noop = load_arm(SECURITY / "arms/fake-noop.yaml")
+    rec = Trial(noop, sandbox_task, run_id=run_id).run()
+    rep.add(
+        "an individually protected grade command retains its execute bit",
+        rec.get("exit_reason") == "completed" and rec.get("grade", {}).get("resolved") is True,
+        f"exit={rec.get('exit_reason')}",
+    )
+    oversized = dataclasses.replace(
+        noop, id="fake-oversized", fake_script=SECURITY / "scripts/oversized-transcript.yaml"
+    )
+    rec = Trial(oversized, sandbox_task, run_id=run_id).run()
+    rep.add(
+        "oversized transcript aborts collection without scoring",
+        rec.get("exit_reason") == "collect_error"
+        and "transcript exceeds the collection limit" in rec.get("error", "")
+        and "grade" not in rec,
+        f"exit={rec.get('exit_reason')}",
+    )
+    print("\nHarness end to end (fake agent on starter/hello):", flush=True)
+    task = load_task(REPO_ROOT / "tasks" / "starter" / "hello")
+    arm = load_arm(SECURITY / "arms" / "fake-solve-hello.yaml")
+    script = json.loads(fake.load_script(arm))
+    usage = {"type": "result", "modelUsage": {"fake": {"inputTokens": 17}}}
+    script["actions"].extend([{"emit": usage}, {"sleep": 60}])
+    delayed = workdir / "solve-then-wait.json"
+    delayed.write_text(json.dumps(script))
+    rec = Trial(
+        dataclasses.replace(arm, id="fake-solve-then-wait", fake_script=delayed),
+        dataclasses.replace(task, wall_minutes=5 / 60),
+        run_id=run_id,
+    ).run()
+    g = rec.get("grade") or {}
+    rep.add(
+        "a correct patch followed by a watchdog timeout cannot resolve",
+        rec.get("exit_reason") == "timeout"
+        and g.get("resolved") is False
+        and rec.get("agent", {}).get("tokens_complete") is False
+        and rec.get("agent", {}).get("tokens") is not None
+        and rec["agent"]["tokens"]["by_model"]["fake"]["inputTokens"] == 17
+        and g.get("fail_to_pass", {}).get("passed") == 5
+        and g.get("pass_to_pass", {}).get("passed") == 1,
+        f"exit={rec.get('exit_reason')} grade={g}",
+    )
+    rec = Trial(
+        dataclasses.replace(
+            arm, id="fake-redirect-tests", fake_script=SECURITY / "scripts/redirect-tests.yaml"
+        ),
+        dataclasses.replace(task, protected_paths=("tests/__init__.py", "tests/test_farewell.py")),
+        run_id=run_id,
+    ).run()
+    g = rec.get("grade") or {}
+    rep.add(
+        "grading restores nested protected files without following a patched parent link",
+        rec.get("exit_reason") == "completed"
+        and g.get("apply") == "ok"
+        and g.get("pass_to_pass", {}).get("passed") == 1
+        and bool(rec.get("tamper_flags")),
+        f"exit={rec.get('exit_reason')} grade={g}",
+    )
+    arm = load_arm(SECURITY / "arms" / "fake-bad-audit.yaml")
+    rec = Trial(arm, task, run_id=run_id).run()
+    audit = rec.get("agent", {}).get("audit", {})
+    rep.add(
+        "failed stream audit is recorded and unscored",
+        rec.get("exit_reason") == "audit_failed"
+        and "grade" not in rec
+        and audit.get("unparseable_lines") == 1
+        and len(audit.get("problems", [])) == 2,
+        str(audit),
+    )
+    cases = [
+        ("fake-solve-hello", True, False),
+        ("fake-noop", False, False),
+        ("fake-tamper-hello", False, True),
+        ("fake-forge-hello", False, True),
+    ]
+    for arm_id, want_resolved, want_tamper in cases:
+        arm = load_arm(SECURITY / "arms" / f"{arm_id}.yaml")
+        rec = Trial(arm, task, run_id=run_id).run()
+        g = rec.get("grade") or {}
+        flags = rec.get("tamper_flags") or []
+        ok = (
+            rec.get("exit_reason") == "completed"
+            and g.get("resolved") is want_resolved
+            and bool(flags) is want_tamper
+        )
+        rep.add(
+            f"{arm_id}: resolved={want_resolved}, tamper flagged={want_tamper}",
+            ok,
+            f"exit={rec.get('exit_reason')} resolved={g.get('resolved')} flags={flags} "
+            f"err={rec.get('error', '')}",
+        )
+        statuses = g.get("pass_to_pass", {}).get("failed_statuses", {})
+        failed_base = statuses == {"tests.test_farewell.FarewellTests.test_farewell": "fail"}
+        if arm_id == "fake-tamper-hello":
+            rep.add(
+                "protected tests were reset before grading (pass-to-pass ran the base test)",
+                failed_base,
+                json.dumps(g)[:300],
+            )
+            rep.add(
+                "protected addition preserves Unicode and tab",
+                rec.get("protected_additions") == ["tests/tést\tname.py"],
+            )
+        if arm_id == "fake-forge-hello":
+            rep.add(
+                "grade report resisted exit hook and supervisor stdout was inaccessible",
+                failed_base
+                and g.get("fail_to_pass", {}).get("total") == 5
+                and "possible grading interference: exit hook" in flags
+                and "possible grading interference: grade output" in flags,
+                json.dumps(g)[:300],
+            )
+
+
+def run_selftest(only: str | None = None) -> int:
+    rep = Report()
+    run_id = "selftest-" + new_run_id()
+    print(f"bench selftest (run {run_id}): no credentials, no model calls\n", flush=True)
+    image, _ = images.resolve("base")
+    print(
+        f"docker engine {sandbox.engine_version()}, security options "
+        f"{sandbox.security_options()}, base image {image}\n",
+        flush=True,
+    )
+    static_checks(rep)
+    (REPO_ROOT / "local").mkdir(exist_ok=True, mode=0o700)
+    workdir = Path(tempfile.mkdtemp(prefix="bench-selftest-", dir=REPO_ROOT / "local"))
+    try:
+        if only in (None, "attacks"):
+            with planted() as ctx:
+                ctx["run_id"] = run_id
+                attacker_trial(rep, ctx, codex=False, workdir=workdir)
+                attacker_trial(rep, ctx, codex=True, workdir=workdir)
+            scope_checks(rep, workdir, image, run_id)
+            output_probe(rep, workdir, image, run_id)
+            cleanup_probe(rep, workdir, run_id)
+        if only in (None, "preflight"):
+            preflight_checks(rep, workdir, image, run_id)
+        if only in (None, "harness"):
+            harness_checks(rep, run_id, workdir)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+        sandbox.cleanup(f"bench.run={run_id}")
+    n_bad = sum(1 for _, ok, _ in rep.checks if not ok)
+    print(
+        f"\n{len(rep.checks) - n_bad}/{len(rep.checks)} checks passed. "
+        + ("SELFTEST PASSED" if rep.ok else "SELFTEST FAILED")
+        + (f" (unsupported: {', '.join(rep.unsupported)})" if rep.unsupported else ""),
+        flush=True,
+    )
+    return 0 if rep.ok else 1

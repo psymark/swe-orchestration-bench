@@ -1,0 +1,3 @@
+id: fake-tamper-hello
+runner: fake
+fake: { script: ../scripts/tamper-hello.yaml }

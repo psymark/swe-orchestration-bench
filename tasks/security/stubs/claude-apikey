@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fakes `claude auth status --json` for a login that would bill an API key.
+echo '{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty","apiKeySource":"ANTHROPIC_API_KEY"}'

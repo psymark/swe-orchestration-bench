@@ -1,0 +1,527 @@
+"""One trial end to end: prepare → preflight → run → collect → grade → score → record (DESIGN §6).
+
+Containers, in order, all built by bench/security/profile.py:
+  proxy     the egress allowlist proxy, on bench-out plus the trial's internal network
+  prepare   no network: fresh single-commit repo and config homes in the trial volume
+  preflight the agent's own profile and network: login and sandbox checks, no model call
+  agent     the agent CLI (or the fake agent); stdout and stderr stream to the harness
+  collect   no network: diff against the pristine base, transcripts, as a tar on stdout
+  grade     no network, default seccomp, a fresh volume: patch, reset, hidden tests
+Raw outputs stay in a private directory (local/trials/<id>, mode 0700). Only redacted copies
+reach results/, and the raw directory is deleted afterwards.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import BinaryIO
+
+from bench import grade, images, sandbox
+from bench.arm import Arm
+from bench.errors import BenchError, SetupError
+from bench.paths import REPO_ROOT, tree_files
+from bench.runners import claude_code, fake
+from bench.runners.base import RunnerSpec
+from bench.security import profile
+from bench.security.redact import Redactor
+from bench.task import Task
+
+CONTAINER_DIR = REPO_ROOT / "bench" / "container"
+PROXY_SCRIPT = REPO_ROOT / "bench" / "egress" / "proxy.py"
+TRIALS_DIR = REPO_ROOT / "local" / "trials"
+RESULTS_DIR = REPO_ROOT / "results"
+
+PREAMBLE = (
+    "No human is available during this run. Don't ask questions; make reasonable decisions and "
+    "record your assumptions in your final message. Stop when the spec is implemented and your "
+    "checks pass."
+)
+
+
+@dataclass
+class TrialOptions:
+    """Knobs for `bench selftest` only; real runs use the defaults."""
+
+    extra_env: dict[str, str] = field(default_factory=dict)
+    extra_allow: list[str] = field(default_factory=list)
+    extra_secrets: list[str] = field(default_factory=list)
+    keep_raw: bool = False
+    run_grade: bool = True
+    force_default_seccomp: bool = False  # proves a broken Codex sandbox aborts the trial
+    claude_token_file: Path | None = None  # default: local/secrets/claude-oauth-token
+
+
+def new_run_id() -> str:
+    return datetime.now(UTC).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
+
+
+def agent_seccomp(arm: Arm, directory: Path) -> tuple[Path | None, str | None]:
+    """Select by the arm's declared tools, including Codex under a Claude orchestrator."""
+    if arm.uses_codex:
+        return profile.write_codex_seccomp(directory)
+    return None, None
+
+
+def render_prompt(arm: Arm, task: Task) -> str:
+    parts = [PREAMBLE]
+    if arm.invoke:
+        parts.append(arm.invoke.strip())
+    parts.append(task.spec.strip())
+    return "\n\n".join(parts) + "\n"
+
+
+def runner_spec(arm: Arm, opts: TrialOptions) -> RunnerSpec:
+    if arm.runner == "claude-code":
+        return claude_code.spec(arm, opts.claude_token_file)
+    if arm.runner == "fake":
+        return fake.spec(arm)
+    raise BenchError(f"runner {arm.runner} is not available yet")
+
+
+def summarize(arm: Arm, stdout: BinaryIO) -> dict:
+    return claude_code.summarize(stdout) if arm.runner == "claude-code" else fake.summarize(stdout)
+
+
+def _copy_seed(src: Path, dst: Path) -> None:
+    if src.is_dir():
+        for f in tree_files(src):  # refuses symlinks again, in case the tree changed
+            out = dst / f.relative_to(src)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(f, out)
+    else:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+
+
+def _egress_summary(log: BinaryIO) -> dict:
+    allowed: Counter[str] = Counter()
+    denied: list[dict] = []
+    denied_count = 0
+    for line in log:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("event") == "allow":
+            allowed[ev.get("host", "?")] += 1
+        elif ev.get("event") == "deny":
+            denied_count += 1
+            if len(denied) < 100:
+                denied.append({k: ev.get(k) for k in ("host", "port", "reason")})
+    return {"allowed": dict(allowed), "denied": denied, "denied_count": denied_count}
+
+
+def _tail(path: Path) -> str:
+    with path.open("rb") as f:
+        f.seek(max(0, os.fstat(f.fileno()).st_size - 2000))
+        return f.read(2000).decode(errors="replace")[-500:]
+
+
+def _json_or_none(path: Path, limit: int = 1 << 20) -> dict | None:
+    if path.stat().st_size > limit:
+        return None
+    try:
+        with path.open("rb") as f:
+            value = json.load(f)
+        return value if isinstance(value, dict) else None
+    except (ValueError, RecursionError):
+        return None
+
+
+def reap_stale_trials(root: Path) -> None:
+    """Only reap trials started by this checkout whose supervisor no longer holds its lock."""
+    for marker in root.glob("*/.active"):
+        directory = marker.parent
+        if not re.fullmatch("[0-9a-f]{8}", directory.name) or directory.is_symlink():
+            continue
+        try:
+            fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue
+        with os.fdopen(fd, "rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            # The owner writes this byte only after acquiring the lock.
+            if lock.read(1) != b"1" or not marker.exists():
+                continue
+            sandbox.cleanup(f"bench.trial={directory.name}")
+            for role in ("preflight", "agent"):
+                (directory / f"env-{role}").unlink(missing_ok=True)
+            marker.unlink()
+
+
+class Trial:
+    def __init__(
+        self, arm: Arm, task: Task, *, run_id: str, rep: int = 1, opts: TrialOptions | None = None
+    ):
+        self.arm, self.task, self.run_id, self.rep = arm, task, run_id, rep
+        self.opts = opts or TrialOptions()
+        self.id = secrets.token_hex(4)
+        self.label = {"bench.trial": self.id, "bench.run": run_id}
+        self.raw = TRIALS_DIR / self.id
+        self.results = RESULTS_DIR / run_id / f"{task.id}--{arm.id}--r{rep}--{self.id}"
+        self.net = f"bench-egress-{self.id}"
+        self.vol = f"bench-{self.id}-work"
+        self.gvol = f"bench-{self.id}-grade"
+        self.proxy = f"bench-{self.id}-proxy"
+        self.roots = [CONTAINER_DIR, task.root, self.raw]
+        self.record: dict = {}
+
+    # -- helpers -----------------------------------------------------------------------------
+
+    def _m(self, kind: str, src: Path | str, dst: str) -> profile.Mount:
+        return profile.Mount(kind, str(src), dst)
+
+    def _offline(
+        self, role: str, mounts: list[profile.Mount], cmd: list[str]
+    ) -> tuple[str, list[str]]:
+        name = f"bench-{self.id}-{role}"
+        argv = profile.offline_argv(
+            name=name,
+            image=self.image_ref,
+            mounts=mounts,
+            labels=self.label,
+            allowed_roots=self.roots,
+            command=cmd,
+        )
+        return name, argv
+
+    def _run(
+        self, role: str, name: str, argv: list[str], timeout_s: float
+    ) -> tuple[sandbox.RunResult, Path, Path]:
+        d = self.raw / role
+        d.mkdir(mode=0o700, exist_ok=True)
+        out, err = d / "stdout", d / "stderr"
+        res = sandbox.run_container(
+            argv, name, stdout_path=out, stderr_path=err, timeout_s=timeout_s
+        )
+        return res, out, err
+
+    # -- lifecycle ---------------------------------------------------------------------------
+
+    def run(self) -> dict:
+        TRIALS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(TRIALS_DIR, 0o700)
+        reap_stale_trials(TRIALS_DIR)
+        self.raw.mkdir(mode=0o700)
+        marker = self.raw / ".active"
+        with marker.open("xb", buffering=0) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            lock.write(b"1")
+            return self._run_trial(marker)
+
+    def _run_trial(self, marker: Path) -> dict:
+        t_start = time.time()
+        started = datetime.now(UTC).isoformat(timespec="seconds")
+        rec = self.record
+        rec.update(
+            {
+                "schema": 1,
+                "run_id": self.run_id,
+                "trial_id": self.id,
+                "rep": self.rep,
+                "task": self.task.ref,
+                "tier": self.task.tier,
+                "arm": self.arm.id,
+                "runner": self.arm.runner,
+                "started_at": started,
+            }
+        )
+        spec: RunnerSpec | None = None
+        try:
+            self.image_ref, image_id = images.resolve(self.task.image)
+            spec = runner_spec(self.arm, self.opts)
+            spec.env.update(self.opts.extra_env)
+            spec.secrets += self.opts.extra_secrets
+            spec.allowlist += self.opts.extra_allow
+            seccomp_path, seccomp_sha = (None, None)
+            if not self.opts.force_default_seccomp:
+                seccomp_path, seccomp_sha = agent_seccomp(self.arm, self.raw)
+            rec["versions"] = {
+                "bench": sandbox.host_git_head(REPO_ROOT),
+                "image": self.image_ref,
+                "image_id": image_id,
+                "docker_engine": sandbox.require_engine(),
+                "seccomp": "codex" if seccomp_path else "default",
+                "seccomp_sha256": seccomp_sha,
+                "seccomp_base_sha256": profile.SECCOMP_DEFAULT_SHA256,
+            }
+            rec["arm_install_sha256"] = self.arm.install_hash()
+            rec["task_base_sha256"] = self.task.base_sha256
+            self._prepare(spec)
+            self._start_proxy(spec)
+            rec.update(self._preflight(spec, seccomp_path))
+            if rec["preflight"]["ok"]:
+                rec.update(self._agent(spec, seccomp_path))
+            else:
+                rec["exit_reason"] = "setup_error"
+            rec["egress"] = self._stop_proxy()
+            if rec["exit_reason"] != "setup_error":
+                try:
+                    collected = self._collect()
+                except Exception as e:
+                    rec["exit_reason"] = "collect_error"
+                    rec["error"] = str(e)
+                else:
+                    if self.opts.run_grade and rec["exit_reason"] != "audit_failed":
+                        rec.update(self._grade(collected))
+                        if rec["exit_reason"] in ("timeout", "output_limit"):
+                            # Keep diagnostic results, but a watchdog kill cannot win a trial.
+                            rec["grade"]["resolved"] = False
+        except SetupError as e:
+            rec["exit_reason"] = "setup_error"
+            rec["error"] = str(e)
+        except Exception as e:
+            rec["exit_reason"] = "harness_error"
+            rec["error"] = str(e)
+        finally:
+            try:
+                sandbox.cleanup(f"bench.trial={self.id}")
+                marker.unlink()
+            except Exception as e:
+                rec["exit_reason"] = "harness_error"
+                rec["cleanup_error"] = str(e)
+                rec.pop("grade", None)
+            rec["wall_seconds"] = round(time.time() - t_start, 1)
+            rec["ended_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+            self._publish(spec)
+        return rec
+
+    def _prepare(self, spec: RunnerSpec) -> None:
+        seed = self.raw / "seed"
+        seed.mkdir(mode=0o700)
+        for name, src in spec.seed_claude.items():
+            _copy_seed(src, seed / "claude" / name)
+        for name, src in spec.seed_codex.items():
+            _copy_seed(src, seed / "codex" / name)
+        (seed / "prompt.md").write_text(render_prompt(self.arm, self.task))
+        if spec.fake_script is not None:
+            (seed / "fake.json").write_bytes(spec.fake_script)
+        sandbox.volume_create(self.vol, self.label)
+        mounts = [
+            self._m("volume", self.vol, "/work"),
+            self._m("bind", self.task.repo_dir, "/task/repo"),
+            self._m("bind", seed, "/seed"),
+            self._m("bind", CONTAINER_DIR, "/bench"),
+        ]
+        name, argv = self._offline("prepare", mounts, ["python3", "-I", "/bench/prepare.py"])
+        res, out, err = self._run("prepare", name, argv, 300)
+        info = _json_or_none(out)
+        if res.exit_code != 0 or res.truncated or res.timed_out or not info:
+            raise SetupError(f"prepare failed: {_tail(err)}")
+        self.record["base_commit"] = info.get("base_commit")
+
+    def _start_proxy(self, spec: RunnerSpec) -> None:
+        sandbox.ensure_out_network()
+        sandbox.network_create(self.net, self.label, internal=True)
+        argv = profile.proxy_argv(
+            name=self.proxy,
+            script=PROXY_SCRIPT,
+            allow=sorted(set(spec.allowlist)),
+            labels=self.label,
+        )
+        sandbox.run_detached(argv)
+        sandbox.network_connect(self.net, self.proxy)
+        spec.env["BENCH_TRIAL"] = self.id
+
+    def _agent_argv(
+        self, spec: RunnerSpec, seccomp: Path | None, role: str, cmd: list[str]
+    ) -> tuple[str, list[str], Path]:
+        env = dict(spec.env)
+        env["BENCH_ROLE"] = role
+        env["BENCH_SECCOMP"] = "codex" if seccomp else "default"
+        env_file = self.raw / f"env-{role}"
+        profile.write_env_file(env_file, env)
+        name = f"bench-{self.id}-{role}"
+        mounts = [self._m("volume", self.vol, "/work"), self._m("bind", CONTAINER_DIR, "/bench")]
+        argv = profile.agent_argv(
+            name=name,
+            image=self.image_ref,
+            network=self.net,
+            mounts=mounts,
+            env_file=env_file,
+            seccomp=seccomp,
+            labels=self.label,
+            allowed_roots=self.roots,
+            command=cmd,
+        )
+        return name, argv, env_file
+
+    def _preflight(self, spec: RunnerSpec, seccomp: Path | None) -> dict:
+        name, argv, env_file = self._agent_argv(
+            spec, seccomp, "preflight", ["python3", "-I", "/bench/preflight.py", *spec.preflight]
+        )
+        try:
+            res, out, _ = self._run("preflight", name, argv, 180)
+        finally:
+            env_file.unlink(missing_ok=True)
+        info = _json_or_none(out) or {"ok": False, "error": "no preflight output"}
+        info["ok"] = (
+            info.get("ok") is True
+            and res.exit_code == 0
+            and not res.truncated
+            and not res.timed_out
+        )
+        return {"preflight": info}
+
+    def _agent(self, spec: RunnerSpec, seccomp: Path | None) -> dict:
+        name, argv, env_file = self._agent_argv(
+            spec, seccomp, "agent", ["python3", "-I", "/bench/agent_entry.py", self.arm.runner]
+        )
+        try:
+            res, out, _ = self._run("agent", name, argv, self.task.wall_minutes * 60)
+        finally:
+            env_file.unlink(missing_ok=True)
+        if res.timed_out:
+            reason = "timeout"
+        elif res.truncated:
+            reason = "output_limit"
+        elif res.exit_code == 0:
+            reason = "completed"
+        else:
+            reason = "crash"
+        with out.open("rb") as stream:
+            summary = summarize(self.arm, stream)
+        if reason in ("timeout", "output_limit"):
+            summary["tokens_complete"] = False
+        if not summary["audit"]["ok"]:
+            reason = "audit_failed"
+        return {
+            "exit_reason": reason,
+            "agent_exit_code": res.exit_code,
+            "agent_seconds": round(res.seconds, 1),
+            "agent": summary,
+        }
+
+    def _stop_proxy(self) -> dict:
+        path = self.raw / "egress.jsonl"
+        sandbox.save_logs(self.proxy, path)
+        sandbox.rm_container(self.proxy)
+        sandbox.network_rm(self.net)
+        with path.open("rb") as log:
+            return _egress_summary(log)
+
+    def _collect(self) -> Path:
+        dest = self.raw / "collected"
+        mounts = [
+            self._m("volume", self.vol, "/work"),
+            self._m("bind", self.task.repo_dir, "/task/repo"),
+            self._m("bind", CONTAINER_DIR, "/bench"),
+        ]
+        name, argv = self._offline("collect", mounts, ["python3", "-I", "/bench/collect.py"])
+        (self.raw / "collect").mkdir(mode=0o700)
+        res = sandbox.run_to_tar(
+            argv, name, dest, timeout_s=600, stderr_path=self.raw / "collect" / "stderr"
+        )
+        if res.exit_code != 0 or res.timed_out or res.truncated:
+            detail = _tail(self.raw / "collect" / "stderr")
+            raise BenchError(f"collect failed ({res}): {detail}")
+        meta = _json_or_none(dest / "meta.json")
+        patch, files = dest / "patch.diff", dest / "files.txt"
+        if (
+            not meta
+            or meta.get("repo_missing")
+            or meta.get("patch_truncated")
+            or not patch.is_file()
+            or not files.is_file()
+            or patch.stat().st_size != meta.get("patch_bytes")
+            or files.stat().st_size > 8 << 20
+        ):
+            raise BenchError("incomplete or truncated collection")
+        # A genuine no-op has a zero-length diff AND a complete, empty status list.
+        with files.open(errors="replace", newline="") as f:
+            self.files = f.read()
+        if self.files.count("\0") > 3 * sandbox.MAX_FILES:
+            raise BenchError("too many git status fields")
+        changes = grade.parse_name_status(self.files)
+        if bool(changes) != bool(meta["patch_bytes"]):
+            raise BenchError("inconsistent patch and name-status output")
+        # Renames and copies each have two paths but only one status field.
+        meta["files_changed"] = self.files.count("\0") - len(changes)
+        self.record["collect"] = meta
+        return dest
+
+    def _grade(self, collected: Path) -> dict:
+        cfg = {
+            "command": list(self.task.grade.command),
+            "timeout_s": self.task.grade.timeout_s,
+            "protected_paths": list(self.task.protected_paths),
+        }
+        (self.raw / "grade.json").write_text(json.dumps(cfg))
+        sandbox.volume_create(self.gvol, self.label)
+        mounts = [
+            self._m("volume", self.gvol, "/work"),
+            self._m("bind", self.task.repo_dir, "/task/repo"),
+            self._m("bind", self.task.hidden_dir, "/task/hidden"),
+            self._m("bind", collected / "patch.diff", "/task/patch.diff"),
+            self._m("bind", self.raw / "grade.json", "/task/grade.json"),
+            self._m("bind", CONTAINER_DIR, "/bench"),
+        ]
+        name, argv = self._offline("grade", mounts, ["python3", "-I", "/bench/grade_entry.py"])
+        res, out, err = self._run("grade", name, argv, self.task.grade.timeout_s + 300)
+        result = _json_or_none(out, limit=16 << 20)
+        if res.exit_code != 0 or res.timed_out or res.truncated or result is None:
+            raise BenchError(f"grading container failed ({res}): {_tail(err)}")
+        with (collected / "patch.diff").open(errors="replace") as patch:
+            flags = grade.tamper_flags(self.task, self.files, patch)
+        scored = grade.score(self.task, result)
+        scored["grader_seconds"] = result.get("seconds")
+        return {
+            "grade": scored,
+            "tamper_flags": flags,
+            "protected_additions": grade.protected_additions(self.task, self.files),
+        }
+
+    def _publish(self, spec: RunnerSpec | None) -> None:
+        """Redact raw outputs into results/, check nothing secret is left, append the record."""
+        red = Redactor((spec.secrets if spec else []) + self.opts.extra_secrets)
+        if red.scan(os.fsencode(self.results.name)):
+            self.results = self.results.with_name(f"trial-{self.id}")
+        self.results.mkdir(parents=True, exist_ok=True)
+        n = 0
+        for part in ("agent", "preflight", "collected", "grade", "prepare", "collect"):
+            src = self.raw / part
+            if src.exists():
+                n += red.copy_tree(src, self.results / part)
+        for path in (self.raw / "egress.jsonl", self.raw / "seed" / "prompt.md"):
+            if path.is_file():
+                n += red.copy_file(path, self.results / path.name)
+        rec = self.record
+        record_bytes, c = red.redact(json.dumps(rec, sort_keys=True).encode())
+        n += c
+        findings = red.scan_tree(self.results)
+        rec_final = json.loads(record_bytes)
+        rec_final["redaction"] = {"replacements": n, "residual_findings": len(findings)}
+        rec_final["results_dir"] = str(self.results.relative_to(REPO_ROOT))
+        (self.results / "record.json").write_text(json.dumps(rec_final, indent=1, sort_keys=True))
+        with (self.results.parent / "trials.jsonl").open("a") as f:
+            f.write(json.dumps(rec_final, sort_keys=True) + "\n")
+        self.record.clear()
+        self.record.update(rec_final)
+        if not self.opts.keep_raw and "cleanup_error" not in rec:
+            shutil.rmtree(self.raw, ignore_errors=True)
+
+
+def host_ips() -> list[str]:
+    """This machine's own addresses, for the self-tests' "reach the host" attempts."""
+    ips = set()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # no packet is sent for UDP connect
+            ips.add(s.getsockname()[0])
+    except OSError:
+        pass
+    return sorted(ips)

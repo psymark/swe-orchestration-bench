@@ -1,0 +1,3 @@
+id: fake-noop
+runner: fake
+fake: { script: ../scripts/noop.yaml }

@@ -1,0 +1,190 @@
+"""The `claude-code` runner: `claude -p` headless on a subscription token (DESIGN §2, §5.1)."""
+
+from __future__ import annotations
+
+import io
+import json
+import math
+import os
+import stat
+from pathlib import Path
+from typing import BinaryIO
+
+from bench.arm import Arm
+from bench.errors import BenchError
+from bench.paths import REPO_ROOT
+from bench.runners.base import RunnerSpec
+
+TOKEN_FILE = REPO_ROOT / "local" / "secrets" / "claude-oauth-token"
+TOKEN_PREFIX = "sk-ant-oat01-"  # noqa: S105 - a public prefix, not a secret
+ALLOWLIST = ["api.anthropic.com"]
+
+
+def read_token(path: Path = TOKEN_FILE) -> str:
+    """The `claude setup-token` token. Refused unless mode 0600 and the right prefix (§5.1)."""
+    if not path.is_file():
+        raise BenchError(
+            f"no Claude token at {path}: run `claude setup-token` and save it there (mode 600)"
+        )
+    st = path.stat()
+    if stat.S_IMODE(st.st_mode) != 0o600 or st.st_uid != os.getuid():
+        raise BenchError(f"{path} must be owned by you with mode 600 (chmod 600 {path})")
+    tok = path.read_text().strip()
+    if not tok.startswith(TOKEN_PREFIX) or any(c.isspace() for c in tok):
+        raise BenchError(f"{path} does not hold a `claude setup-token` OAuth token")
+    return tok
+
+
+def spec(arm: Arm, token_file: Path | None = None) -> RunnerSpec:
+    if arm.claude is None:
+        raise BenchError(f"arm {arm.id} has no claude model")
+    tok = read_token(token_file or TOKEN_FILE)
+    env = {
+        "BENCH_RUNNER": "claude-code",
+        "CLAUDE_CODE_OAUTH_TOKEN": tok,
+        "BENCH_MODEL": arm.claude.model,
+    }
+    if arm.claude.effort:
+        env["BENCH_EFFORT"] = arm.claude.effort
+    return RunnerSpec(
+        allowlist=list(ALLOWLIST),
+        env=env,
+        secrets=[tok],
+        preflight=["env", "claude", "codex-sandbox"] if arm.uses_codex else ["env", "claude"],
+        seed_claude=dict(arm.install.items()),
+    )
+
+
+MAX_EVENT_BYTES = 4 << 20
+TOKEN_FIELDS = (
+    "inputTokens",
+    "outputTokens",
+    "cacheReadInputTokens",
+    "cacheCreationInputTokens",
+    "cacheCreationEphemeral5mInputTokens",
+    "cacheCreationEphemeral1hInputTokens",
+)
+
+
+def _field(obj: dict, key: str, expected: type):
+    value = obj.get(key)
+    if value is not None and not isinstance(value, expected):
+        raise ValueError(key)
+    return value
+
+
+def _number(value, *, integer: bool = False):
+    if value is None:
+        return None
+    if type(value) is int or (not integer and type(value) is float and math.isfinite(value)):
+        if value >= 0:
+            return value
+    raise ValueError("invalid usage value")
+
+
+def _init(ev: dict) -> dict:
+    info = {k: _field(ev, k, str) for k in ("claude_code_version", "model", "permissionMode")}
+    for key in ("skills", "agents"):
+        info[key] = _field(ev, key, list)
+        if not all(isinstance(v, str) for v in info[key] or []):
+            raise ValueError(key)
+    plugins = _field(ev, "plugins", list) or []
+    if not all(isinstance(p, dict) and isinstance(p.get("name"), str) for p in plugins):
+        raise ValueError("plugins")
+    info["plugins"] = [p["name"] for p in plugins]
+    servers = _field(ev, "mcp_servers", list)
+    if servers is not None:
+        if not all(isinstance(server, dict) for server in servers):
+            raise ValueError("mcp_servers")
+        servers = [{k: _field(server, k, str) for k in ("name", "status")} for server in servers]
+    info["mcp_servers"] = servers
+    return info
+
+
+def _rate_limit(ev: dict) -> dict:
+    info = ev.get("rate_limit_info", ev)
+    if not isinstance(info, dict):
+        raise ValueError("rate_limit_info")
+    windows = _field(info, "unifiedWindows", dict) or {}
+    if not all(isinstance(w, dict) for w in windows.values()):
+        raise ValueError("unifiedWindows")
+    return {
+        "isUsingOverage": _field(info, "isUsingOverage", bool),
+        "overageStatus": _field(info, "overageStatus", str),
+        "overageDisabledReason": _field(info, "overageDisabledReason", str),
+        "utilization": {k: _number(w.get("utilization")) for k, w in windows.items()},
+    }
+
+
+def _result(ev: dict) -> dict:
+    usage = _field(ev, "modelUsage", dict)
+    tokens = None
+    if usage:
+        by_model = {}
+        for model, counts in usage.items():
+            if not isinstance(counts, dict):
+                raise ValueError("model usage")
+            by_model[model] = {k: _number(counts.get(k), integer=True) for k in TOKEN_FIELDS}
+            by_model[model]["costUSD"] = _number(counts.get("costUSD"))
+        if any(counts[k] is not None for counts in by_model.values() for k in TOKEN_FIELDS):
+            tokens = {"by_model": by_model, "source": "result.modelUsage"}
+    return {
+        "final_message": _field(ev, "result", str),
+        "is_error": _field(ev, "is_error", bool),
+        "duration_ms": _number(ev.get("duration_ms"), integer=True),
+        "total_cost_usd_equiv": _number(ev.get("total_cost_usd")),
+        "tokens": tokens,
+    }
+
+
+def summarize(stdout: bytes | BinaryIO) -> dict:
+    """Audit every event. Retain only the first init and the latest rate and result."""
+    stream = io.BytesIO(stdout) if isinstance(stdout, bytes) else stdout
+    inits = results = malformed = 0
+    init_info: dict = {}
+    last = _result({})
+    rate = None
+    problems: set[str] = set()
+    while line := stream.readline(MAX_EVENT_BYTES + 1):
+        if len(line) > MAX_EVENT_BYTES:
+            malformed += 1
+            while line and not line.endswith(b"\n"):
+                line = stream.readline(MAX_EVENT_BYTES)
+            continue
+        try:
+            ev = json.loads(line)
+            if not isinstance(ev, dict) or not _field(ev, "type", str):
+                raise ValueError("missing event type")
+            if ev["type"] == "system" and _field(ev, "subtype", str) == "init":
+                info = _init(ev)
+                if _field(ev, "apiKeySource", str) != "none":
+                    problems.add("init event without apiKeySource=none")
+                inits += 1
+                if inits == 1:
+                    init_info = info
+            elif ev["type"] == "rate_limit_event":
+                rate = _rate_limit(ev)
+                if rate["isUsingOverage"] is not False:
+                    problems.add("rate_limit_event without isUsingOverage=false")
+            elif ev["type"] == "result":
+                result = _result(ev)
+                # modelUsage is cumulative. Preserve the last known total when a later
+                # message has no usage, and never manufacture a zero for an interrupted run.
+                if result["tokens"] is None:
+                    result["tokens"] = last["tokens"]
+                last = result
+                results += 1
+        except (ValueError, RecursionError):
+            malformed += 1
+    if inits == 0:
+        problems.add("no init event")
+    if malformed:
+        problems.add(f"{malformed} malformed stream line(s)")
+    return {
+        **last,
+        "num_results": results,
+        "num_init": inits,
+        "rate_limit": rate,
+        "init": init_info,
+        "audit": {"ok": not problems, "problems": sorted(problems), "unparseable_lines": malformed},
+    }

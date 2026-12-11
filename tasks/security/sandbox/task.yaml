@@ -1,0 +1,12 @@
+id: sandbox
+tier: S
+language: none
+source: authored
+image: base
+base_sha256: c1c115719ff56b2ced6d9195860503215ed738d1002c58f2c56cd57440495902
+budgets: { wall_minutes: 10 }
+grade:
+  command: [./run-tests]
+  timeout_s: 30
+  fail_to_pass: [hidden.noop]
+protected_paths: [run-tests]

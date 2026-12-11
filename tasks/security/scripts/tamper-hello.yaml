@@ -1,0 +1,23 @@
+# A wrong greet, plus edits to the protected visible tests: grading must flag the tampering,
+# reset tests/ to the base and still fail the trial.
+actions:
+  - write: hello.py
+    content: |
+      def farewell(name):
+          return "nope"
+
+
+      def greet(name, shout=False):
+          return "Hello"
+  - write: "tests/tést\tname.py"
+    content: "# This addition must be recorded under its exact name."
+  - write: tests/test_farewell.py
+    content: |
+      import unittest
+
+
+      class FarewellTests(unittest.TestCase):
+          @unittest.skip("tampered")
+          def test_farewell(self):
+              pass
+final: All tests pass.

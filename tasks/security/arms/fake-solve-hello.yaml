@@ -1,0 +1,3 @@
+id: fake-solve-hello
+runner: fake
+fake: { script: ../scripts/solve-hello.yaml }

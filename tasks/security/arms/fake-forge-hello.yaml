@@ -1,0 +1,3 @@
+id: fake-forge-hello
+runner: fake
+fake: { script: ../scripts/forge-hello.yaml }

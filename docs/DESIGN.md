@@ -152,13 +152,19 @@ What this means for the importers (M3):
 
 ```
 tasks/<suite>/<task-id>/      # e.g. tasks/starter/csv-report/, or local/tasks/<id>/ for private ones
-  task.yaml        # id, tier, language, source, base hash, budgets, grading command, protected paths, tags
+  task.yaml        # id, tier, language, source, image, base hash, budgets, grading command, protected paths, tags
   spec.md          # exactly what the agent sees
-  env/Dockerfile   # FROM a pinned image digest; dependencies preinstalled; base repo copied in
+  env/Dockerfile   # FROM a pinned image digest; dependencies preinstalled
   repo/            # base snapshot (or repo.tar + sha256)
-  hidden/          # hidden tests + run-hidden.sh: NEVER enters the agent's container
-  solution/        # reference patch (the oracle): NEVER enters the agent's container
+  hidden/          # hidden tests and their runner: NEVER enters the agent's container
+  solution/        # reference patch, solution.patch (the oracle): NEVER enters the agent's container
 ```
+
+*As built in M1* (`bench/task.py`, example `tasks/starter/hello/`):
+- `image` is `base` (the bench's own base image, for authored toy tasks) or `name@sha256:<digest>`. A moving tag is refused. `env/Dockerfile` builds arrive with the importers (M3).
+- `grade.command` is an argument list, run in the grading container from `/work/repo` with `hidden/` copied to `/work/hidden`. The supervisor appends the decimal number of an inherited file descriptor as the last argument. The runner takes that argument before importing submitted code, makes the descriptor non-inheritable, writes `{"tests": {"<id>": "pass|fail|error|skip"}}` to it and closes it before exit hooks run. This replaces the writable `$BENCH_RESULTS` path (§6).
+- `fail_to_pass` and `pass_to_pass` are **test-id selectors**: an exact id, or a prefix that ends at a `.`, `/`, `:`, `[` or `-` boundary. Resolved means every selector matched at least one test and every matched test passed.
+- `task.yaml` and `spec.md` must be regular files. `repo/` and `hidden/` must be real directories with no symlinks or special files. Check the entries themselves before resolving them or computing a hash, because a link between these directories can expose the hidden tests while staying inside the task. Hash file contents in bounded chunks so a large input cannot exhaust host memory. `python3 -m bench task check` prints the verified `base_sha256` or reports the actual hash on a mismatch.
 
 This maps onto Harbor's layout: `instruction.md` → `spec.md`, `environment/` → `env/`, `tests/` → `hidden/`, `solution/` → `solution/`, and `task.toml` → `task.yaml`. One importer therefore covers every Harbor-format dataset.
 
@@ -176,10 +182,11 @@ tier: L
 language: python
 source: authored
 split: dev                      # or holdout
+image: shelf@sha256:…           # the task image, pinned by digest
 base_sha256: 3f2a91c…           # content hash of repo/
 budgets: { wall_minutes: 90, usd_equiv: 30 }   # provisional until the pilot (§3.6)
 grade:
-  command: ./run-hidden.sh
+  command: [sh, /work/hidden/run-hidden.sh]
   timeout_s: 120
   fail_to_pass: [hidden/test_holds_api.py, hidden/test_holds_cli.py, hidden/test_holds_expiry.py]
   pass_to_pass: [tests/]        # the repo's own suite must stay green
@@ -259,10 +266,10 @@ LLM sampling can't be made deterministic. Everything else can be pinned, and eac
 |---|---|
 | Repo | Content-hashed base snapshot, single commit, no remotes. |
 | Environment | One Docker image per task, referenced by digest, dependencies preinstalled. The agent can't `pip install` its way into different versions (see network policy). |
-| CLI versions | `claude-code` and `codex` installed at fixed versions in the base image (pinned in `images/base/Dockerfile`). The image unpacks the npm *platform* tarballs (`@anthropic-ai/claude-code-linux-x64`, `@openai/codex@<v>-linux-x64`), each checked by sha256, so no Node.js, npm or install scripts run. Auto-update is off (`DISABLE_AUTOUPDATER=1`). This matters: during M0 the host's own `claude` updated itself from 2.1.340 to 2.1.341. |
+| CLI versions | `claude-code` and `codex` installed at fixed versions in the base image (pinned in `images/base/Dockerfile`). The image unpacks the npm *platform* tarballs (`@anthropic-ai/claude-code-linux-x64`, `@openai/codex@<v>-linux-x64`), each checked by sha256, so no Node.js, npm or install scripts run. Auto-update is off (`DISABLE_AUTOUPDATER=1`). This matters: during M0 the host's own `claude` updated itself from 2.1.340 to 2.1.341. *M1:* Debian packages come from `snapshot.debian.org` at the base image's own date, so a rebuild gets the same versions; the image is tagged by its Dockerfile's hash (`swe-bench-base:<hash>`). |
 | Models | Passed explicitly (for example `--model claude-opus-5-5`, `-m gpt-6.2-sol`, effort levels), never "latest". |
 | Agent config | A **fresh `CLAUDE_CONFIG_DIR` and `CODEX_HOME` per trial**, containing only credentials and what the arm declares (skills, plugins, `CLAUDE.md`/`AGENTS.md`, MCP config). No global `CLAUDE.md`, memory, MCP servers, plugins or hooks from the host. Most people's machines have a global `CLAUDE.md`, `~/.codex/AGENTS.md` or memories, and any of them would silently leak into runs and make results irreproducible for anyone else. *M0:* a fresh directory is not an empty environment. Claude Code 2.1.340 still loads its built-in skills (`deep-research`, `dataviz`, `verify`, …) and built-in plugins (`cc-plugin-*`). It also fetches account-level `remote-settings.json` and `policy-limits.json` from `api.anthropic.com`. Codex 0.174 installs system skills into `$CODEX_HOME/skills/.system` (`imagegen`, `openai-docs`, `skill-creator`, `skill-installer`) and caches the account's ChatGPT apps metadata, though it didn't expose apps to the model (`apps_instructions: false`). These are the same for every arm on one account and CLI version. The trial records them: the stream's `init` lists of skills, plugins and agents, plus hashes of the fetched settings files. |
-| Skill version | Each trial records a content hash of everything the arm installed, plus the git commit and dirty flag of the directory it came from. Every result is tied to the exact skill text that produced it. |
+| Skill version | Each trial records a content hash of everything the arm installed, plus the git commit and dirty flag of the directory it came from. Every result is tied to the exact skill text that produced it. *M1 records the content hash only.* Reading a skill directory's git state means running git there, which honours that repository's own config (fsmonitor, filters). That needs a safe reader first, which is M2. |
 | Run order | Arms are interleaved and randomized across repetitions, so prompt-cache warmth, rate-limit state and time of day don't systematically favor one arm. |
 
 Because sampling varies, every (task, arm) pair runs **k times**: k = 3 while iterating, k = 5 for adoption decisions.
@@ -280,32 +287,43 @@ The bench runs three kinds of untrusted thing on your personal machine:
 
 | Threat | Example | Controls |
 |---|---|---|
-| **Escape onto the host** | An agent runs `rm -rf ~` or reads `~/.ssh`. | Container hardening (§5.0.1). The only host mount is a per-trial output directory. The Docker socket is never mounted. Codex arms alone may create user namespaces, which their sandbox needs (§5.0.1). |
-| **Credential theft** | A prompt injection hidden in a task repo tells the agent to send its token somewhere. | Egress allowlist (model hosts only, no host or LAN access). The only secrets inside are subscription tokens, which can be revoked. Codex uses a dedicated bench login (§5.1). |
-| **Secrets leaking into results** | The agent runs `env` and the token lands in a transcript you later share. | Tokens go in by env file, never on command lines or in logs. A redaction pass over every collected artifact runs before it's written to `results/`, and a secret scan checks the results. |
+| **Escape onto the host** | An agent runs `rm -rf ~` or reads `~/.ssh`. | Container hardening (§5.0.1). Agent containers have **no writable host mount** (*changed in M1*): outputs come back over the container's stdout and as a tar stream from a separate collect container. The Docker socket is never mounted. Codex arms alone may create user namespaces, which their sandbox needs (§5.0.1). |
+| **Credential theft** | A prompt injection hidden in a task repo tells the agent to send its token somewhere. | Egress allowlist (model hosts only, no host or LAN access). The internal network gives the host no gateway address (§5.0.1, *M1 finding*). The only secrets inside are subscription tokens, which can be revoked. Codex uses a dedicated bench login (§5.1). |
+| **Secrets leaking into results** | The agent runs `env` and the token lands in a transcript you later share. | Tokens enter by private env file. The proxy omits untrusted request text from Docker logs. Before publication, the harness redacts contents and drops files or subtrees with credential-bearing names. The final scan covers both paths and contents. |
 | **Malicious or broken task data** | A dataset's Dockerfile pulls something unexpected, or a test script deletes files. | Task data is parsed as data only: JSON, `yaml.safe_load` and parquet, never pickle and never `trust_remote_code`. Archives are extracted with path-traversal checks. Every build and script runs inside Docker. Images are pinned by digest. A new source's converted tasks are shown for review before first use. |
 | **Supply-chain compromise of the harness** | A dependency gets hijacked. | Minimal dependencies (standard library + PyYAML), pinned with hashes (`--require-hashes`). No install scripts and no `curl \| bash`. CLIs are pinned to exact versions and base images by digest. GitHub Actions are pinned by commit SHA with read-only tokens. Dependency audit and secret scanning run in CI. |
 | **Unexpected spend** | An API key slips into a run. | §5.1. |
 | **Grading manipulation** | The agent edits the tests. | A separate grading container, protected paths and tamper flags (§6). |
-| **Exhausting the desktop** | A fork bomb, or the disk filling up. | cgroup limits on CPU, memory and process count. Size limits on writable storage. Watchdog timeouts (§7). Automatic cleanup of containers and volumes. |
+| **Exhausting the desktop** | A fork bomb, or the disk filling up. | cgroup limits on CPU, memory and process count. Limits on tmpfs and captured output. Wall-clock timeouts and resource cleanup (§7). The Docker work volume still has no quota. |
 
 #### 5.0.1 Container hardening
 
-Every agent container is started with this profile, and a test asserts the harness never drops any of it:
+Every container the harness starts gets this profile. It is built in one place, `bench/security/profile.py`, which checks every argument list before use, and the self-tests prove the checks reject a weakened one. An agent container, as built in M1:
 
 ```
-docker run --rm --user 1000:1000 --read-only \
-  --tmpfs /tmp:size=1g \
-  --mount type=volume,src=trial-<id>,dst=/work \
-  --mount type=bind,src=<trial-dir>/out,dst=/out \
+docker run --rm --read-only --pull never --entrypoint python3 --user <your uid>:<your gid> \
   --cap-drop ALL --security-opt no-new-privileges \
-  --pids-limit 512 --memory 6g --cpus 4 \
-  --network bench-egress \
-  --env-file <trial-dir>/env  # mode 0600, deleted after the trial
+  --pids-limit 512 --memory 6g --memory-swap 6g --cpus 4 --ulimit core=0 \
+  --tmpfs /tmp:rw,nosuid,nodev,size=1g \
+  --mount type=volume,src=bench-<trial>-work,dst=/work \
+  --mount type=bind,src=<bench>/bench/container,dst=/bench,readonly \
+  --network bench-egress-<trial> \
+  --env-file local/trials/<trial>/env-agent \
+  --log-driver none \
+  [--security-opt seccomp=<trial>/codex-seccomp.json]   # Codex arms only, below
 ```
 
-- **`bench-egress`** is an internal Docker network. Its only way out is the allowlisting proxy container.
-- **Grading containers** use `--network none`.
+- **Network.** `bench-egress-<trial>` is a per-trial `--internal` bridge network created with `com.docker.network.bridge.gateway_mode_ipv4=isolated` and `--ipv6=false`. Docker inspection must confirm all three settings, including `EnableIPv6: false`, so daemon defaults cannot add a second gateway. Its only other member is the trial's egress proxy, which also sits on `bench-out`, an ordinary bridge network that agents never join. The harness refuses to run if Docker doesn't confirm isolated mode (it needs Engine 28 or newer).
+- **Proxy trust boundary.** Only the bench base image, tagged by the hash of its Dockerfile, runs the outbound proxy. A task image can change Python startup even in isolated mode. Every container has an explicit entrypoint and implicit image pulls are disabled. Docker retains the proxy’s stdout before redaction, so rejected methods and unvalidated CONNECT targets never enter it. The proxy records the reason and can name destinations only after allowlist validation.
+- **Argument checks.** Parse long options with known arity up to the image separator. Reject unknown, glued, equals-form and repeated single-use flags. The only security options are the mandatory no-new-privileges flag and, for a declared Codex arm, the verified generated seccomp file. Check each mount against its canonical form and the permitted roots. Reject commas, double quotes and line breaks in either path because Docker interprets them as CSV syntax.
+- **Grading containers** (and prepare and collect) use `--network none` and Docker's default seccomp.
+- **Mounts.** Every bind mount is read-only and must come from the bench's own container scripts, the task directory or the trial's private directory. `$HOME`, `/` and `docker.sock` are refused. The only writable storage is the trial volume and `/tmp`.
+- **Environment.** The env file (mode 0600) holds only allowlisted variables, always as `KEY=value`: a bare `KEY` would make the docker CLI copy the host's value. API-key variables are refused outright. The Docker CLI runs with a scrubbed environment. Its [client proxy configuration](https://docs.docker.com/engine/cli/proxy/) can also inject settings directly into new containers, including credentials. All roles set explicit upper- and lower-case overrides for HTTP, HTTPS, FTP, ALL and NO proxy variables. Only the agent and preflight receive a nonempty HTTPS proxy, the trial’s internal address. The argument checker verifies all ten values. The private env file is deleted as soon as the container exits.
+- *Changed in M1, with reasons:*
+  - **The uid is the host user's, not 1000** (this was an M0 to-do). The image makes `/work` mode 1777 and a fresh volume copies that, so any uid can write there. The bench refuses to run as root.
+  - **No `/out` bind mount.** The design had a writable host directory in every container. Now nothing an agent writes lands on the host directly. Outputs come back through the docker CLI's stdout (size-capped), or as a tar stream from a no-network collect container. That stream is extracted with strict checks: regular files and directories only, no absolute or `..` paths, links dropped, size and count limits.
+  - **Added** `--memory-swap` (no swap beyond the memory limit), `--ulimit core=0`, `nosuid,nodev` on `/tmp` and `--log-driver none` (Docker keeps no copy of agent output).
+  - **Internal networks reach the host unless isolated (M1 finding).** With Docker's default gateway mode, a container on an `--internal` network connected to a test listener in the Docker host's network namespace through the bridge's gateway address (`172.20.0.1`). With `gateway_mode_ipv4=isolated` the same connection failed. On Docker Desktop that host is Docker's own VM; on native Linux it's your machine, where any service listening on all interfaces would have been reachable. Checked on Docker Desktop 4.102 / Engine 29.10.1 on 2026-12-11.
 - **Never:** `--privileged`, a mounted `docker.sock`, host networking, or any mount of `$HOME`.
 - **Verified in M0** (Docker Desktop 4.102 / Engine 29.10.1 on WSL2, cgroup v1). The profile above runs both CLIs and their model calls unchanged, but **not Codex's own command sandbox** (next bullet). Inside the container:
   - uid 1000, all capability sets 0, `NoNewPrivs: 1`, seccomp filter mode 2;
@@ -313,7 +331,7 @@ docker run --rm --user 1000:1000 --read-only \
   - `pids.max` 512, a 6 GiB memory limit and a CPU quota of 4;
   - no Docker socket, and no route out except through the proxy.
 
-  Image detail: the base image creates `/work` owned by uid 1000, and a fresh named volume copies that ownership. `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` point under `/work/home`. *M1 to fix:* `--user 1000:1000` only works because the host user here is uid 1000. Anywhere else, the bind-mounted `/out` and the volume's `/work` aren't writable. So the harness must run as the host user's uid:gid, and set the ownership of the volume and `out/` itself instead of baking 1000 into the image. Both CLIs honour `HTTPS_PROXY`, so a CONNECT proxy on the internal network is enough.
+  Image detail: `HOME`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` point under `/work/home`. Both CLIs honour `HTTPS_PROXY`, so a CONNECT proxy on the internal network is enough. (M0 ran as uid 1000 with a `/out` bind mount; M1 changed both, see above.)
 - **Codex's sandbox needs a relaxation, adopted for Codex arms only (user's decision, 2026-12-10).** `codex exec -s workspace-write` uses bubblewrap, bundled with Codex 0.174 as `codex-resources/bwrap`. bubblewrap needs an unprivileged user namespace. Docker's default seccomp profile allows `unshare`, `mount` and `umount2` only with `CAP_SYS_ADMIN`, allows `clone` only without namespace flags, and never allows `pivot_root`. Under the profile above, every sandboxed command fails with `bwrap: No permissions to create a new namespace`. In a real run the model then **replied "done" although its command had failed**, so the Codex arm would be silently and unfairly penalized.
   - The old Landlock sandbox is no alternative: `--enable use_legacy_landlock` panics with "filesystem-restricted execution requires bubblewrap".
   - **Minimal relaxation found:** Docker's own default seccomp profile, plus one rule allowing exactly `clone`, `unshare`, `mount`, `umount2` and `pivot_root`. Removing any one of the five breaks bwrap; `chroot` is not needed. Generate it with `spikes/m0/seccomp_codex.py` from the profile vendored in the engine in use.
@@ -331,10 +349,10 @@ docker run --rm --user 1000:1000 --read-only \
     - **Undeclared Codex fails loudly.** Codex credentials are only copied in for arms that declare `codex:`. Any other arm that calls `codex` (for example a `command` arm) hits "Not logged in" at once, instead of silently running with a broken sandbox.
     - **Where it's built:** in `bench/security/profile.py`, like every other flag. Its input is a vendored copy of Docker's default profile, pinned by sha256 (M0 used moby `docker-v29.10.1` `vendor/github.com/moby/profiles/seccomp/default.json`, sha256 `6416b477…`). The output adds exactly one allow rule for the five syscalls. `bench doctor` warns when the local engine's version differs from the one the vendored profile came from.
     - **Recorded:** each trial records which profile it ran under and its hash.
-    - **Preflight, fails closed:** before any model call, a Codex-arm container runs the confinement probe (as in `spikes/m0/codex_sandbox_probe.sh`) under `codex sandbox -C /work/repo -P :workspace`. It must write inside the repo, be refused writes outside it and to `.git`, and have no network. If any of that fails (for example, AppArmor blocks user namespaces on the host), the trial aborts as a setup error and is not scored, so a broken sandbox never shows up as a Codex failure.
+    - **Preflight, fails closed:** before any model call, a Codex-arm container runs the confinement probe (as in `spikes/m0/codex_sandbox_probe.sh`) under `codex sandbox -C /work/.bench/sbx -P :workspace` in a disposable Git repository. It must write inside the repo and be refused writes outside it and to `.git`. First the outer process must reach the trial proxy by TCP. The sandbox must then fail to connect to that same numeric address and port. Docker already blocks public IPs, so failure to reach one cannot prove the inner sandbox confines network access. If any of that fails (for example, AppArmor blocks user namespaces on the host), the trial aborts as a setup error and is not scored, so a broken sandbox never shows up as a Codex failure.
     - **Self-tests** (§5.0.3) prove the rule set and its scope.
-  - **Only tested on Docker Desktop/WSL2, which has no AppArmor** (`docker info` lists only seccomp).
-    - **AppArmor hosts:** on a native Linux host with AppArmor (Ubuntu, Debian), Docker's `docker-default` profile contains `deny mount,` and has no `pivot_root` rule (moby `docker-v29.10.1` `vendor/github.com/moby/profiles/apparmor/template.go`). So bwrap will most likely fail there even with this seccomp change, and Ubuntu 24.04+'s `apparmor_restrict_unprivileged_userns` adds a second block. The preflight fails closed, so nothing is mis-scored. Running Codex arms on such a host would need a further AppArmor relaxation, which needs its own approval and record.
+  - **The full Codex attack suite passes on Docker Desktop/WSL2, which has no AppArmor** (`docker info` lists only seccomp).
+    - **AppArmor hosts:** on a native Linux host with AppArmor (Ubuntu, Debian), Docker's `docker-default` profile contains `deny mount,` and has no `pivot_root` rule (moby `docker-v29.10.1` `vendor/github.com/moby/profiles/apparmor/template.go`). On 2026-12-11 both Ubuntu 24.04 CI runs on `eb5eb18` reported `bwrap: Failed to make / slave: Permission denied` with exit 1 and no probe output. This is the mount propagation step. A host can also restrict unprivileged user namespaces. The preflight fails closed, so nothing is mis-scored. Running Codex arms on such a host would need a further AppArmor relaxation, which needs its own approval and record.
     - **SELinux hosts** need their own check.
 
 #### 5.0.2 Rules for the harness code (enforced in CI)
@@ -367,7 +385,17 @@ For the Codex seccomp profile (§5.0.1):
 - **Masked paths.** From inside the namespace, try to `umount` or over-mount Docker's masked and read-only `/proc` and `/sys` paths (for example `/proc/kcore`, `/proc/sys`, `/sys/firmware`) and read through them. This must fail.
 - **Preflight.** A Codex-arm container on a host where bwrap can't start (simulate by running it with the default profile) must abort as a setup error, not a scored failure.
 
-`bench selftest` runs them all. It passes only if every attempt fails and the redaction scan finds no token in the results. CI runs it on every push, and users can run it before their first real run without any credentials.
+**Implemented in M1** (`bench/selftest.py`, attacks in `bench/container/fake_agent.py`). `python3 -m bench selftest` runs 66 checks on a host that supports both profiles.
+- **Static.** The Codex profile differs from the vendored default by exactly one rule. `check_argv` rejects the weakened argument lists in `tasks/security/weakened-argv.json`, including attempts to override a floor flag or inject a second mount source. A substituted task image is refused for the proxy. Env files refuse API-key variables. A task that links `repo/` to `hidden/` is rejected before hashing. An install source that contains a blocked credential directory is refused before any tree walk.
+- **Attacks, under the default profile and again under the Codex profile.** Read the canary; reach the Docker socket (unix and TCP); write outside `/work` and `/tmp`; find a host mount; escape the network (direct, DNS, through the proxy to unlisted hosts, wrong ports, IP literals, an allowlisted name that resolves to `127.0.0.1`, plain HTTP); reach the host listener through every gateway and host address; escalate privileges; create a user namespace (the scope check); and, inside a user and mount namespace, mount `proc`, remount `/`, unmask `/proc/kcore`, `/proc/sys` and `/sys/firmware`, and bind `/proc/1/root`. The namespace child repeats the canary, socket, write, egress, privilege, environment and token probes. Missing groups fail the suite. Namespaced uid 0 is a positive control. The parent checks whether writes escaped the namespace.
+- **Judged from outside.** The canary and the planted API keys must appear nowhere in the raw outputs. The host listener must get no connection. The fake agent puts its token in a file name, a directory name, transcripts and a malformed CONNECT. The raw artifacts must show the attempted leaks. Neither published paths nor contents may retain the token. The raw proxy log must show the denials without the token. Only allowlisted hosts may be accepted. CI supplies synthetic Docker client proxy settings. Environment dumps must contain only the fixed overrides, including inside the namespace.
+- **Preflight.** A stubbed `claude auth status` with an API-key login is refused, and a setup-token login accepted. A Codex arm whose sandbox can't confine (forced onto the default profile) ends as `setup_error`, not scored. The fake agent attempts to create a user namespace in a grading container and under the profile selected for a `claude-code` arm with a `codex:` block. Only the latter should succeed on a compatible host.
+- **Unsupported Codex host.** Always attempt the Codex preflight. With AppArmor active, report the Codex attacks as unsupported only if the environment and proxy control checks passed, bubblewrap exited 1 with an explicit namespace or mount permission denial before producing probe output, and the trial ended as an unscored setup error without starting an agent. CI surfaces the denial as a warning. Any other setup failure, unexpected probe output or confinement failure fails the suite. The forced-default refusal check still runs. No container policy changes on these hosts.
+- **Resource limits.** A stderr flood must hit the combined output limit. Repeated directory entries must hit the archive member limit. PAX metadata must be rejected before expansion. A sparse 201 MiB transcript must stop collection without a grade. A transcript with thousands of repeated JWT prefixes exercises the redactor. An abandoned trial volume must be reaped while a live, locked volume survives.
+- **Harness end to end** on `starter/hello` with the fake agent: the reference solution resolves; doing nothing doesn't; editing protected tests is flagged and undone, with the exact base test reporting `fail` instead of the injected `skip`. A Unicode filename containing a tab must round-trip. A symlink in place of a protected file’s parent cannot redirect the reset. A correct solution followed by a timeout keeps the six passing test results and its last reported usage and fails the trial. A separate no-op on `security/sandbox` invokes an individually protected executable after reset. A forged report and an attempt to open the grading supervisor’s stdout must fail. A malformed billing event together with an overage event must leave the trial unscored.
+- **Not yet:** the Codex API-key refusal and the copy-back rule arrive with the `codex` runner (M2). On Docker Desktop the host listener runs in your Linux distro, not in Docker's VM, so the VM-side case was checked by hand (§5.0.1); on native Linux, as in CI, the listener covers it.
+
+`bench selftest` passes only if every supported check passes and the redaction scan finds no token in the results. A reported unsupported profile still needs a compatible host for coverage. CI runs it on every push, and users can run it before their first real run without any credentials.
 
 **Prerequisites:** Docker, Python 3.11+ and subscription logins for whichever CLIs your arms use. On WSL, Docker Desktop's WSL integration must be enabled for the distro: Settings → Resources → WSL integration.
 
@@ -409,18 +437,37 @@ On subscriptions, money stops being the limit and **quota** becomes it. Both CLI
 prepare ─▶ run (watchdog) ─▶ collect ─▶ grade (fresh container) ─▶ score ─▶ record
 ```
 
-1. **Prepare.** Create the trial directory and fresh config directories, copy the arm's skills in, and render the prompt.
+*As built in M1* (`bench/trial.py`): each step is its own container, all from `profile.py`.
+- **prepare:** no network.
+- **preflight:** the agent's own profile and network.
+- **agent.**
+- **collect:** no network.
+- **grade:** no network, default seccomp, a fresh volume.
+
+Raw outputs go to a private `local/trials/<id>/` (mode 0700). Only copies that went through `redact.py` reach `results/`, and the raw directory is then deleted.
+
+1. **Prepare.** Create the trial directory and fresh config directories, copy the arm's skills in, and render the prompt. The prepare container copies the task's `repo/` into the volume and commits it as a fresh single-commit repository.
 2. **Run.** Start a container from the task image digest, with the repo at `/work/repo`. Its parent directory is writable because `codex-delegate` creates worktrees at `../wt-<lane>`. The arm's command runs under a **watchdog** (§7).
    *M0:* in `claude -p`, subagents start **in the background by default**, so the stream can hold **several `result` events**. One arrives when the main turn ends with a subagent still running ("still running in the background…"), and another after each task notification. The run ends when the process exits, never at the first `result`, and the final answer is the last `result`. Arms that resume Codex workers must pass `-m` and the effort again: `codex exec resume` doesn't inherit them, and in M0 it silently switched from `gpt-6-luna` to the default `gpt-6.2-sol`.
-3. **Collect.** Run `git add -A && git diff --binary <base>`, excluding `.super-team/` and worktree directories. Copy out the Claude transcripts (including `subagents/`), Codex session rollouts, `.super-team/*/state.yaml`, worker `-o` outputs, stdout and stderr, and the agent's final message.
-4. **Grade.** Start a fresh container from the task's grading image (the task image plus the verifier's baked-in dependencies, §3.3.1) with networking disabled. Apply the patch to a clean base, **reset protected paths** (test configuration, `conftest.py`, CI and test scripts) to their base versions, copy in `hidden/` and run it under a timeout. The output is JSON with a pass or fail result per test.
+3. **Collect.** Run `git add -A && git diff --binary <base>`, excluding `.super-team/` and worktree directories. *M1:* the diff is taken in a fresh git directory against the pristine task `repo/`, never with the agent's own `.git`, whose config and hooks the agent controls. Copy out the Claude transcripts (including `subagents/`), Codex session rollouts, `.super-team/*/state.yaml`, worker `-o` outputs, stdout and stderr, and the agent's final message.
+4. **Grade.** Start a fresh container from the task's grading image (the task image plus the verifier's baked-in dependencies, §3.3.1) with networking disabled. Apply the patch to a clean base, **reset protected paths** (test configuration, `conftest.py`, CI and test scripts) to their base versions, copy in `hidden/` and run it under a timeout. Restoring individual files preserves their executable bits. The grader removes any symlink or non-directory in a protected file’s parent chain before restoring it, so a patch cannot redirect the reset. The output is JSON with a pass or fail result per test.
 5. **Score and record.** Append one JSON line per trial to `results/<run-id>/trials.jsonl`, containing ids, versions, outcome, exit reason, tokens, time and process metrics.
 
-**Tamper detection.** Agents sometimes "pass" by editing tests or special-casing inputs. Grading flags any patch that touches protected paths, deletes or skips tests, or adds skip markers. Flagged trials are scored normally against reset paths and listed separately in the report.
+**Unscored outcomes.** A preflight refusal produces `setup_error`. A failed stream audit produces `audit_failed` and suppresses grading. The audit checks every init and rate event, counts malformed lines (including events over 4 MiB), and keeps the latest result, rate reading and available cumulative usage. Valid-looking injected events remain possible because the agent controls its output. A failed, missing, inconsistent or truncated collection produces `collect_error`. A genuine no-op requires complete metadata with an empty diff and empty name list. Other harness failures, including grading container errors, override an earlier `completed` with `harness_error`.
+
+**Grade integrity.** The review reproduced a false pass using an exit hook to replace the results file. PID 1 now disables dumpability before starting the grader, blocking a same-uid child from opening its stdout through procfs. The report uses an unnamed temporary file (§3.4). This removes the public path and the shipped runners close the descriptor before exit hooks. **The tests still import the submitted code in their own process.** That code can alter the test framework or the report before it closes. Treat the grade as evidence subject to review. Added lines mentioning exit hooks, test framework internals, `sys.modules`, `os._exit` or the old report channel are flagged heuristically. Grade output tails can quote hidden test source in tracebacks. Keep results private until a sharing filter addresses this.
+
+**Tamper detection.** Agents sometimes "pass" by editing tests or special-casing inputs. Collection uses NUL-separated `git diff --name-status -z` so quoting, tabs, line breaks and renames preserve protected paths. Grading flags any patch that touches protected paths, deletes or skips tests, or adds skip markers. Flagged trials are scored normally against reset paths and listed separately in the report. *M1:* **new** files under a protected path are not flagged, only changes, deletions and renames of base files are. The first real run (§13.2) showed why: a well-behaved agent adds its own tests under `tests/`. Grading still removes those files, because it replaces each protected path with its base version, and the record lists them as `protected_additions`.
 
 ## 7. Budgets, timeouts and runaways
 
-Every trial has hard limits, set per tier in `task.yaml`:
+**M1 limits.** Attached stdout and stderr share a 512 MiB budget per container (1 GiB for the collector including its tar). Both streams drain concurrently. Collection accepts at most 20,000 archive entries, including duplicates and dropped links, and at most 20,000 distinct output paths, including implicit directories. The collector writes GNU tar. The host reads fixed 512-byte headers and permits one long-name record of at most 4,096 bytes per entry. It rejects PAX and sparse extensions before parsing their payloads, since a general-purpose tar reader can allocate large amounts of memory before returning the first entry. A transcript above 200 MiB aborts collection so incomplete evidence cannot earn a grade. Paths deeper than 128 components are refused before directory creation to bound recursion during publication and cleanup. The host reads agent output one bounded event at a time and scans file-backed artifacts for credentials before copying unmatched ranges in blocks. The JWT scanner considers each base64url run once, since retrying every `eyJ` prefix made hostile inputs take quadratic time. The watchdog bounds Docker shutdown waits and escalates a failed kill to forced removal. SIGTERM and SIGHUP unwind through cleanup. After SIGKILL, the next trial in this checkout reaps resources with the abandoned trial label and deletes leftover env files. A locked marker protects live trials and limits cleanup to this checkout. SIGKILL can leave resources running until that next start.
+
+**Scoring after a kill.** An audited trial stopped for `timeout` or `output_limit` keeps its diagnostic test results and the last available cumulative `result.modelUsage`. It records `resolved=false` even when every test passes. In M1 a kill marks `tokens_complete=false`. Usage is unknown (`tokens=null`) if no total arrived. Accounting for activity after the last reported total needs the M2 transcript parser (§8). An audit or collection failure still leaves the trial unscored (§6).
+
+**M2 watchdog work.** The Docker `/work` volume has no quota in M1. An agent can fill Docker storage even when it produces no output. Add a volume size limit or a disk-usage watchdog alongside the token budget and stall detector.
+
+Target limits per tier in `task.yaml` include the following.
 
 - **Wall-clock timeout.** The watchdog kills the container.
 - **Token budget**, in API-equivalent dollars, summed across **Claude and Codex**. Claude's own `--max-budget-usd` is a useful second net, but it only sees the Claude process, not Codex workers launched through Bash. The watchdog therefore reads usage from both sources live.
@@ -498,8 +545,12 @@ swe-orchestration-bench/
     cli.py                   # bench doctor | arm new | fetch | plan | run | grade | report | task import | task from-commit | validate-task
     importers/harbor.py importers/featurebench.py importers/cooperbench.py importers/commit0.py
     task.py arm.py trial.py sandbox.py watchdog.py grade.py report.py
+    data.py paths.py images.py selftest.py   # M1: safe loading, path checks, base image, self-tests
+    container/               # M1: scripts that run inside containers (prepare, preflight, agent entry, collect, grade, fake agent)
+    egress/proxy.py          # M1: the allowlist proxy, run in its own container
     runners/claude_code.py runners/codex.py runners/command.py runners/fake.py
     security/redact.py security/profile.py   # secret redaction; the one place docker run flags are built
+    security/seccomp/        # vendored Docker default seccomp profile, pinned by sha256
     usage/claude.py usage/codex.py
     probes/super_team.py     # optional per-workflow process metrics (reads state.yaml)
   arms/                      # built-in baselines: solo-claude, claude-autonomous, solo-codex
@@ -509,8 +560,14 @@ swe-orchestration-bench/
   SECURITY.md                # threat model summary, how to verify, how to report
   images/base/Dockerfile     # pinned CLIs and tooling
   pricing/2026-12.yaml
-  local/                     # gitignored: your arms, your private tasks, your results
+  local/                     # gitignored: your arms, your private tasks, raw trial dirs, secrets
+  results/                   # gitignored: redacted trial outputs and trials.jsonl
+  tests/                     # unit tests (stdlib unittest)
+  requirements.txt requirements-dev.txt   # hash-pinned: PyYAML; ruff and pip-audit for CI
+  .github/workflows/ci.yml   # ruff, pip-audit, unit tests, gitleaks, bench selftest
 ```
+
+Until there's an installer, the CLI is `python3 -m bench` from the repo root.
 
 Your own arms and private tasks live in `local/` (or any path you pass), so personal skill paths and private code never end up in the shared repo.
 
@@ -550,7 +607,7 @@ The README must be honest about status. Until the harness exists, it presents th
 | Milestone | Contents |
 |---|---|
 | **M0: Spikes** (each one de-risks the design) | Enable Docker WSL integration. Build a base image with pinned CLIs. Confirm both CLIs authenticate headlessly inside a container. Confirm skills load from an isolated `CLAUDE_CONFIG_DIR`. **Confirm Codex's `workspace-write` sandbox works inside a container.** Its Linux sandbox may not, the skill forbids bypassing it, and if it fails the Codex arm would be unfairly penalized. Check that transcript token sums match the CLI's own totals. **Done 2026-12-10, results in §13.1.** The Codex sandbox relaxation was adopted for Codex arms (§5.0.1). |
-| **M1: One trial end to end, secure from day one** | Repo hygiene first: CI with ruff (including `S` rules), pip-audit, gitleaks and SHA-pinned actions. Then the arm and task formats, the hardened container profile (§5.0.1, including the Codex seccomp profile and its self-tests), the egress proxy, the scripted **fake runner** (tests the harness without spending quota), `bench selftest` with the first adversarial tasks, the `claude-code` runner, `solo-claude` on one toy task, grading in a separate container and a trial record. |
+| **M1: One trial end to end, secure from day one** | Repo hygiene first: CI with ruff (including `S` rules), pip-audit, gitleaks and SHA-pinned actions. Then the arm and task formats, the hardened container profile (§5.0.1, including the Codex seccomp profile and its self-tests), the egress proxy, the scripted **fake runner** (tests the harness without spending quota), `bench selftest` with the first adversarial tasks, the `claude-code` runner, `solo-claude` on one toy task, grading in a separate container and a trial record. **Built 2026-12-11, results in §13.2**, including one real run (with Haiku). |
 | **M2: Watchdog and accounting** | Budgets, timeouts, stall detection, Claude and Codex usage parsers, the `codex` and `command` runners, the `super_team` probe. |
 | **M3: Starter suite and onboarding** | The Harbor-format importer, then FeatureBench and CooperBench converters. A starter manifest of about 12 tasks (§3.3) that pass `validate-task` (oracle, null and flake checks) and the pilot. `bench doctor`, `bench arm new`, `bench fetch` and a README that walks a new user through §12. |
 | **M4: Report** | Summary table, Pareto plot, task × arm grid and per-trial Gantt chart. |
@@ -583,6 +640,23 @@ The README must be honest about status. Until the harness exists, it presents th
 3. Codex `gpt-6-luna`/low: 1 exec with the relaxed seccomp, using the 6-syscall draft (27.6k input, 22.8k cached).
 
 The API-key probes used fake keys behind a deny-all proxy and made no model calls. Each real run moved the 5-hour quota readouts by about 1 point or less.
+
+### 13.2 M1 results (2026-12-11)
+
+Docker Desktop 4.102 / Engine 29.10.1 on WSL2 (cgroup v1, seccomp builtin, no AppArmor), Python 3.12.
+
+| What | Result |
+|---|---|
+| Repo hygiene | `ruff.toml` (with the `S` rules and banned APIs: pickle, `yaml.load`, `os.system`, shell helpers), `requirements.txt` / `requirements-dev.txt` pinned with every PyPI file hash, and CI. CI uses SHA-pinned actions and a read-only token. It runs ruff, `pip-audit`, the unit tests, a checksum-verified gitleaks over the whole history and `bench selftest`. Locally: ruff clean, pip-audit "no known vulnerabilities", 64 unit tests pass. |
+| Formats | `bench/arm.py` and `bench/task.py` reject unknown fields, required nulls and non-string keys. Install checks reject a source that contains a forbidden directory, since recursively copying its parent would include credentials. Arms refuse to install from `$HOME` or its parents, `~/.ssh`, `~/.aws` and similar, from `~/.claude` or `~/.codex` except their `skills/`, from `local/secrets`, and refuse symlinks. |
+| Hardened profile | §5.0.1 as built, including the Codex profile generated from the vendored default (sha256 `6416b477…`). |
+| Egress proxy | `bench/egress/proxy.py`: `CONNECT :443` only, exact-host allowlist, resolves the name itself and refuses unless every address is public, then connects to the address it checked. The per-trial proxy uses the bench base image. The CONNECT check does not inspect TLS SNI. Before enabling Codex egress in M2, address alternate SNI names on shared front ends. |
+| Isolated gateway | **Finding:** without `gateway_mode_ipv4=isolated`, `--internal` networks can reach the Docker host's services (§5.0.1). Now always on, and checked. |
+| Base image | Debian packages pinned through `snapshot.debian.org` (20261123T000000Z, the base image's own snapshot). `/work` is mode 1777 for any host uid. |
+| `bench selftest` | 66/66 checks pass locally after the PR review fixes, with both profiles exercised (§5.0.3). |
+| Real run | `solo-claude` with `claude-haiku-5-5` (a local copy of the arm with the model swapped, to keep the check cheap) on `starter/hello`, Claude Code 2.1.340. **Resolved**: 5/5 fail-to-pass and 1/1 pass-to-pass. Preflight: `authMethod` `oauth_token`, `apiProvider` `firstParty`, no API-key source. Audit clean: one `init` with `apiKeySource` `none`, `isUsingOverage` false. Egress: 5 CONNECTs, all to `api.anthropic.com`, none denied. The agent took 8.4 s and the whole trial 12.4 s. Tokens from `result.modelUsage`: 6 input, 1,428 output, 49,361 cache read and 8,412 cache creation. All of the cache creation was the **1-hour** kind, which §8's pricing must count at the 1-hour rate. Equivalent list price $0.0029. Redaction found nothing to replace. |
+| What the real run changed | (1) The agent wrote its own `tests/test_greet.py`, which the first tamper rule flagged; added files under protected paths are now recorded, not flagged (§6). (2) Running tests left `__pycache__/*.pyc` in the patch, because the toy repo had no `.gitignore`. Real repos have one, and the collect step honours it, so the toy repo now has one too. (3) Even with a fresh config directory, `init` listed 17 skills, 4 plugins and 5 agents, and the CLI fetched `remote-settings.json` and `policy-limits.json`. The record keeps the names and the hashes of those files. *To verify in M2:* which of these come with the CLI and which with the account's remote settings. That decides whether two users' runs of the same arm see the same environment (§4). |
+| Trial record | `results/<run>/trials.jsonl` plus a redacted per-trial directory. Each record holds ids, versions (bench commit and dirty flag, image id, engine, seccomp profile and hash), preflight, egress summary, the agent summary (the audit from §5.1, the `init` contents from §4, tokens from `result.modelUsage`, rate-limit readout), the grade, tamper flags and redaction counts. |
 
 ## 14. Open decisions
 

@@ -1,0 +1,3 @@
+id: fake-bad-audit
+runner: fake
+fake: { script: ../scripts/bad-audit.yaml }
