@@ -27,7 +27,6 @@ def add_login(spec: RunnerSpec, master: Path | None = None) -> None:
     master = master or codex_auth.MASTER
     raw, doc = codex_auth.load_master(master)
     spec.codex_files = {"auth.json": raw, "config.toml": codex_auth.CONFIG_TOML.encode()}
-    spec.codex_master = master
     spec.secrets += codex_auth.secrets(doc)
     spec.allowlist += [h for h in ALLOWLIST if h not in spec.allowlist]
     for check in ("codex", "codex-sandbox"):

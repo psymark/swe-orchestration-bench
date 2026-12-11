@@ -1,23 +1,28 @@
-"""The dedicated Codex bench login (DESIGN §5.1): what a trial gets, and when its refresh is kept.
+"""The dedicated Codex bench login (DESIGN §5.1): what a trial gets, and why nothing comes back.
 
 The master login lives in `local/secrets/codex-home/auth.json`, made once with
 `codex login --device-auth`. Each trial gets a copy plus a `config.toml` that forces ChatGPT
-login. Codex may refresh the copy during a trial. The refreshed file is agent-writable (an
-orchestrator's Bash isn't inside Codex's sandbox), so it replaces the master only if it parses
-against a strict schema, has exactly the master's shape, belongs to the same account, says
-ChatGPT with no API key, and was refreshed later than the master. Anything else is discarded
-and the next trial starts again from the master.
+login. Nothing a trial writes ever replaces the master:
+- Codex refreshes its login at `auth.openai.com`, which the trial's allowlist (`chatgpt.com`
+  only) blocks, so a genuine refresh can't happen inside a trial (checked in Codex 0.174.0);
+- the trial's copy is agent-writable, and an independent review showed that a schema, account
+  and timestamp check can't tell a forged "refresh" from a real one.
+So the bench only learns whether the trial changed or deleted its copy, and refuses to start a
+Codex trial whose access token would expire before the trial could end. Renew the login with
+`codex login --device-auth` when it does.
 
-Never print these files: only key names, lengths and decisions leave this module.
+Never print these files: only key names, times and decisions leave this module.
 """
 
 from __future__ import annotations
 
-import fcntl
+import base64
+import hashlib
 import json
 import os
 import re
 import stat
+import time
 from pathlib import Path
 
 from bench.errors import BenchError
@@ -26,7 +31,9 @@ from bench.paths import REPO_ROOT
 MASTER = REPO_ROOT / "local" / "secrets" / "codex-home" / "auth.json"
 MAX_AUTH = 64 << 10
 TOKEN_KEYS = ("id_token", "access_token", "refresh_token")
-TIME_RE = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]00:00)")
+TIME_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z")
+JWT_RE = re.compile(r"[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+")
+EXPIRY_MARGIN_S = 15 * 60
 CONFIG_TOML = (
     "# Written by the bench for each trial (DESIGN §5.1). Codex refuses every API-key route.\n"
     'forced_login_method = "chatgpt"\n'
@@ -35,18 +42,36 @@ CONFIG_TOML = (
 )
 
 
-def _shape(value: object) -> object:
-    if isinstance(value, dict):
-        return {k: _shape(v) for k, v in sorted(value.items())}
-    return type(value).__name__
+def _no_duplicates(pairs: list[tuple[str, object]]) -> dict:
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(pairs)
 
 
-def refreshed_at(doc: dict) -> tuple[str, int] | None:
-    """`last_refresh` as a sortable (seconds, nanoseconds) pair, UTC only."""
-    m = TIME_RE.fullmatch(doc.get("last_refresh") or "")
+def parse(raw: bytes) -> object:
+    """Strict JSON, as Codex reads it: UTF-8 only and no duplicate keys."""
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
+
+
+def jwt_claims(token: object) -> dict | None:
+    m = JWT_RE.fullmatch(token) if isinstance(token, str) and len(token) <= 16384 else None
     if not m:
         return None
-    return m.group(1), int((m.group(2) or "0").ljust(9, "0"))
+    body = m.group(1) + "=" * (-len(m.group(1)) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(body))
+    except (ValueError, RecursionError):
+        return None
+    return claims if isinstance(claims, dict) else None
+
+
+def access_expiry(doc: dict) -> int | None:
+    """When the access token stops working (its `exp` claim), in Unix seconds."""
+    tokens = doc.get("tokens")
+    claims = jwt_claims(tokens.get("access_token")) if isinstance(tokens, dict) else None
+    exp = (claims or {}).get("exp")
+    return exp if type(exp) is int and exp > 0 else None
 
 
 def problems(doc: object) -> list[str]:
@@ -66,7 +91,10 @@ def problems(doc: object) -> list[str]:
             v = tokens.get(k)
             if not isinstance(v, str) or not v or len(v) > 16384 or any(c.isspace() for c in v):
                 out.append(f"tokens.{k} missing or malformed")
-    if refreshed_at(doc) is None:
+        if access_expiry(doc) is None:
+            out.append("tokens.access_token has no expiry")
+    refreshed = doc.get("last_refresh")
+    if not isinstance(refreshed, str) or not TIME_RE.fullmatch(refreshed):
         out.append("last_refresh missing or malformed")
     return out
 
@@ -87,68 +115,43 @@ def _read(path: Path) -> bytes:
 
 
 def load_master(path: Path = MASTER) -> tuple[bytes, dict]:
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         raise BenchError(
             f"no Codex bench login at {path}: run `CODEX_HOME={path.parent} codex login "
             "--device-auth` once (a dedicated login, not your daily ~/.codex)"
         )
     raw = _read(path)
     try:
-        doc = json.loads(raw)
-    except ValueError:
-        raise BenchError(f"{path} is not JSON") from None
+        doc = parse(raw)
+    except (ValueError, RecursionError):
+        raise BenchError(f"{path} is not strict UTF-8 JSON") from None
     bad = problems(doc)
     if bad:
         raise BenchError(f"{path} is not a ChatGPT login the bench accepts: {'; '.join(bad)}")
     return raw, doc
 
 
+def expiry_problem(doc: dict, seconds: float, now: float | None = None) -> str | None:
+    """Why this login can't last a trial of `seconds`, or None. A trial can't refresh it."""
+    exp = access_expiry(doc)
+    now = time.time() if now is None else now
+    if exp is None or exp < now + seconds + EXPIRY_MARGIN_S:
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(exp or 0))
+        return (
+            f"the Codex bench login's access token expires at {when}, before this trial could "
+            "end, and a trial can't refresh it (DESIGN §5.1). Renew it with "
+            "`CODEX_HOME=local/secrets/codex-home codex login --device-auth`"
+        )
+    return None
+
+
 def secrets(doc: dict) -> list[str]:
-    """Token values to redact from every artifact."""
+    """The master's token values, to redact from every artifact."""
     tokens = doc.get("tokens") if isinstance(doc, dict) else None
     if not isinstance(tokens, dict):
         return []
     return [v for k in TOKEN_KEYS if isinstance(v := tokens.get(k), str) and len(v) >= 8]
 
 
-def copy_back(candidate: bytes | None, master: Path = MASTER) -> dict:
-    """Keep a trial's refreshed login only if it passes every rule. Never raises on bad input."""
-    if candidate is None:
-        return {"action": "kept", "reason": "auth.json missing after the trial"}
-    if len(candidate) > MAX_AUTH:
-        return {"action": "kept", "reason": "auth.json too large"}
-    try:
-        doc = json.loads(candidate)
-    except (ValueError, RecursionError):
-        return {"action": "kept", "reason": "auth.json is not JSON"}
-    bad = problems(doc)
-    if bad:
-        return {"action": "kept", "reason": "; ".join(bad)}
-    lock_path = master.parent / ".bench-copy-back.lock"
-    fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "wb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)  # concurrent bench runs compare against the latest
-        try:
-            raw, current = load_master(master)
-        except BenchError as e:
-            return {"action": "kept", "reason": f"master unreadable: {e}"}
-        if candidate == raw:
-            return {"action": "kept", "reason": "unchanged"}
-        if _shape(doc) != _shape(current):
-            return {"action": "kept", "reason": "keys differ from the master"}
-        if doc["tokens"]["account_id"] != current["tokens"]["account_id"]:
-            return {"action": "kept", "reason": "a different account"}
-        if refreshed_at(doc) <= refreshed_at(current):
-            return {"action": "kept", "reason": "not refreshed later than the master"}
-        tmp = master.parent / f".auth.json.{os.getpid()}.tmp"
-        tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            with os.fdopen(tfd, "wb") as f:
-                f.write(candidate)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, master)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
-        return {"action": "replaced", "reason": "refreshed by the trial"}
+def digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()

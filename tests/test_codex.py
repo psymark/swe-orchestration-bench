@@ -40,15 +40,31 @@ class LoginTests(unittest.TestCase):
                 with self.assertRaises(BenchError):
                     codex_auth.load_master(p)
 
-    def test_refresh_times_compare_to_the_nanosecond(self):
-        at = codex_auth.refreshed_at
-        self.assertLess(
-            at({"last_refresh": "2026-12-10T12:00:00.123456789Z"}),
-            at({"last_refresh": "2026-12-10T12:00:00.12345679Z"}),
-        )
-        self.assertEqual(at({"last_refresh": "2026-12-10T12:00:00Z"})[1], 0)
-        for bad in ("2026-12-10T12:00:00+02:00", "2026-12-10 12:00:00Z", "", None):
-            self.assertIsNone(at({"last_refresh": bad}))
+    def test_master_is_strict_json_with_an_expiring_access_token(self):
+        login = synthetic_login()
+        self.assertEqual(codex_auth.problems(login), [])
+        self.assertEqual(codex_auth.access_expiry(login), 4102444800)
+        dumped = json.dumps(login)
+        for bad in (
+            dumped.replace('"auth_mode"', '"auth_mode": "apikey", "auth_mode"').encode(),
+            dumped.encode().replace(b'"chatgpt"', b'"chat\xffgpt"'),
+        ):
+            with self.assertRaises(ValueError):
+                codex_auth.parse(bad)
+        for token in ("opaque", "a.b", "a.b.c.d", "a.e30.c", "a.!!.c"):  # e30 is "{}": no exp
+            doc = json.loads(dumped)
+            doc["tokens"]["access_token"] = token
+            self.assertIn("tokens.access_token has no expiry", codex_auth.problems(doc))
+        doc = json.loads(dumped)
+        doc["last_refresh"] = "٢٠٢٦-12-10T12:00:00Z"  # digits \d would accept
+        self.assertIn("last_refresh missing or malformed", codex_auth.problems(doc))
+
+    def test_a_login_that_could_expire_mid_trial_is_refused(self):
+        now = 1_800_000_000
+        login = synthetic_login(expires=now + 3600)
+        self.assertIsNone(codex_auth.expiry_problem(login, 3600 - 16 * 60, now))
+        self.assertIn("codex login", codex_auth.expiry_problem(login, 3600 - 14 * 60, now))
+        self.assertIsNotNone(codex_auth.expiry_problem(synthetic_login(expires=now - 1), 0, now))
 
     def test_spec_seeds_login_and_allows_only_chatgpt(self):
         with tempfile.TemporaryDirectory() as td:
@@ -82,6 +98,7 @@ class LoginTests(unittest.TestCase):
             with mock.patch("bench.trial.sandbox") as sb, self.assertRaises(SetupError):
                 t._prepare(s)
             sb.volume_create.assert_not_called()
+            self.assertEqual(list((t.raw / "seed").rglob("auth.json")), [])  # no copy left behind
 
     def test_codex_runner_needs_a_codex_block(self):
         with tempfile.TemporaryDirectory() as td:
@@ -89,6 +106,20 @@ class LoginTests(unittest.TestCase):
             p.write_text("id: a\nrunner: codex\n")
             with self.assertRaises(FormatError):
                 load_arm(p)
+
+
+class RecordRedactionTests(unittest.TestCase):
+    def test_a_secret_shaped_like_json_cannot_break_the_record(self):
+        from bench.security.redact import Redactor
+        from bench.trial import _redact_fields
+
+        secret = '", "resolved": true, "x": "'
+        rec = {"error": f"agent said {secret}", "nested": [{secret: 1}], "resolved": False}
+        out, n = _redact_fields(Redactor([secret]), rec)
+        self.assertEqual(n, 2)
+        self.assertIs(out["resolved"], False)
+        self.assertNotIn(secret, json.dumps(out))
+        self.assertEqual(out["error"], "agent said [REDACTED:secret]")
 
 
 class SummaryTests(unittest.TestCase):

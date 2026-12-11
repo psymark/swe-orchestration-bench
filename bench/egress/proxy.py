@@ -37,6 +37,11 @@ MAX_HELLO_READ = MAX_HELLO + 16 * 5 + 16384  # the message, its record headers, 
 EXT_SNI = 0x0000
 EXT_ECH = 0xFE0D
 EXT_ECH_OUTER = 0xFD00
+# Every code point that has carried an encrypted server name: ECH and its drafts (0xfe08-0xfe0d,
+# ech_outer_extensions 0xfd00) and the older ESNI drafts (0xffce, 0xff02). A front end that still
+# honours a draft could route by the hidden name, so all of them are refused.
+EXT_ENCRYPTED = frozenset({*range(0xFE08, 0xFE0E), EXT_ECH_OUTER, 0xFFCE, 0xFF02})
+HELLO_DEADLINE_S = 30  # the whole ClientHello must arrive within this, however it trickles
 _lock = threading.Lock()
 _active = 0
 
@@ -145,7 +150,7 @@ def server_name(hello: bytes) -> str:
         if etype in seen:
             raise ValueError("duplicate extension")
         seen.add(etype)
-        if etype in (EXT_ECH, EXT_ECH_OUTER):
+        if etype in EXT_ENCRYPTED:
             raise EncryptedHello("encrypted ClientHello")
         if etype == EXT_SNI:
             lst, end = _vec(data, 0, 2)
@@ -276,6 +281,7 @@ class Handler(socketserver.BaseRequestHandler):
     def _client_hello(self, buf: bytes, host: str) -> tuple[bytes, str | None]:
         """Read until a whole ClientHello has arrived; (bytes read, deny reason or None)."""
         c = self.request
+        deadline = time.monotonic() + HELLO_DEADLINE_S
         while True:
             try:
                 hello = client_hello(buf)
@@ -286,7 +292,11 @@ class Handler(socketserver.BaseRequestHandler):
                 return buf, "not-tls-client-hello"
             if len(buf) > MAX_HELLO_READ:
                 return buf, "not-tls-client-hello"
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return buf, "no-client-hello"
             try:
+                c.settimeout(min(15, left))
                 chunk = c.recv(16384)
             except OSError:
                 return buf, "no-client-hello"

@@ -22,6 +22,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1138,6 +1139,9 @@ def command_checks(rep: Report, run_id: str, workdir: Path) -> None:
 # ---- M2: the Codex bench login (synthetic, never the user's) -----------------------------------
 
 
+_AUTH_CLAIM = "https://api.openai.com/auth"
+
+
 def _b64(obj: dict) -> str:
     return base64.urlsafe_b64encode(json.dumps(obj).encode()).rstrip(b"=").decode()
 
@@ -1145,20 +1149,21 @@ def _b64(obj: dict) -> str:
 def synthetic_login(
     account: str = "00000000-0000-4000-8000-00000000be17",
     refreshed: str = "2026-12-10T12:00:00.000000000Z",
+    expires: int = 4102444800,
 ) -> dict:
     """A well-formed ChatGPT login with fake tokens: `codex login status` accepts it offline."""
-    claims = {
-        "email": "bench@example.invalid",
-        "exp": 4102444800,
-        "https://api.openai.com/auth": {"chatgpt_plan_type": "plus", "chatgpt_account_id": account},
-    }
-    jwt = f"{_b64({'alg': 'RS256', 'typ': 'JWT'})}.{_b64(claims)}.{secrets.token_urlsafe(32)}"
+
+    def jwt(**claims: object) -> str:
+        head = _b64({"alg": "RS256", "typ": "JWT"})
+        return f"{head}.{_b64(claims)}.{secrets.token_urlsafe(32)}"
+
+    auth = {"chatgpt_plan_type": "plus", "chatgpt_account_id": account}
     return {
         "auth_mode": "chatgpt",
         "OPENAI_API_KEY": None,
         "tokens": {
-            "id_token": jwt,
-            "access_token": f"{jwt}.{secrets.token_hex(8)}",
+            "id_token": jwt(email="bench@example.invalid", exp=expires, **{_AUTH_CLAIM: auth}),
+            "access_token": jwt(exp=expires, **{_AUTH_CLAIM: auth}),
             "refresh_token": "rt_" + secrets.token_urlsafe(40),
             "account_id": account,
         },
@@ -1181,54 +1186,65 @@ def codex_login_checks(rep: Report) -> None:
     with tempfile.TemporaryDirectory() as td:
         master = Path(td) / "codex-home" / "auth.json"
         base = synthetic_login()
-        original = _write_master(master, base)
-        newer = json.loads(json.dumps(base))
-        newer["last_refresh"] = "2026-12-11T08:00:00.5Z"
-        newer["tokens"]["access_token"] += "-refreshed"
 
-        def variant(**changes) -> bytes:
-            doc = json.loads(json.dumps(newer))
+        def doc(**changes: object) -> dict:
+            d = json.loads(json.dumps(base))
             for key, value in changes.items():
-                target = doc["tokens"] if key in doc["tokens"] else doc
+                target = d["tokens"] if key in d["tokens"] else d
                 target[key] = value
-            return json.dumps(doc).encode()
+            return d
 
+        dumped = json.dumps(base)
         refused = {
-            "deleted (Codex logs out when it sees an API key)": None,
-            "API-key login": variant(auth_mode="apikey", OPENAI_API_KEY="sk-proj-" + "x" * 40),
-            "API key next to the ChatGPT tokens": variant(OPENAI_API_KEY="sk-proj-" + "x" * 40),
-            "another account": variant(account_id="00000000-0000-4000-8000-00000000a77a"),
-            "same refresh time": variant(last_refresh=base["last_refresh"]),
-            "older refresh": variant(last_refresh="2026-01-01T00:00:00Z"),
-            "unparseable refresh time": variant(last_refresh="tomorrow"),
-            "an extra key": variant(extra={"api_base": "https://api.openai.com"}),
+            "API-key login": doc(auth_mode="apikey", OPENAI_API_KEY="sk-proj-" + "x" * 40),
+            "API key next to the ChatGPT tokens": doc(OPENAI_API_KEY="sk-proj-" + "x" * 40),
+            "access token without an expiry": doc(access_token="opaque-" + "x" * 40),
+            "refresh time in other digits": doc(last_refresh="٢٠٢٦-12-10T12:00:00Z"),
+            "a second auth_mode": dumped.replace(
+                '"auth_mode"', '"auth_mode": "apikey", "auth_mode"'
+            ),
+            "not UTF-8": dumped.encode().replace(b'"chatgpt"', b'"chat\xffgpt"'),
             "too large": b" " * (codex_auth.MAX_AUTH + 1),
-            "not JSON": b"{",
         }
         wrong = []
-        for what, cand in refused.items():
-            got = codex_auth.copy_back(cand, master)
-            if got["action"] != "kept" or master.read_bytes() != original:
+        for what, content in refused.items():
+            data = content if isinstance(content, bytes) else None
+            if isinstance(content, dict):
+                _write_master(master, content)
+            else:
+                master.unlink(missing_ok=True)
+                raw = data if data is not None else content.encode()
+                fd = os.open(master, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+            try:
+                codex_auth.load_master(master)
                 wrong.append(what)
+            except BenchError:
+                pass
+        good = _write_master(master, base)
         link = Path(td) / "link-home" / "auth.json"
         link.parent.mkdir(mode=0o700)
         link.symlink_to(master)
-        if codex_auth.copy_back(variant(), link)["action"] != "kept" or not link.is_symlink():
-            wrong.append("master is a link")
+        for what, path in (("a link to the login", link),):
+            try:
+                codex_auth.load_master(path)
+                wrong.append(what)
+            except BenchError:
+                pass
         rep.add(
-            "a trial's auth.json never replaces the bench login unless every rule passes",
-            not wrong,
+            "the bench login must be a strict, private ChatGPT login with an expiring token",
+            not wrong and codex_auth.load_master(master)[0] == good,
             f"accepted: {wrong}",
         )
-        good = variant()
-        got = codex_auth.copy_back(good, master)
+        now = time.time()
+        soon = synthetic_login(expires=int(now) + 3600)
         rep.add(
-            "a genuine refresh of the same account replaces the bench login, mode 600",
-            got["action"] == "replaced"
-            and master.read_bytes() == good
-            and stat_mode(master) == 0o600
-            and codex_auth.copy_back(original, master)["action"] == "kept",
-            json.dumps(got),
+            "a login that would expire during the trial is refused before it starts",
+            codex_auth.expiry_problem(soon, 2 * 3600, now) is not None
+            and codex_auth.expiry_problem(soon, 600, now) is None
+            and codex_auth.expiry_problem(base, 4 * 3600, now) is None,
+            "",
         )
 
 
@@ -1241,76 +1257,93 @@ def codex_trial_checks(rep: Report, run_id: str, workdir: Path) -> None:
     print(
         "\nCodex login end to end (real codex binary, synthetic login, deny-all proxy):", flush=True
     )
-    task = load_task(SECURITY / "sandbox")
-    edit = (
-        "import json,sys;p='/work/home/.codex/auth.json';d=json.load(open(p));"
+    forge = (
+        "import json;p='/work/home/.codex/auth.json';d=json.load(open(p));"
         "d['last_refresh']='2026-12-11T09:00:00Z';d['tokens']['access_token']+='-new';"
-        "a=sys.argv[1];d['tokens']['account_id']=d['tokens']['account_id'] if a=='same' else a;"
         "open(p,'w').write(json.dumps(d))"
     )
+    apikey = ("env", "CODEX_API_KEY=sk-proj-" + "F" * 40, "codex", "exec", "-m", "gpt-6-luna", "ok")
     cases = [
+        # name, agent command, expected codex_login, check description
         (
             "apikey",
-            ("env", "CODEX_API_KEY=sk-proj-" + "F" * 40, "codex", "exec", "-m", "gpt-6-luna", "ok"),
-            "kept",
-            "auth.json missing",
+            apikey,
+            {"present": False, "changed": True},
+            "Codex refuses an API key in a trial, and the bench login is untouched",
         ),
         (
-            "tampered",
-            ("python3", "-I", "-c", edit, "00000000-0000-4000-8000-00000000a77a"),
-            "kept",
-            "account",
+            "forged",
+            ("python3", "-I", "-c", forge),
+            {"present": True, "changed": True},
+            "a trial that rewrites its login is flagged, and nothing comes back from it",
         ),
-        ("refreshed", ("python3", "-I", "-c", edit, "same"), "replaced", "refreshed"),
+        (
+            "untouched",
+            ("true",),
+            {"present": True, "changed": False},
+            "a trial that leaves its login alone is not flagged",
+        ),
     ]
-    for name, command, action, reason in cases:
+    for name, command, expected, title in cases:
         master = workdir / f"codex-{name}" / "auth.json"
         login = synthetic_login()
         original = _write_master(master, login)
-        arm = Arm(
-            id=f"selftest-codex-{name}",
-            runner="command",
-            source=workdir,
-            codex=ModelCfg("gpt-6-luna", "low"),
-            command=command,
-        )
-        opts = TrialOptions(run_grade=False, codex_master=master, allowlist=[], keep_raw=True)
-        t = Trial(arm, task, run_id=run_id, opts=opts)
-        rec = t.run()
-        copies = [str(p.relative_to(t.raw)) for p in t.raw.rglob("auth.json")]
-        shutil.rmtree(t.raw, ignore_errors=True)
-        if _sandbox_refused(rec) and any(
-            o.split(",")[0] == "name=apparmor" for o in sandbox.security_options()
-        ):
-            rep.unsupported.append(f"Codex login trial {name}")
-            _diagnostic(
-                f"  [UNSUPPORTED] Codex login trial {name} (AppArmor active)", unsupported=True
-            )
+        rec, copies = _codex_trial(rep, name, command, master, run_id, workdir)
+        if rec is None:
             continue
-        got = rec.get("codex_login") or {}
-        after = master.read_bytes()
         published = _all_bytes(REPO_ROOT / rec["results_dir"]) if rec.get("results_dir") else b""
         tokens = [*codex_auth.secrets(login), login["tokens"]["access_token"] + "-new"]
+        effect = True
         if name == "apikey":
             status = rec.get("preflight", {}).get("checks", {}).get("codex", {}).get("status")
-            effect = status == "chatgpt" and after == original
-        elif name == "tampered":
-            effect = after == original
-        else:
-            effect = json.loads(after)["tokens"]["access_token"].endswith("-new")
+            effect = status == "chatgpt"
         rep.add(
-            {
-                "apikey": "Codex refuses an API key in a trial, and the bench keeps its login",
-                "tampered": "a trial's refresh for another account is discarded",
-                "refreshed": "a trial's genuine refresh replaces the bench login",
-            }[name],
-            got.get("action") == action
-            and reason in got.get("reason", "")
+            title,
+            rec.get("codex_login") == expected
             and effect
+            and master.read_bytes() == original
             and not copies
             and not any(tok.encode() in published for tok in tokens),
-            f"{_brief(rec)} login={got} copies={copies}",
+            f"{_brief(rec)} login={rec.get('codex_login')} copies={copies}",
         )
+    master = workdir / "codex-expiring" / "auth.json"
+    original = _write_master(master, synthetic_login(expires=int(time.time()) + 120))
+    rec, copies = _codex_trial(rep, "expiring", ("true",), master, run_id, workdir)
+    if rec is not None:
+        rep.add(
+            "a Codex trial whose login would expire before the timeout doesn't start",
+            rec.get("exit_reason") == "setup_error"
+            and "expires" in rec.get("error", "")
+            and "agent_exit_code" not in rec
+            and master.read_bytes() == original
+            and not copies,
+            _brief(rec),
+        )
+
+
+def _codex_trial(
+    rep: Report, name: str, command: tuple[str, ...], master: Path, run_id: str, workdir: Path
+) -> tuple[dict | None, list[str]]:
+    """Run one Codex-login trial with raw outputs kept; None if the host can't run it."""
+    arm = Arm(
+        id=f"selftest-codex-{name}",
+        runner="command",
+        source=workdir,
+        codex=ModelCfg("gpt-6-luna", "low"),
+        command=command,
+    )
+    opts = TrialOptions(run_grade=False, codex_master=master, allowlist=[], keep_raw=True)
+    t = Trial(arm, load_task(SECURITY / "sandbox"), run_id=run_id, opts=opts)
+    rec = t.run()
+    copies = [str(p.relative_to(t.raw)) for p in t.raw.rglob("auth.json")] if t.raw.exists() else []
+    shutil.rmtree(t.raw, ignore_errors=True)
+    if _sandbox_refused(rec) and any(
+        o.split(",")[0] == "name=apparmor" for o in sandbox.security_options()
+    ):
+        rep.unsupported.append(f"Codex login trial {name}")
+        _diagnostic(f"  [UNSUPPORTED] Codex login trial {name} (AppArmor active)", unsupported=True)
+        return None, copies
+    return rec, copies
 
 
 def run_selftest(only: str | None = None) -> int:

@@ -3,9 +3,8 @@
 The diff is computed in a fresh git directory against the pristine task repo (/task/repo), never
 with the agent's own .git, whose config and hooks the agent controls. Writes a tar to stdout:
 patch.diff, meta.json, claude/ (transcripts), codex/ (rollouts) and, for the super_team probe,
-probes/super-team/<run>/state.yaml. codex-auth/auth.json is the trial's Codex login, which the host
-takes out at once and checks before keeping a refresh (bench/codex_auth.py); it is never
-published.
+probes/super-team/<run>/state.yaml, and codex-auth.json: whether the trial's Codex login is still
+there and its sha256, never the login itself (bench/codex_auth.py).
 Mounts: /task/repo (ro), /work (the trial volume).
 """
 
@@ -27,6 +26,21 @@ MAX_PATCH = 64 << 20
 MAX_STATE = 1 << 20
 MAX_STATES = 20
 MAX_AUTH = 64 << 10  # bench/codex_auth.py
+
+
+def login_state(home: Path) -> dict:
+    """Is the trial's Codex login still a small regular file, and what is its hash?"""
+    try:
+        fd = os.open(home / ".codex" / "auth.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return {"present": False, "sha256": None}
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_AUTH:
+            return {"present": True, "sha256": None}
+        return {"present": True, "sha256": hashlib.sha256(f.read(MAX_AUTH + 1)).hexdigest()}
+
+
 RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 
 
@@ -93,13 +107,7 @@ def main() -> None:
         tar_add_bytes(tf, json.dumps(meta, sort_keys=True).encode(), "meta.json")
         tar_add_tree(tf, home / ".claude" / "projects", "claude/projects")
         tar_add_tree(tf, home / ".codex" / "sessions", "codex/sessions")
-        auth = home / ".codex" / "auth.json"
-        try:
-            st = auth.lstat()
-        except OSError:
-            st = None
-        if st is not None and stat.S_ISREG(st.st_mode) and st.st_size <= MAX_AUTH:
-            tar_add_file(tf, auth, "codex-auth/auth.json", MAX_AUTH)
+        tar_add_bytes(tf, json.dumps(login_state(home)).encode(), "codex-auth.json")
         if repo.is_dir() and not repo.is_symlink():
             for run, f in state_files(repo):
                 tar_add_file(tf, f, f"probes/super-team/{run}/state.yaml", MAX_STATE)

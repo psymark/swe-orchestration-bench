@@ -10,8 +10,8 @@ This bench runs AI agents with full permissions, code from third-party datasets,
 - Mount the Docker socket, or run a container with `--privileged` or host networking.
 - Put an API key into a container. Runs use your Claude and ChatGPT subscriptions through the official CLIs only.
 - Let a container reach anything except the model providers' hosts: not your machine's own services and not your LAN. Grading has no network at all.
-- Let a tunnel to an allowed host carry a TLS session for another name. The proxy closes it unless the TLS server name is the allowed host, and refuses Encrypted Client Hello and plain HTTP.
-- Let a trial replace your Codex bench login, unless the trial's copy is a later refresh of the same ChatGPT account with no API key. Codex itself logs out when it sees an API key, so the trial's copy is gone and the bench keeps its own.
+- Let a tunnel to an allowed host carry a TLS session for another name. The proxy closes it unless the TLS server name is the allowed host, and refuses every form of encrypted server name and plain HTTP.
+- Let a trial change your Codex bench login. Each trial gets a copy, and nothing from it comes back: the bench records only whether the copy was changed or deleted. Codex can't refresh the login inside a trial, so you renew it yourself when it expires.
 - Put the trial token in a command line or echo a rejected request into proxy logs. Before publishing, the harness redacts known credentials in file contents and drops files and directories with credential-bearing names.
 - Pass Docker client proxy credentials to a trial. The profile overrides all ten proxy variables and the self-test checks the actual environment.
 - Run code from a dataset (Dockerfiles, test scripts, solutions) anywhere but inside a container.

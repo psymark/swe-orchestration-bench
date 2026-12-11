@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import socket
@@ -103,6 +104,39 @@ class ProxyTests(unittest.TestCase):
         huge = b"\x01" + (proxy.MAX_HELLO + 1).to_bytes(3, "big")
         with self.assertRaises(ValueError):
             proxy.client_hello(_records(huge))
+
+    def test_sni_refuses_odd_name_lists_and_every_encrypted_name_code_point(self):
+        def sni(*entries: tuple[int, bytes]) -> bytes:
+            lst = b"".join(bytes([k]) + len(n).to_bytes(2, "big") + n for k, n in entries)
+            return len(lst).to_bytes(2, "big") + lst
+
+        bare = _hello(None)
+        cases = {
+            "two names": _with_extension(
+                bare, proxy.EXT_SNI, sni((0, b"api.anthropic.com"), (0, b"example.com"))
+            ),
+            "a non-host_name type": _with_extension(bare, proxy.EXT_SNI, sni((1, b"x"))),
+        }
+        good = _hello("api.anthropic.com")
+        for code in (0xFD00, 0xFE08, 0xFE0A, 0xFE0C, 0xFE0D, 0xFFCE, 0xFF02):
+            cases[f"extension {code:#06x}"] = _with_extension(good, code, b"\x00")
+        for what, data in cases.items():
+            with self.subTest(what), self.assertRaises(ValueError):
+                proxy.server_name(proxy.client_hello(data))
+        for code in (0xFD00, 0xFFCE, 0xFE0A):
+            with self.assertRaises(proxy.EncryptedHello):
+                proxy.server_name(proxy.client_hello(_with_extension(good, code, b"\x00")))
+
+    def test_a_trickled_client_hello_hits_the_overall_deadline(self):
+        handler = proxy.Handler.__new__(proxy.Handler)
+        handler.request = mock.Mock()
+        trickle = itertools.chain([b"\x16\x03\x01\x40\x00\x01"], itertools.repeat(b"\x00"))
+        handler.request.recv.side_effect = lambda _n: next(trickle)  # a valid start, then drips
+        clock = iter(range(0, 10_000, 5))
+        with mock.patch.object(proxy.time, "monotonic", side_effect=lambda: next(clock)):
+            _, why = handler._client_hello(b"", "api.anthropic.com")
+        self.assertEqual(why, "no-client-hello")
+        self.assertLessEqual(handler.request.recv.call_count, proxy.HELLO_DEADLINE_S // 5 + 1)
 
     def _tunnel(self, after_connect: bytes) -> tuple[list[dict], mock.Mock]:
         """Run one CONNECT to the allowed host; return the log and the (mock) upstream."""
