@@ -137,8 +137,11 @@ def _result(ev: dict) -> dict:
     }
 
 
-def summarize(stdout: bytes | BinaryIO) -> dict:
-    """Audit every event. Retain only the first init and the latest rate and result."""
+def summarize(stdout: bytes | BinaryIO, *, strict: bool = True) -> dict:
+    """Audit every event. Retain only the first init and the latest rate and result.
+
+    Not strict (the command runner): output that isn't a stream event is the command's own and
+    is skipped, and no init event is required. Stream events that are present are still audited."""
     stream = io.BytesIO(stdout) if isinstance(stdout, bytes) else stdout
     inits = results = malformed = 0
     init_info: dict = {}
@@ -147,14 +150,21 @@ def summarize(stdout: bytes | BinaryIO) -> dict:
     problems: set[str] = set()
     while line := stream.readline(MAX_EVENT_BYTES + 1):
         if len(line) > MAX_EVENT_BYTES:
-            malformed += 1
+            malformed += strict
             while line and not line.endswith(b"\n"):
                 line = stream.readline(MAX_EVENT_BYTES)
             continue
         try:
-            ev = json.loads(line)
-            if not isinstance(ev, dict) or not _field(ev, "type", str):
-                raise ValueError("missing event type")
+            try:
+                ev = json.loads(line)
+            except (ValueError, RecursionError):
+                if strict:
+                    raise
+                continue
+            if not isinstance(ev, dict) or not isinstance(ev.get("type"), str):
+                if strict:
+                    raise ValueError("missing event type")
+                continue
             if ev["type"] == "system" and _field(ev, "subtype", str) == "init":
                 info = _init(ev)
                 if _field(ev, "apiKeySource", str) != "none":
@@ -176,7 +186,7 @@ def summarize(stdout: bytes | BinaryIO) -> dict:
                 results += 1
         except (ValueError, RecursionError):
             malformed += 1
-    if inits == 0:
+    if inits == 0 and strict:
         problems.add("no init event")
     if malformed:
         problems.add(f"{malformed} malformed stream line(s)")

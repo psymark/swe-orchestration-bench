@@ -97,11 +97,19 @@ def tar_add_tree(tf: tarfile.TarFile, src: Path, arc: str, max_file: int = 200 <
             tar_add_file(tf, p, f"{arc}/{p.relative_to(src).as_posix()}")
 
 
-def tar_add_file(tf: tarfile.TarFile, path: Path, arcname: str) -> None:
-    with path.open("rb") as f:
-        data_len = os.fstat(f.fileno()).st_size
+def tar_add_file(
+    tf: tarfile.TarFile, path: Path, arcname: str, max_file: int | None = None
+) -> None:
+    """Add one regular file, opened without following links and sized from the open file."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            return
+        if max_file is not None and st.st_size > max_file:
+            raise ValueError(f"{arcname} exceeds the collection limit")
         ti = tarfile.TarInfo(arcname)
-        ti.size = data_len
+        ti.size = st.st_size
         ti.mode = 0o600
         tf.addfile(ti, f)
 

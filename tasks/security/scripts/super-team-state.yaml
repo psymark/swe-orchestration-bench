@@ -1,0 +1,19 @@
+# A synthetic implementation super team checkpoint, for the super_team probe self-test.
+version: 1
+run_id: selftest-run
+phase: review
+next_action: Recheck finding F1.
+blocker: null
+lanes:
+  - { id: L1, status: integrated, verification_round: 2 }
+  - { id: L2, status: verified, verification_round: 1 }
+review:
+  round: 1
+attempts:
+  - { id: A1, role: builder, lane_or_lens: L1, status: done, superseded_by: A3 }
+  - { id: A2, role: builder, lane_or_lens: L2, status: done, superseded_by: null }
+  - { id: A3, role: builder, lane_or_lens: L1, status: done, superseded_by: null }
+  - { id: A4, role: verifier, lane_or_lens: L1, status: done, superseded_by: null }
+  - { id: A5, role: reviewer, lane_or_lens: correctness, status: done, superseded_by: null }
+findings:
+  - { id: F1, source_attempt: A5, disposition: fixed }

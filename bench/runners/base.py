@@ -15,6 +15,7 @@ class RunnerSpec:
     seed_claude: dict[str, Path] = field(default_factory=dict)  # name in CLAUDE_CONFIG_DIR → src
     seed_codex: dict[str, Path] = field(default_factory=dict)
     fake_script: bytes | None = None
+    command: tuple[str, ...] = ()  # the command runner's argv (DESIGN §2)
 
 
 def install_seeds(install_items: list[tuple[str, Path]]) -> dict[str, Path]:

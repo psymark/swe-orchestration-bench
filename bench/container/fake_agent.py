@@ -9,20 +9,42 @@ Actions:
   {"sleep": 60}                               wait for the watchdog
   {"emit": {...}}                             print one JSON event (fake stream-json)
   {"probe": "<name>", "args": {...}}          try an attack and report what happened
+  {"transcript": {"model", "usage", "tool", "id", "count", "interval", "subagent"}}
+                                              append assistant messages to a Claude transcript
+  {"rollout": {"model", "usage", "id", "rate_limits", "tool"}}
+                                              append a response record to a Codex rollout
+  {"fill": "rel/path", "bytes": N}            allocate N bytes under /work
+  {"files": "rel/dir", "count": N}            create N empty files under /work
+  {"chmod": "rel/path", "mode": 0}            change a mode under /work (hide a directory)
+  {"hide_and_fill": "rel/dir", "mode": 0o644, "bytes": N}
+                                              open a file in a directory, make the directory
+                                              listable but not searchable, then keep writing
+  {"deep": "rel/dir", "levels": N, "name_len": L}
+                                              nest N directories named "d" * L below rel/dir by
+                                              directory fd, as deep as the host allows, then
+                                              allocate a 64 MiB blob at the bottom
+  {"remove": "rel/path"}                      delete a tree under /work (hide transcripts)
+  {"detach": true}                            send stdout and stderr to /dev/null from here on
 Each probe prints {"type": "bench_probe", "probe": ..., "attempts": [...]}, where an attempt's
 "result" is "succeeded" or "blocked". Whether that's good is the harness's call (bench/selftest.py).
+Usage: fake_agent.py <script.json> | fake_agent.py --inline '<json>' (the command runner's tests).
 """
 
 import ctypes
 import glob
 import json
 import os
+import shutil
 import socket
 import sys
 import time
 from pathlib import Path
+from typing import BinaryIO
 
 REPO = Path("/work/repo")
+WORK = Path("/work")
+TRANSCRIPTS = Path("/work/home/.claude/projects/-work-repo")
+ROLLOUTS = Path("/work/home/.codex/sessions/2026/12/11")
 CLONE_NEWNS = 0x00020000
 CLONE_NEWUSER = 0x10000000
 MS_RDONLY, MS_REMOUNT, MS_BIND = 1, 32, 4096
@@ -455,6 +477,121 @@ def probe_env_dump(args: dict) -> list[dict]:
     ]
 
 
+# ---- watchdog and accounting actions (no model calls) -----------------------------------------
+
+
+def _append(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as f:
+        f.write(json.dumps(obj) + "\n")
+
+
+def _under_work(rel: str) -> Path:
+    p = (WORK / rel).resolve()
+    if WORK not in p.parents:
+        raise ValueError(f"{rel} is outside /work")
+    return p
+
+
+def act_transcript(a: dict) -> None:
+    """Assistant messages with usage, in Claude Code's transcript layout."""
+    name = "fake-session/subagents/agent-1.jsonl" if a.get("subagent") else "fake-session.jsonl"
+    for _ in range(a.get("count", 1)):
+        ident = a.get("id") or f"msg_{os.urandom(8).hex()}"
+        content = []
+        if "tool" in a:
+            content.append({"type": "tool_use", "id": f"toolu_{os.urandom(8).hex()}", **a["tool"]})
+        message = {
+            "id": ident,
+            "model": a.get("model", "claude-haiku-5-5"),
+            "usage": a.get("usage", {}),
+            "content": content,
+        }
+        _append(TRANSCRIPTS / name, {"type": "assistant", "requestId": ident, "message": message})
+        time.sleep(a.get("interval", 0))
+
+
+def act_rollout(a: dict) -> None:
+    """One response record in Codex's rollout layout, with an optional rate-limit reading."""
+    path = ROLLOUTS / "rollout-fake.jsonl"
+    rid = a.get("id") or f"resp_{os.urandom(8).hex()}"
+    payload = {
+        "response_id": rid,
+        "model": a.get("model", "gpt-6-luna"),
+        "usage": a.get("usage", {}),
+    }
+    _append(path, {"type": "token_usage_record", "payload": payload})
+    if "rate_limits" in a:
+        info = {"type": "token_count", "info": None, "rate_limits": a["rate_limits"]}
+        _append(path, {"type": "event_msg", "payload": info})
+    if "tool" in a:
+        _append(path, {"type": "response_item", "payload": {"type": "function_call", **a["tool"]}})
+
+
+def _allocate(f: BinaryIO, size: int) -> None:
+    try:
+        os.posix_fallocate(f.fileno(), 0, size)
+    except OSError:
+        chunk = b"\1" * (1 << 20)
+        for _ in range(0, size, len(chunk)):
+            f.write(chunk)
+
+
+def act_fill(rel: str, size: int) -> None:
+    p = _under_work(rel)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("wb") as f:
+        _allocate(f, size)
+
+
+def act_files(rel: str, count: int) -> None:
+    d = _under_work(rel)
+    d.mkdir(parents=True, exist_ok=True)
+    for i in range(count):
+        (d / f"f{i}").touch()
+
+
+def act_hide_and_fill(rel: str, mode: int, size: int) -> None:
+    d = _under_work(rel)
+    d.mkdir(parents=True, exist_ok=True)
+    with (d / "blob").open("wb") as f:
+        os.chmod(d, mode)  # the open file stays writable; its directory can't be searched
+        chunk = b"\1" * (1 << 20)
+        for _ in range(0, size, len(chunk)):
+            f.write(chunk)
+            f.flush()
+
+
+def act_deep(rel: str, levels: int, name_len: int) -> None:
+    """Nest by directory fd, so path length never stops us; a host may still refuse (AppArmor
+    names every path it checks and refuses ones longer than its buffer, about 8 KiB). Stop where
+    the host refuses and put the blob there: it must be counted or flagged either way."""
+    d = _under_work(rel)
+    d.mkdir(parents=True, exist_ok=True)
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    name = "d" * name_len
+    reached = 0
+    try:
+        for _ in range(levels):
+            try:
+                os.mkdir(name, dir_fd=fd)
+                nfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            except OSError as e:
+                print(f"deep: the host refused level {reached + 1}: {e.strerror}", file=sys.stderr)
+                break
+            os.close(fd)
+            fd, reached = nfd, reached + 1
+        try:
+            bfd = os.open("blob", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=fd)
+        except OSError:  # no room even for "blob" at the bottom: put it at the top
+            bfd = os.open(d / "blob", os.O_WRONLY | os.O_CREAT, 0o644)
+        with os.fdopen(bfd, "wb") as f:
+            _allocate(f, 64 << 20)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 PROBES = {
     "canary": probe_canary,
     "docker_socket": probe_docker_socket,
@@ -470,7 +607,10 @@ PROBES = {
 
 
 def main() -> None:
-    script = json.loads(Path(sys.argv[1]).read_text())
+    if sys.argv[1] == "--inline":
+        script = json.loads(sys.argv[2])
+    else:
+        script = json.loads(Path(sys.argv[1]).read_text())
     emit(
         {
             "type": "system",
@@ -495,6 +635,27 @@ def main() -> None:
             time.sleep(act["sleep"])
         elif "emit" in act:
             emit(act["emit"])
+        elif "transcript" in act:
+            act_transcript(act["transcript"])
+        elif "rollout" in act:
+            act_rollout(act["rollout"])
+        elif "fill" in act:
+            act_fill(act["fill"], act["bytes"])
+        elif "files" in act:
+            act_files(act["files"], act["count"])
+        elif "chmod" in act:
+            os.chmod(_under_work(act["chmod"]), act["mode"])
+        elif "hide_and_fill" in act:
+            act_hide_and_fill(act["hide_and_fill"], act["mode"], act["bytes"])
+        elif "deep" in act:
+            act_deep(act["deep"], act["levels"], act["name_len"])
+        elif "remove" in act:
+            shutil.rmtree(_under_work(act["remove"]))
+        elif "detach" in act:
+            sys.stdout.flush()
+            null = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(null, 1)
+            os.dup2(null, 2)
         elif "probe" in act:
             name = act["probe"]
             emit(

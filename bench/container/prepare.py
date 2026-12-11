@@ -39,7 +39,7 @@ def main() -> None:
     )
     meta = WORK / ".bench"
     meta.mkdir(exist_ok=True)
-    for name in ("prompt.md", "fake.json"):
+    for name in ("prompt.md", "fake.json", "command.json"):
         if (seed / name).is_file():
             (meta / name).write_bytes((seed / name).read_bytes())
     print(json.dumps({"base_commit": base}))

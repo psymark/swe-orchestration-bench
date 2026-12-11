@@ -1,12 +1,24 @@
 """Start the agent CLI for one trial (DESIGN §6 step 2). stdout and stderr go to the harness.
 
 Usage: agent_entry.py <runner>. Reads the prompt from /work/.bench/prompt.md on stdin.
+The `command` runner runs the arm's argv from /work/.bench/command.json, also with the prompt on
+stdin and its path in BENCH_PROMPT_FILE.
 """
 
+import json
 import os
 import sys
 
 PROMPT = "/work/.bench/prompt.md"
+COMMAND = "/work/.bench/command.json"
+
+
+def command_argv() -> list[str]:
+    with open(COMMAND, "rb") as f:
+        argv = json.loads(f.read(1 << 16))
+    if not argv or not all(isinstance(a, str) and a and "\0" not in a for a in argv):
+        sys.exit("command.json must be a non-empty list of strings")
+    return argv
 
 
 def main() -> None:
@@ -30,12 +42,15 @@ def main() -> None:
             argv += ["--effort", os.environ["BENCH_EFFORT"]]
     elif runner == "fake":
         argv = ["python3", "-I", "/bench/fake_agent.py", "/work/.bench/fake.json"]
+    elif runner == "command":
+        argv = command_argv()
+        os.environ["BENCH_PROMPT_FILE"] = PROMPT
     else:
         sys.exit(f"unknown runner {runner}")
     fd = os.open(PROMPT, os.O_RDONLY)
     os.dup2(fd, 0)
     os.close(fd)
-    os.execvp(argv[0], argv)  # noqa: S606 - fixed argv chosen above
+    os.execvp(argv[0], argv)  # noqa: S606 - the runner's argv, run as the agent
 
 
 if __name__ == "__main__":

@@ -71,11 +71,12 @@ ENV_DENY_RE = re.compile(
 @dataclass(frozen=True)
 class Mount:
     """A mount for one container. Binds are always read-only; the only writable storage is a
-    named volume and /tmp."""
+    named volume and /tmp. A volume may also be mounted read-only (the trial monitor)."""
 
     kind: str  # "bind" or "volume"
     src: str
     dst: str
+    readonly: bool = False
 
     def flag(self) -> str:
         # Docker parses --mount as CSV, including quotes and repeated src/dst fields.
@@ -91,7 +92,7 @@ class Mount:
             check_name(self.src)
             if self.dst != "/work":
                 raise BenchError("a trial volume must be mounted at /work")
-            return f"type=volume,src={self.src},dst={self.dst}"
+            return f"type=volume,src={self.src},dst={self.dst}" + (",readonly" * self.readonly)
         raise BenchError(f"unknown mount kind {self.kind}")
 
 
@@ -231,10 +232,11 @@ def check_argv(
         if flags.get("--log-driver") != ["none"] or "--log-opt" in flags:
             raise BenchError("unexpected Docker logging")
     for value in flags.get("--mount", []):
-        match = re.fullmatch(r"type=(bind|volume),src=([^,]+),dst=([^,]+)(?:,readonly)?", value)
+        match = re.fullmatch(r"type=(bind|volume),src=([^,]+),dst=([^,]+)(,readonly)?", value)
         if not match:
             raise BenchError("invalid mount options")
-        mount = Mount(*match.groups())
+        kind, src, dst, ro = match.groups()
+        mount = Mount(kind, src, dst, readonly=bool(ro))
         if mount.flag() != value:
             raise BenchError("expected canonical mount with read-only binds")
         _check_bind_sources([mount], allowed_roots or [])

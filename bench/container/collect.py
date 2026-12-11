@@ -2,21 +2,56 @@
 
 The diff is computed in a fresh git directory against the pristine task repo (/task/repo), never
 with the agent's own .git, whose config and hooks the agent controls. Writes a tar to stdout:
-patch.diff, meta.json, claude/ (transcripts) and codex/ (rollouts).
+patch.diff, meta.json, claude/ (transcripts), codex/ (rollouts) and, for the super_team probe,
+probes/super-team/<run>/state.yaml.
 Mounts: /task/repo (ro), /work (the trial volume).
 """
 
 import hashlib
 import json
+import os
+import re
 import secrets
+import stat
 import sys
 import tarfile
 from pathlib import Path
 
 sys.path.insert(0, "/bench")
-from _common import git, rm_rf, tar_add_bytes, tar_add_tree
+from _common import git, rm_rf, tar_add_bytes, tar_add_file, tar_add_tree
 
 MAX_PATCH = 64 << 20
+# Matches bench/probes/super_team.py.
+MAX_STATE = 1 << 20
+MAX_STATES = 20
+RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+
+
+def state_files(repo: Path) -> list[tuple[str, Path]]:
+    """The super team's checkpoint files: regular files, no links, bounded in number and size."""
+    top = repo / ".super-team"
+    try:
+        if not stat.S_ISDIR(top.lstat().st_mode):
+            return []
+        runs = sorted(os.listdir(top))
+    except OSError:
+        return []
+    out = []
+    for run in runs:
+        if len(out) >= MAX_STATES:
+            break
+        if not RUN_RE.fullmatch(run):
+            continue
+        d, f = top / run, top / run / "state.yaml"
+        try:
+            if not stat.S_ISDIR(d.lstat().st_mode):
+                continue
+            st = f.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_size <= MAX_STATE:
+            out.append((run, f))
+    return out
 
 
 def main() -> None:
@@ -55,6 +90,9 @@ def main() -> None:
         tar_add_bytes(tf, json.dumps(meta, sort_keys=True).encode(), "meta.json")
         tar_add_tree(tf, home / ".claude" / "projects", "claude/projects")
         tar_add_tree(tf, home / ".codex" / "sessions", "codex/sessions")
+        if repo.is_dir() and not repo.is_symlink():
+            for run, f in state_files(repo):
+                tar_add_file(tf, f, f"probes/super-team/{run}/state.yaml", MAX_STATE)
 
 
 if __name__ == "__main__":

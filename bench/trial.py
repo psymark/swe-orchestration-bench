@@ -13,6 +13,7 @@ reach results/, and the raw directory is deleted afterwards.
 
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import json
 import os
@@ -27,18 +28,23 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
 
-from bench import grade, images, sandbox
-from bench.arm import Arm
+from bench import grade, images, pricing, provenance, sandbox, watchdog
+from bench.arm import INSTALL_SKIP, Arm
 from bench.errors import BenchError, SetupError
 from bench.paths import REPO_ROOT, tree_files
-from bench.runners import claude_code, fake
+from bench.probes import super_team
+from bench.runners import claude_code, command, fake
 from bench.runners.base import RunnerSpec
 from bench.security import profile
 from bench.security.redact import Redactor
 from bench.task import Task
+from bench.usage import _jsonl
+from bench.usage import claude as claude_usage
+from bench.usage import codex as codex_usage
 
 CONTAINER_DIR = REPO_ROOT / "bench" / "container"
 PROXY_SCRIPT = REPO_ROOT / "bench" / "egress" / "proxy.py"
+USAGE_DIR = REPO_ROOT / "bench" / "usage"
 TRIALS_DIR = REPO_ROOT / "local" / "trials"
 RESULTS_DIR = REPO_ROOT / "results"
 
@@ -60,6 +66,7 @@ class TrialOptions:
     run_grade: bool = True
     force_default_seccomp: bool = False  # proves a broken Codex sandbox aborts the trial
     claude_token_file: Path | None = None  # default: local/secrets/claude-oauth-token
+    limits: dict = field(default_factory=dict)  # watchdog.Limits overrides, for self-tests
 
 
 def new_run_id() -> str:
@@ -84,18 +91,78 @@ def render_prompt(arm: Arm, task: Task) -> str:
 def runner_spec(arm: Arm, opts: TrialOptions) -> RunnerSpec:
     if arm.runner == "claude-code":
         return claude_code.spec(arm, opts.claude_token_file)
+    if arm.runner == "command":
+        return command.spec(arm, opts.claude_token_file)
     if arm.runner == "fake":
         return fake.spec(arm)
     raise BenchError(f"runner {arm.runner} is not available yet")
 
 
 def summarize(arm: Arm, stdout: BinaryIO) -> dict:
-    return claude_code.summarize(stdout) if arm.runner == "claude-code" else fake.summarize(stdout)
+    if arm.runner == "claude-code":
+        return claude_code.summarize(stdout)
+    if arm.runner == "command":
+        return command.summarize(stdout)
+    return fake.summarize(stdout)
+
+
+def usage_record(
+    collected: Path | None, stream_tokens: dict | None, monitor: dict | None, completed: bool
+) -> dict:
+    """Final token accounting (DESIGN §7, §8). Transcripts and rollouts are the primary source:
+    they include activity after the CLI's last reported total, so a killed trial is counted too.
+    The CLI's own cumulative total and the monitor's last live reading are lower bounds, because
+    the agent can delete or rewrite its files."""
+    transcripts, rollouts = claude_usage.Transcripts(), codex_usage.Rollouts()
+    if collected is not None:
+        transcripts.scan(str(collected / "claude" / "projects"), to_eof=True)
+        rollouts.scan(str(collected / "codex" / "sessions"), to_eof=True)
+    stream = claude_usage.stream_usage(stream_tokens or {})
+    c_files, x_files = transcripts.totals(), rollouts.totals()
+    c_live = (monitor or {}).get("claude", {}).get("tokens") or {}
+    x_live = (monitor or {}).get("codex", {}).get("tokens") or {}
+    c_tokens = _jsonl.merge_lower_bounds(c_files, stream, c_live)
+    x_tokens = _jsonl.merge_lower_bounds(x_files, x_live)
+    prices = pricing.current()
+    c_cost, x_cost = prices.cost("anthropic", c_tokens), prices.cost("openai", x_tokens)
+    t_sum = transcripts.summary()
+    x_sum = rollouts.summary()
+    return {
+        "pricing": prices.version,
+        "usd_equiv": round(c_cost["usd"] + x_cost["usd"], 8),
+        # Files past the parsers' limits were not read, so their tokens are missing.
+        "complete": completed
+        and collected is not None
+        and not t_sum["files_over_limit"]
+        and not x_sum["files_over_limit"],
+        "claude": {
+            "tokens": c_tokens,
+            **c_cost,
+            "by_role": t_sum["by_role"],
+            "transcript_responses": t_sum["responses"],
+            "malformed_lines": t_sum["malformed_lines"],
+            "max_repeated_tool_call": t_sum["max_repeated_tool_call"],
+            "matches_stream": _jsonl.same_totals(c_files, stream) if stream else None,
+            "after_last_stream_total": _jsonl.excess(c_files, stream) if stream else None,
+        },
+        "codex": {
+            "tokens": x_tokens,
+            **x_cost,
+            "responses": x_sum["responses"],
+            "files": x_sum["files"],
+            "malformed_lines": x_sum["malformed_lines"],
+            "max_repeated_tool_call": x_sum["max_repeated_tool_call"],
+            "audit": x_sum["audit"],
+            "rate_limit": x_sum["rate_limit"],
+            "cli_versions": x_sum["cli_versions"],
+        },
+    }
 
 
 def _copy_seed(src: Path, dst: Path) -> None:
     if src.is_dir():
-        for f in tree_files(src):  # refuses symlinks again, in case the tree changed
+        # Refuses symlinks again, in case the tree changed, and never copies .git.
+        for f in tree_files(src, INSTALL_SKIP):
             out = dst / f.relative_to(src)
             out.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(f, out)
@@ -177,8 +244,9 @@ class Trial:
         self.vol = f"bench-{self.id}-work"
         self.gvol = f"bench-{self.id}-grade"
         self.proxy = f"bench-{self.id}-proxy"
-        self.roots = [CONTAINER_DIR, task.root, self.raw]
+        self.roots = [CONTAINER_DIR, USAGE_DIR, task.root, self.raw]
         self.record: dict = {}
+        self.watch: watchdog.Watchdog | None = None
 
     # -- helpers -----------------------------------------------------------------------------
 
@@ -200,13 +268,13 @@ class Trial:
         return name, argv
 
     def _run(
-        self, role: str, name: str, argv: list[str], timeout_s: float
+        self, role: str, name: str, argv: list[str], timeout_s: float, tick=None
     ) -> tuple[sandbox.RunResult, Path, Path]:
         d = self.raw / role
         d.mkdir(mode=0o700, exist_ok=True)
         out, err = d / "stdout", d / "stderr"
         res = sandbox.run_container(
-            argv, name, stdout_path=out, stderr_path=err, timeout_s=timeout_s
+            argv, name, stdout_path=out, stderr_path=err, timeout_s=timeout_s, tick=tick
         )
         return res, out, err
 
@@ -260,6 +328,7 @@ class Trial:
                 "seccomp_base_sha256": profile.SECCOMP_DEFAULT_SHA256,
             }
             rec["arm_install_sha256"] = self.arm.install_hash()
+            rec["arm_install"] = provenance.install_record(self.arm.install.items())
             rec["task_base_sha256"] = self.task.base_sha256
             self._prepare(spec)
             self._start_proxy(spec)
@@ -270,15 +339,31 @@ class Trial:
                 rec["exit_reason"] = "setup_error"
             rec["egress"] = self._stop_proxy()
             if rec["exit_reason"] != "setup_error":
+                collected = None
+                agent_reason = rec["exit_reason"]
                 try:
                     collected = self._collect()
                 except Exception as e:
                     rec["exit_reason"] = "collect_error"
                     rec["error"] = str(e)
-                else:
-                    if self.opts.run_grade and rec["exit_reason"] != "audit_failed":
+                rec["usage"] = usage_record(
+                    collected,
+                    ((rec.get("agent") or {}).get("tokens") or {}).get("by_model"),
+                    self.watch.lower_bound() if self.watch else None,
+                    agent_reason == "completed",
+                )
+                if not rec["usage"]["codex"]["audit"]["ok"] and collected is not None:
+                    # Codex usage without proof of a subscription is unscored (§5.1).
+                    rec["exit_reason"] = "audit_failed"
+                if collected is not None:
+                    if "super_team" in self.arm.probes:
+                        rec["probes"] = {"super_team": super_team.metrics(collected)}
+                    if self.opts.run_grade and rec["exit_reason"] not in (
+                        "audit_failed",
+                        "watchdog_error",
+                    ):
                         rec.update(self._grade(collected))
-                        if rec["exit_reason"] in ("timeout", "output_limit"):
+                        if rec["exit_reason"] in watchdog.KILL_REASONS:
                             # Keep diagnostic results, but a watchdog kill cannot win a trial.
                             rec["grade"]["resolved"] = False
         except SetupError as e:
@@ -310,6 +395,8 @@ class Trial:
         (seed / "prompt.md").write_text(render_prompt(self.arm, self.task))
         if spec.fake_script is not None:
             (seed / "fake.json").write_bytes(spec.fake_script)
+        if spec.command:
+            (seed / "command.json").write_text(json.dumps(list(spec.command)))
         sandbox.volume_create(self.vol, self.label)
         mounts = [
             self._m("volume", self.vol, "/work"),
@@ -377,15 +464,70 @@ class Trial:
         )
         return {"preflight": info}
 
-    def _agent(self, spec: RunnerSpec, seccomp: Path | None) -> dict:
-        name, argv, env_file = self._agent_argv(
-            spec, seccomp, "agent", ["python3", "-I", "/bench/agent_entry.py", self.arm.runner]
+    def _start_monitor(self, limits: watchdog.Limits) -> sandbox.Attached:
+        """The watchdog's eyes: no network, default seccomp, the trial volume read-only, and the
+        bench base image, so the parsers run on a Python we pinned (DESIGN §7)."""
+        name = f"bench-{self.id}-monitor"
+        mounts = [
+            profile.Mount("volume", self.vol, "/work", readonly=True),
+            self._m("bind", CONTAINER_DIR, "/bench"),
+            self._m("bind", USAGE_DIR, "/pylib/usage"),
+        ]
+        cmd = [
+            "python3",
+            "-I",
+            "/bench/monitor.py",
+            str(limits.interval_s),
+            str(limits.scan_interval_s),
+            str(limits.max_entries),
+        ]
+        argv = profile.offline_argv(
+            name=name,
+            image=images.base_tag(),
+            mounts=mounts,
+            labels=self.label,
+            allowed_roots=self.roots,
+            command=cmd,
         )
+        d = self.raw / "monitor"
+        d.mkdir(mode=0o700)
+        return sandbox.Attached(argv, name, stderr_path=d / "stderr", max_bytes=256 << 20)
+
+    def _agent(self, spec: RunnerSpec, seccomp: Path | None) -> dict:
+        limits = dataclasses.replace(watchdog.Limits.for_task(self.task), **self.opts.limits)
+        monitor = self._start_monitor(limits)
         try:
-            res, out, _ = self._run("agent", name, argv, self.task.wall_minutes * 60)
+            self.watch = dog = watchdog.Watchdog(limits, monitor, pricing.current())
+            first = dog.wait_first(120)
+            if first is None:
+                raise SetupError(
+                    f"the trial monitor did not report: {_tail(self.raw / 'monitor' / 'stderr')}"
+                )
+            free = first["disk"]["free_bytes"]
+            if free < limits.free_reserve:
+                raise SetupError(
+                    f"Docker storage has {free} bytes free, below the {limits.free_reserve}-byte "
+                    "reserve (DESIGN §7)"
+                )
+            inodes = first["disk"].get("free_inodes")
+            if inodes is not None and inodes < limits.free_inode_reserve:
+                raise SetupError(
+                    f"Docker storage has {inodes} free inodes, below the "
+                    f"{limits.free_inode_reserve}-inode reserve (DESIGN §7)"
+                )
+            name, argv, env_file = self._agent_argv(
+                spec, seccomp, "agent", ["python3", "-I", "/bench/agent_entry.py", self.arm.runner]
+            )
+            try:
+                res, out, _ = self._run("agent", name, argv, limits.wall_s, tick=dog.tick)
+            finally:
+                env_file.unlink(missing_ok=True)
+            dog.poll()
         finally:
-            env_file.unlink(missing_ok=True)
-        if res.timed_out:
+            monitor.stop()
+        if res.killed:
+            reason = res.killed
+        elif res.timed_out:
             reason = "timeout"
         elif res.truncated:
             reason = "output_limit"
@@ -395,7 +537,7 @@ class Trial:
             reason = "crash"
         with out.open("rb") as stream:
             summary = summarize(self.arm, stream)
-        if reason in ("timeout", "output_limit"):
+        if reason in (*watchdog.KILL_REASONS, "watchdog_error"):
             summary["tokens_complete"] = False
         if not summary["audit"]["ok"]:
             reason = "audit_failed"
@@ -404,6 +546,7 @@ class Trial:
             "agent_exit_code": res.exit_code,
             "agent_seconds": round(res.seconds, 1),
             "agent": summary,
+            "watchdog": dog.summary(),
         }
 
     def _stop_proxy(self) -> dict:
@@ -492,7 +635,7 @@ class Trial:
             self.results = self.results.with_name(f"trial-{self.id}")
         self.results.mkdir(parents=True, exist_ok=True)
         n = 0
-        for part in ("agent", "preflight", "collected", "grade", "prepare", "collect"):
+        for part in ("agent", "preflight", "monitor", "collected", "grade", "prepare", "collect"):
             src = self.raw / part
             if src.exists():
                 n += red.copy_tree(src, self.results / part)

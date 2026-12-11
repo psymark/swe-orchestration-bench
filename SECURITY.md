@@ -2,7 +2,7 @@
 
 This bench runs AI agents with full permissions, code from third-party datasets, and code the agents write, all on your own computer. It's built so that none of that can reach your files, your other credentials, your network or your money. The full threat model is in [docs/DESIGN.md §5](docs/DESIGN.md#5-security).
 
-> **Status: M1.** The guarantees below are enforced by the harness, and `python3 -m bench selftest` checks them: it needs no credentials and makes no model calls. Arms that use Codex arrive in M2.
+> **Status: M2 in progress.** The guarantees below are enforced by the harness, and `python3 -m bench selftest` checks them: it needs no credentials and makes no model calls. Arms that use Codex arrive with the `codex` runner, later in M2.
 
 ## What the bench will never do
 
@@ -14,6 +14,8 @@ This bench runs AI agents with full permissions, code from third-party datasets,
 - Pass Docker client proxy credentials to a trial. The profile overrides all ten proxy variables and the self-test checks the actual environment.
 - Run code from a dataset (Dockerfiles, test scripts, solutions) anywhere but inside a container.
 - Send telemetry, or download anything that isn't pinned by version and checksum.
+- Run git in your skill repositories. Their commit and dirty state are read from files and from a private git directory, so a repository's own config, filters and hooks never run.
+- Give a `command` arm a credential for a CLI it doesn't declare. An arm that declares none gets no token and no network.
 
 ## The one relaxation: Codex arms
 
@@ -34,7 +36,8 @@ The details and reasons are in [docs/DESIGN.md §5.0.1](docs/DESIGN.md#501-conta
 ## Remaining limits
 
 - Redaction checks literal credentials and known token patterns. An agent can encode or split secrets, so keep raw artifacts private and review results before sharing.
-- The work volume has no disk quota yet. The output cap limits captured streams, and a quiet process can still fill Docker storage.
+- The work volume has no quota. A watchdog stops the agent when `/work` passes its size or file-count limit, when anything under it can't be measured, or when Docker storage falls under a 5 GiB or 500,000-inode reserve. It checks every few seconds, so a fast writer can overshoot by what it writes in one interval.
+- Token counts come from files the agent can write. It can inflate its own count, and it can hide usage it deletes before the watchdog reads it. Nothing it does lowers a count already read, and an unknown model name is charged at the highest price.
 - The proxy checks the CONNECT host and destination address. It does not inspect TLS SNI.
 - Submitted code runs in the test process. Grade tamper flags are heuristics. Keep results private because failure output can include hidden test excerpts.
 - SIGKILL can leave containers running. Starting another trial in the same checkout reaps resources from abandoned trials.

@@ -51,6 +51,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "partial": g.get("partial"),
                     "tamper_flags": rec.get("tamper_flags"),
                     "audit": (rec.get("agent") or {}).get("audit"),
+                    "usd_equiv": (rec.get("usage") or {}).get("usd_equiv"),
+                    "watchdog": (rec.get("watchdog") or {}).get("kill_detail") or None,
                     "error": rec.get("error"),
                     "results": rec.get("results_dir"),
                 }
@@ -62,6 +64,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "harness_error",
             "audit_failed",
             "collect_error",
+            "watchdog_error",
         )
     return 1 if failures else 0
 
@@ -99,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     run.set_defaults(fn=cmd_run)
     st = sub.add_parser("selftest", help="prove the sandbox holds (no credentials, no model calls)")
-    st.add_argument("--only", choices=["attacks", "preflight", "harness"])
+    st.add_argument("--only", choices=["attacks", "preflight", "harness", "watchdog"])
     st.set_defaults(fn=cmd_selftest)
     args = ap.parse_args(argv)
     try:
