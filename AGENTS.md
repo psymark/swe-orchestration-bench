@@ -27,3 +27,15 @@ Test the harness with the scripted fake runner (`bench/runners/fake.py`). Real `
 ## Personal data
 
 Personal arms, private tasks, secrets and results live in `local/`, which is gitignored. Committed files use generic paths and examples only.
+
+## Commits
+
+Write every commit message as a [Conventional Commit](https://www.conventionalcommits.org/en/v1.0.0/): `type(scope): summary`.
+
+- **Type:** `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci` or `chore`.
+- **Scope:** the area changed, such as `design`, `tasks`, `security`, `egress`, `runners`, `usage` or `selftest`.
+- **Summary:** imperative and lower case, with no full stop. Keep the whole subject line to 72 characters or fewer.
+- **Body:** say why the change was made. Then add a `Milestone: M3` trailer naming the milestone, above any co-author line.
+- **Breaking changes:** add `!` after the scope when a change breaks the task, arm or trial-record format, and explain it in a `BREAKING CHANGE:` footer.
+
+PR titles keep the milestone first, for example `M3: minimum useful task set`.
