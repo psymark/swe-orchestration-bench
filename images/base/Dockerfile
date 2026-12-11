@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.7
 #
 # Base agent image (DESIGN §4, §13 M0): pinned Claude Code and Codex CLIs on a
 # digest-pinned Debian. The CLIs come from their npm platform tarballs, fetched
@@ -7,6 +6,10 @@
 #
 # Hashes were checked against the npm registry's sha512 `dist.integrity` on
 # 2026-12-10 (see DESIGN §13.1).
+#
+# No `# syntax=` line on purpose: that would pull a frontend image by a moving
+# tag, and the frontend is what enforces ADD --checksum. The engine's built-in
+# frontend (Engine 29) supports --checksum; a wrong hash fails the build.
 
 ARG DEBIAN=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 

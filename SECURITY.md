@@ -18,13 +18,17 @@ This bench runs AI agents with full permissions, code from third-party datasets,
 
 Codex runs every command inside its own sandbox (bubblewrap), which needs a Linux user namespace. Docker's default seccomp filter blocks that for an unprivileged container, so without a change every Codex command fails. Arms that use Codex therefore run with Docker's default seccomp profile **plus one rule** allowing `clone`, `unshare`, `mount`, `umount2` and `pivot_root`. Removing any one of them breaks the sandbox.
 
-- **What it costs:** code in those containers can create user namespaces. That exposes more of the kernel to an attacker, since namespace bugs are a recurring source of local privilege escalation.
+- **What it costs:** code in those containers can create user namespaces. That exposes more of the kernel to an attacker, since namespace bugs are a recurring source of local privilege escalation. Inside its own namespace, code is uid 0 and can mount tmpfs, overlay and bind filesystems, for example over `/etc`. None of that is visible outside the namespace.
 - **What stays:**
   - no capabilities and `no-new-privileges`;
   - a read-only root and the resource limits;
   - the egress allowlist and no home or Docker-socket mounts.
+- **Where it applies:** the whole container of a Codex arm, including the Claude orchestrator in `super-team-codex`, not just Codex itself.
 - **Where it doesn't apply:** every other arm, and every grading container, keeps Docker's default profile.
-- **How it's checked:** the self-tests run every escape attempt in a Codex container too, including from inside a new user namespace. The details and reasons are in [docs/DESIGN.md §5.0.1](docs/DESIGN.md#501-container-hardening).
+- **How it's checked:** the self-tests run every escape attempt in a Codex container too, including from inside a new user namespace, and count only effects visible outside it. Before every Codex trial, a probe checks that Codex's sandbox actually confines; if not, the trial stops instead of being scored.
+- **Hosts with AppArmor or SELinux:** only Docker Desktop on WSL2 has been tested. On native Linux with Docker's AppArmor profile, Codex's sandbox will probably still not start. Codex arms there would need a further relaxation, which we won't make without asking.
+
+The details and reasons are in [docs/DESIGN.md §5.0.1](docs/DESIGN.md#501-container-hardening).
 
 ## How to verify
 

@@ -9,15 +9,20 @@ Usage:
       [--claude-token-file F] [--proxy http://bench-proxy-m0:3128] \
       [--seed SRC:DST ...] [--env NAME=VALUE ...] [--relax FLAG ...] -- CMD...
 
---seed bind-mounts SRC read-only at DST (for example a Codex home to copy in).
---relax adds one extra docker flag (spikes for the Codex sandbox only); every
-use is printed so it can't go unnoticed.
+--seed bind-mounts SRC read-only at DST, which must be under /seed. SRC may not
+be /, $HOME or any parent of $HOME.
+--relax accepts only `--security-opt=seccomp=<existing file>` (the Codex
+sandbox profile); every use is printed so it can't go unnoticed.
+--network accepts only `none` or a network named bench-egress*.
+The token file must be mode 0600 and hold an `sk-ant-oat01-` token.
+Assumes the host user is uid 1000 (the container runs as 1000:1000).
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,6 +31,23 @@ IMAGE = "swe-bench-base:m0"
 NETWORK = "bench-egress-m0"
 ENV_ALLOW = {"CLAUDE_CODE_OAUTH_TOKEN", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy",
              "RUST_LOG", "CODEX_HOME", "CLAUDE_CONFIG_DIR"}
+
+
+def check_args(network: str, seeds: list[str], relax: list[str]) -> None:
+    if network != "none" and not network.startswith("bench-egress"):
+        sys.exit(f"refusing --network {network!r}: only none or bench-egress*")
+    home = os.path.realpath(os.path.expanduser("~"))
+    for s in seeds:
+        src, _, dst = s.partition(":")
+        real = os.path.realpath(src)
+        if real == "/" or home == real or home.startswith(real.rstrip("/") + "/"):
+            sys.exit(f"refusing --seed {src!r}: it is /, $HOME or a parent of $HOME")
+        if not dst.startswith("/seed/"):
+            sys.exit(f"refusing --seed destination {dst!r}: must be under /seed/")
+    for r in relax:
+        prefix = "--security-opt=seccomp="
+        if not r.startswith(prefix) or not os.path.isfile(r[len(prefix):]):
+            sys.exit(f"refusing --relax {r!r}: only {prefix}<existing profile file>")
 
 
 def build_argv(trial: str, out: str, env_file: str, network: str, seeds: list[str],
@@ -64,10 +86,16 @@ def main() -> int:
     a = ap.parse_args()
     cmd = a.cmd[1:] if a.cmd[:1] == ["--"] else a.cmd
 
+    check_args(a.network, a.seed, a.relax)
     env: dict[str, str] = {}
     if a.claude_token_file:
+        if stat.S_IMODE(os.stat(a.claude_token_file).st_mode) != 0o600:
+            sys.exit("token file must be mode 0600")
         with open(a.claude_token_file) as f:
-            env["CLAUDE_CODE_OAUTH_TOKEN"] = f.read().strip()
+            token = f.read().strip()
+        if not token.startswith("sk-ant-oat01-"):
+            sys.exit("token file does not hold a `claude setup-token` OAuth token")
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
     if a.proxy:
         env["HTTPS_PROXY"] = env["https_proxy"] = a.proxy
     for kv in a.env:

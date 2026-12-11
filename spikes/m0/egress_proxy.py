@@ -7,7 +7,8 @@ CLI contacts shows up in the log, and anything that ignores the proxy fails.
 
 Modes:
   --log-only         allow every CONNECT and log it (used to discover hosts)
-  --allow h1,h2,...  allow only these hostnames (exact match), deny the rest
+  --allow h1,h2,...  allow only these hostnames (exact match), deny the rest;
+                     --allow '' denies everything (used for the API-key probe)
 
 This is a spike, not the M1 proxy: no plain-HTTP forwarding, no IP checks
 after DNS resolution, and no limits. Standard library only.
@@ -97,7 +98,7 @@ def main() -> None:
     args = ap.parse_args()
     Handler.allow = None if args.log_only else frozenset(h for h in args.allow.split(",") if h)
     log({"event": "start", "mode": "log-only" if args.log_only else "allowlist",
-         "allow": sorted(Handler.allow) if Handler.allow else None})
+         "allow": None if Handler.allow is None else sorted(Handler.allow)})
     with Server(("0.0.0.0", args.port), Handler) as srv:
         srv.serve_forever()
 

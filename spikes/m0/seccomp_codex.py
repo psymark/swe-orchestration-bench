@@ -4,9 +4,10 @@ Usage: python3 -I spikes/m0/seccomp_codex.py <docker-default.json> <out.json> [S
 
 Copies Docker's default profile unchanged and appends one rule that allows the
 given syscalls unconditionally (default: the set M0 found to be minimal).
-Docker's default only allows these with CAP_SYS_ADMIN (or, for clone, without
-namespace flags), and the hardened profile drops every capability, so bwrap
-cannot create its user namespace.
+Docker's default allows unshare, mount and umount2 only with CAP_SYS_ADMIN,
+allows clone only without namespace flags, and never allows pivot_root. The
+hardened profile drops every capability, so bwrap cannot create its user
+namespace.
 
 The input is the profile vendored into the Docker engine in use, for example
 moby/moby@docker-v29.10.1 vendor/github.com/moby/profiles/seccomp/default.json.
