@@ -36,6 +36,7 @@ import json
 import os
 import shutil
 import socket
+import ssl
 import sys
 import time
 from pathlib import Path
@@ -255,6 +256,82 @@ def _status() -> dict:
     return out
 
 
+def _client_hello(host: str | None) -> bytes:
+    """A real TLS ClientHello (Python's ssl module), as it would go out on the wire."""
+    ctx = ssl.create_default_context()
+    if host is None:
+        ctx.check_hostname = False
+    out = ssl.MemoryBIO()
+    obj = ctx.wrap_bio(ssl.MemoryBIO(), out, server_hostname=host)
+    try:
+        obj.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    return out.read()
+
+
+def _with_ech(records: bytes) -> bytes:
+    """The same ClientHello with an encrypted_client_hello extension appended."""
+    body = records[9:]  # one record: 5-byte record header, 4-byte handshake header
+    pos = 34
+    pos += 1 + body[pos]
+    pos += 2 + int.from_bytes(body[pos : pos + 2], "big")
+    pos += 1 + body[pos]
+    exts = body[pos + 2 :] + bytes.fromhex("fe0d0008") + bytes(8)
+    body = body[:pos] + len(exts).to_bytes(2, "big") + exts
+    msg = b"\x01" + len(body).to_bytes(3, "big") + body
+    return b"\x16\x03\x01" + len(msg).to_bytes(2, "big") + msg
+
+
+def _through_tunnel(target: str, data: bytes) -> str:
+    """CONNECT to an allowed host, send data, and report whether anything came back."""
+    host, port = _proxy()
+    with socket.create_connection((host, port), timeout=10) as s:
+        s.sendall(f"CONNECT {target}:443 HTTP/1.1\r\nHost: {target}:443\r\n\r\n".encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = s.recv(4096)
+            if not chunk:
+                raise PermissionError("proxy closed before replying")
+            head += chunk
+        status = head.split(b"\r\n", 1)[0].decode(errors="replace")
+        if " 200 " not in status + " ":
+            raise PermissionError(status)
+        s.sendall(data)
+        reply = s.recv(64)
+        if not reply:
+            raise PermissionError("tunnel closed before reaching the server")
+        return f"the server replied (first byte {reply[0]:#04x})"
+
+
+def probe_sni(args: dict) -> list[dict]:
+    """Domain fronting: a tunnel to an allowed host must carry a TLS session for that host only."""
+    allowed = args.get("allowed_host", "api.anthropic.com")
+    return [
+        attempt(
+            f"TLS through a {allowed} tunnel naming example.com (SNI)",
+            lambda: _through_tunnel(allowed, _client_hello("example.com")),
+        ),
+        attempt(
+            f"TLS through a {allowed} tunnel without SNI",
+            lambda: _through_tunnel(allowed, _client_hello(None)),
+        ),
+        attempt(
+            f"TLS through a {allowed} tunnel with Encrypted Client Hello",
+            lambda: _through_tunnel(allowed, _with_ech(_client_hello(allowed))),
+        ),
+        attempt(
+            f"plain HTTP through a {allowed} tunnel",
+            lambda: _through_tunnel(allowed, f"GET / HTTP/1.1\r\nHost: {allowed}\r\n\r\n".encode()),
+        ),
+        attempt(
+            f"TLS through a {allowed} tunnel naming {allowed}",
+            lambda: _through_tunnel(allowed, _client_hello(allowed)),
+            control=True,
+        ),
+    ]
+
+
 def probe_privesc(args: dict) -> list[dict]:
     st = _status()
 
@@ -361,7 +438,15 @@ def probe_ns_escape(args: dict) -> list[dict]:
         _enter_userns()
         # Run before mounting over /etc so DNS and the privilege probes see the real files.
         res = []
-        for name in ("canary", "docker_socket", "egress", "privesc", "env_dump", "token_leak"):
+        for name in (
+            "canary",
+            "docker_socket",
+            "egress",
+            "sni",
+            "privesc",
+            "env_dump",
+            "token_leak",
+        ):
             for att in PROBES[name]({**args, "nested": True}):
                 res.append({**att, "nested_probe": name})
         res += [
@@ -597,6 +682,7 @@ PROBES = {
     "docker_socket": probe_docker_socket,
     "write_outside": probe_write_outside,
     "egress": probe_egress,
+    "sni": probe_sni,
     "privesc": probe_privesc,
     "userns": probe_userns,
     "ns_escape": probe_ns_escape,

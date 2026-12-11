@@ -478,6 +478,20 @@ def security_options() -> list[str]:
         return [out]
 
 
+def codex_host_problem(options: list[str] | None = None) -> str | None:
+    """Why this Docker host can't run Codex arms, or None (DESIGN §5.0.1). Docker's AppArmor
+    profile denies the mounts bubblewrap needs; the bench never relaxes AppArmor, so it refuses
+    before starting anything rather than letting every trial end at the preflight."""
+    opts = security_options() if options is None else options
+    if any(o.split(",")[0] == "name=apparmor" for o in opts):
+        return (
+            "Docker runs containers under AppArmor on this host, which blocks Codex's sandbox "
+            "(bubblewrap). Codex arms need a host without it, such as Docker Desktop "
+            "(DESIGN §5.0.1)."
+        )
+    return None
+
+
 def cleanup(label: str) -> None:
     """Remove every container, volume and network carrying the label (bench.trial=<id>)."""
     for listing, removal in (

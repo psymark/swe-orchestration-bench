@@ -2,7 +2,7 @@
 
 This bench runs AI agents with full permissions, code from third-party datasets, and code the agents write, all on your own computer. It's built so that none of that can reach your files, your other credentials, your network or your money. The full threat model is in [docs/DESIGN.md §5](docs/DESIGN.md#5-security).
 
-> **Status: M2 in progress.** The guarantees below are enforced by the harness, and `python3 -m bench selftest` checks them: it needs no credentials and makes no model calls. Arms that use Codex arrive with the `codex` runner, later in M2.
+> **Status: M2.** The guarantees below are enforced by the harness, and `python3 -m bench selftest` checks them: it needs no credentials and makes no model calls.
 
 ## What the bench will never do
 
@@ -10,6 +10,8 @@ This bench runs AI agents with full permissions, code from third-party datasets,
 - Mount the Docker socket, or run a container with `--privileged` or host networking.
 - Put an API key into a container. Runs use your Claude and ChatGPT subscriptions through the official CLIs only.
 - Let a container reach anything except the model providers' hosts: not your machine's own services and not your LAN. Grading has no network at all.
+- Let a tunnel to an allowed host carry a TLS session for another name. The proxy closes it unless the TLS server name is the allowed host, and refuses every form of encrypted server name and plain HTTP.
+- Let a trial change your Codex bench login. Each trial gets a copy, and nothing from it comes back: the bench records only whether the copy was changed or deleted. Codex can't refresh the login inside a trial, so you renew it yourself when it expires.
 - Put the trial token in a command line or echo a rejected request into proxy logs. Before publishing, the harness redacts known credentials in file contents and drops files and directories with credential-bearing names.
 - Pass Docker client proxy credentials to a trial. The profile overrides all ten proxy variables and the self-test checks the actual environment.
 - Run code from a dataset (Dockerfiles, test scripts, solutions) anywhere but inside a container.
@@ -29,7 +31,7 @@ Codex runs every command inside its own sandbox (bubblewrap), which needs a Linu
 - **Where it applies:** the whole container of a Codex arm, including the Claude orchestrator in `super-team-codex`, not just Codex itself.
 - **Where it doesn't apply:** every other arm, and every grading container, keeps Docker's default profile.
 - **How it's checked:** the self-tests run every escape attempt in a Codex container too, including from inside a new user namespace, and count only effects visible outside it. Before every Codex trial, the outer container must connect to its proxy and the inner sandbox must fail to reach that same numeric address. A failed control or confinement check stops the trial before scoring.
-- **Hosts with AppArmor or SELinux:** Docker Desktop on WSL2 ran the full suite. Ubuntu 24.04 CI denied bubblewrap’s mount propagation step. When AppArmor is active and bubblewrap reports a namespace or mount permission denial before the probe can run, the self-test verifies that the trial stopped without scoring and reports the Codex attacks as unsupported. Run the full suite on a compatible host to verify that profile. The harness never relaxes AppArmor to run these checks.
+- **Hosts with AppArmor or SELinux:** Docker Desktop on WSL2 ran the full suite. Ubuntu 24.04 CI denied bubblewrap’s mount propagation step. When AppArmor is active and bubblewrap reports a namespace or mount permission denial before the probe can run, the self-test verifies that the trial stopped without scoring and reports the Codex attacks as unsupported. Run the full suite on a compatible host to verify that profile. The harness never relaxes AppArmor: `bench run` refuses an arm that uses Codex on a host where Docker reports AppArmor, before starting anything.
 
 The details and reasons are in [docs/DESIGN.md §5.0.1](docs/DESIGN.md#501-container-hardening).
 
@@ -38,7 +40,7 @@ The details and reasons are in [docs/DESIGN.md §5.0.1](docs/DESIGN.md#501-conta
 - Redaction checks literal credentials and known token patterns. An agent can encode or split secrets, so keep raw artifacts private and review results before sharing.
 - The work volume has no quota. A watchdog stops the agent when `/work` passes its size or file-count limit, when anything under it can't be measured, or when Docker storage falls under a 5 GiB or 500,000-inode reserve. It checks every few seconds, so a fast writer can overshoot by what it writes in one interval.
 - Token counts come from files the agent can write. It can inflate its own count, and it can hide usage it deletes before the watchdog reads it. Nothing it does lowers a count already read, and an unknown model name is charged at the highest price.
-- The proxy checks the CONNECT host and destination address. It does not inspect TLS SNI.
+- The proxy checks the CONNECT host, the destination address and the TLS server name. It can't see the HTTP `Host` header inside the encrypted session, so a front end that routes by that header rather than by server name could still be reached through an allowed tunnel. Only the providers' own API hosts are allowed.
 - Submitted code runs in the test process. Grade tamper flags are heuristics. Keep results private because failure output can include hidden test excerpts.
 - SIGKILL can leave containers running. Starting another trial in the same checkout reaps resources from abandoned trials.
 

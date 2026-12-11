@@ -13,6 +13,7 @@ from typing import BinaryIO
 from bench.arm import Arm
 from bench.errors import BenchError
 from bench.paths import REPO_ROOT
+from bench.runners import codex
 from bench.runners.base import RunnerSpec
 
 TOKEN_FILE = REPO_ROOT / "local" / "secrets" / "claude-oauth-token"
@@ -35,7 +36,7 @@ def read_token(path: Path = TOKEN_FILE) -> str:
     return tok
 
 
-def spec(arm: Arm, token_file: Path | None = None) -> RunnerSpec:
+def spec(arm: Arm, token_file: Path | None = None, codex_master: Path | None = None) -> RunnerSpec:
     if arm.claude is None:
         raise BenchError(f"arm {arm.id} has no claude model")
     tok = read_token(token_file or TOKEN_FILE)
@@ -46,13 +47,16 @@ def spec(arm: Arm, token_file: Path | None = None) -> RunnerSpec:
     }
     if arm.claude.effort:
         env["BENCH_EFFORT"] = arm.claude.effort
-    return RunnerSpec(
+    s = RunnerSpec(
         allowlist=list(ALLOWLIST),
         env=env,
         secrets=[tok],
-        preflight=["env", "claude", "codex-sandbox"] if arm.uses_codex else ["env", "claude"],
+        preflight=["env", "claude"],
         seed_claude=dict(arm.install.items()),
     )
+    if arm.uses_codex:  # an orchestrator that launches Codex workers (DESIGN §2)
+        codex.add_login(s, codex_master)
+    return s
 
 
 MAX_EVENT_BYTES = 4 << 20

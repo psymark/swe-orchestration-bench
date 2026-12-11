@@ -21,6 +21,8 @@ import re
 import secrets
 import shutil
 import socket
+import stat
+import sys
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -28,12 +30,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
 
-from bench import grade, images, pricing, provenance, sandbox, watchdog
+from bench import codex_auth, grade, images, pricing, provenance, sandbox, watchdog
 from bench.arm import INSTALL_SKIP, Arm
 from bench.errors import BenchError, SetupError
 from bench.paths import REPO_ROOT, tree_files
 from bench.probes import super_team
-from bench.runners import claude_code, command, fake
+from bench.runners import claude_code, codex, command, fake
 from bench.runners.base import RunnerSpec
 from bench.security import profile
 from bench.security.redact import Redactor
@@ -66,6 +68,8 @@ class TrialOptions:
     run_grade: bool = True
     force_default_seccomp: bool = False  # proves a broken Codex sandbox aborts the trial
     claude_token_file: Path | None = None  # default: local/secrets/claude-oauth-token
+    codex_master: Path | None = None  # default: local/secrets/codex-home/auth.json
+    allowlist: list[str] | None = None  # self-tests only: replaces the runner's allowlist
     limits: dict = field(default_factory=dict)  # watchdog.Limits overrides, for self-tests
 
 
@@ -90,9 +94,11 @@ def render_prompt(arm: Arm, task: Task) -> str:
 
 def runner_spec(arm: Arm, opts: TrialOptions) -> RunnerSpec:
     if arm.runner == "claude-code":
-        return claude_code.spec(arm, opts.claude_token_file)
+        return claude_code.spec(arm, opts.claude_token_file, opts.codex_master)
+    if arm.runner == "codex":
+        return codex.spec(arm, opts.codex_master)
     if arm.runner == "command":
-        return command.spec(arm, opts.claude_token_file)
+        return command.spec(arm, opts.claude_token_file, opts.codex_master)
     if arm.runner == "fake":
         return fake.spec(arm)
     raise BenchError(f"runner {arm.runner} is not available yet")
@@ -101,6 +107,8 @@ def runner_spec(arm: Arm, opts: TrialOptions) -> RunnerSpec:
 def summarize(arm: Arm, stdout: BinaryIO) -> dict:
     if arm.runner == "claude-code":
         return claude_code.summarize(stdout)
+    if arm.runner == "codex":
+        return codex.summarize(stdout)
     if arm.runner == "command":
         return command.summarize(stdout)
     return fake.summarize(stdout)
@@ -169,6 +177,23 @@ def _copy_seed(src: Path, dst: Path) -> None:
     else:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
+
+
+def _take_login_state(collected: Path) -> dict | None:
+    """The collector's report on the trial's Codex login (present, sha256), kept out of the
+    published files: the record says only whether the login changed."""
+    p = collected / "codex-auth.json"
+    try:
+        st = p.lstat()
+        doc = _json_or_none(p) if stat.S_ISREG(st.st_mode) and st.st_size < 4096 else None
+    except OSError:
+        return None
+    finally:
+        p.unlink(missing_ok=True)
+    if not isinstance(doc, dict) or not isinstance(doc.get("present"), bool):
+        return None
+    sha = doc.get("sha256")
+    return {"present": doc["present"], "sha256": sha if isinstance(sha, str) else None}
 
 
 def _egress_summary(log: BinaryIO) -> dict:
@@ -247,6 +272,7 @@ class Trial:
         self.roots = [CONTAINER_DIR, USAGE_DIR, task.root, self.raw]
         self.record: dict = {}
         self.watch: watchdog.Watchdog | None = None
+        self.login_state: dict | None = None  # from the collector: is the Codex login intact?
 
     # -- helpers -----------------------------------------------------------------------------
 
@@ -314,7 +340,17 @@ class Trial:
             spec = runner_spec(self.arm, self.opts)
             spec.env.update(self.opts.extra_env)
             spec.secrets += self.opts.extra_secrets
+            if self.opts.allowlist is not None:
+                spec.allowlist = list(self.opts.allowlist)
             spec.allowlist += self.opts.extra_allow
+            if "auth.json" in spec.codex_files:
+                limits = dataclasses.replace(
+                    watchdog.Limits.for_task(self.task), **self.opts.limits
+                )
+                login = codex_auth.parse(spec.codex_files["auth.json"])
+                why = codex_auth.expiry_problem(login, limits.wall_s)
+                if why:
+                    raise SetupError(why)
             seccomp_path, seccomp_sha = (None, None)
             if not self.opts.force_default_seccomp:
                 seccomp_path, seccomp_sha = agent_seccomp(self.arm, self.raw)
@@ -352,6 +388,13 @@ class Trial:
                     self.watch.lower_bound() if self.watch else None,
                     agent_reason == "completed",
                 )
+                if "auth.json" in spec.codex_files:
+                    rec["codex_login"] = self._codex_login(spec)
+                if self.arm.codex is not None:
+                    models = rec["usage"]["codex"]["audit"]["models"]
+                    rec["usage"]["codex"]["model_mismatch"] = sorted(
+                        m for m in models if m != self.arm.codex.model
+                    )
                 if not rec["usage"]["codex"]["audit"]["ok"] and collected is not None:
                     # Codex usage without proof of a subscription is unscored (§5.1).
                     rec["exit_reason"] = "audit_failed"
@@ -397,15 +440,26 @@ class Trial:
             (seed / "fake.json").write_bytes(spec.fake_script)
         if spec.command:
             (seed / "command.json").write_text(json.dumps(list(spec.command)))
-        sandbox.volume_create(self.vol, self.label)
-        mounts = [
-            self._m("volume", self.vol, "/work"),
-            self._m("bind", self.task.repo_dir, "/task/repo"),
-            self._m("bind", seed, "/seed"),
-            self._m("bind", CONTAINER_DIR, "/bench"),
-        ]
-        name, argv = self._offline("prepare", mounts, ["python3", "-I", "/bench/prepare.py"])
-        res, out, err = self._run("prepare", name, argv, 300)
+        try:
+            for name, data in spec.codex_files.items():
+                if name in spec.seed_codex:  # the arm may not replace the login or its config
+                    raise SetupError(f"arm {self.arm.id} installs {name}, which the bench writes")
+                (seed / "codex").mkdir(mode=0o700, exist_ok=True)
+                fd = os.open(seed / "codex" / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+            sandbox.volume_create(self.vol, self.label)
+            mounts = [
+                self._m("volume", self.vol, "/work"),
+                self._m("bind", self.task.repo_dir, "/task/repo"),
+                self._m("bind", seed, "/seed"),
+                self._m("bind", CONTAINER_DIR, "/bench"),
+            ]
+            name, argv = self._offline("prepare", mounts, ["python3", "-I", "/bench/prepare.py"])
+            res, out, err = self._run("prepare", name, argv, 300)
+        finally:
+            for fname in spec.codex_files:  # the login now lives only in the trial volume
+                (seed / "codex" / fname).unlink(missing_ok=True)
         info = _json_or_none(out)
         if res.exit_code != 0 or res.truncated or res.timed_out or not info:
             raise SetupError(f"prepare failed: {_tail(err)}")
@@ -549,6 +603,24 @@ class Trial:
             "watchdog": dog.summary(),
         }
 
+    def _codex_login(self, spec: RunnerSpec) -> dict:
+        """Did the trial keep its copy of the bench login as given? The copy never comes back
+        (DESIGN §5.1): Codex can't refresh it inside a trial, so a change means something else
+        rewrote or deleted it, for example Codex logging out when it sees an API key."""
+        state = self.login_state
+        if state is None:
+            out = {"present": None, "changed": None}
+        else:
+            given = codex_auth.digest(spec.codex_files["auth.json"])
+            out = {"present": state["present"], "changed": state["sha256"] != given}
+        if out["changed"] is not False:
+            what = "deleted" if out["present"] is False else "changed"
+            print(
+                f"warning: the trial's Codex login was {what} (the bench login is untouched)",
+                file=sys.stderr,
+            )
+        return out
+
     def _stop_proxy(self) -> dict:
         path = self.raw / "egress.jsonl"
         sandbox.save_logs(self.proxy, path)
@@ -566,9 +638,12 @@ class Trial:
         ]
         name, argv = self._offline("collect", mounts, ["python3", "-I", "/bench/collect.py"])
         (self.raw / "collect").mkdir(mode=0o700)
-        res = sandbox.run_to_tar(
-            argv, name, dest, timeout_s=600, stderr_path=self.raw / "collect" / "stderr"
-        )
+        try:
+            res = sandbox.run_to_tar(
+                argv, name, dest, timeout_s=600, stderr_path=self.raw / "collect" / "stderr"
+            )
+        finally:
+            self.login_state = _take_login_state(dest)
         if res.exit_code != 0 or res.timed_out or res.truncated:
             detail = _tail(self.raw / "collect" / "stderr")
             raise BenchError(f"collect failed ({res}): {detail}")
@@ -643,10 +718,12 @@ class Trial:
             if path.is_file():
                 n += red.copy_file(path, self.results / path.name)
         rec = self.record
-        record_bytes, c = red.redact(json.dumps(rec, sort_keys=True).encode())
+        # Field by field, not on the serialized bytes: a secret that looks like JSON syntax
+        # must not be able to break the record.
+        rec_final, c = _redact_fields(red, rec)
         n += c
         findings = red.scan_tree(self.results)
-        rec_final = json.loads(record_bytes)
+        findings += red.scan(json.dumps(rec_final, sort_keys=True).encode())
         rec_final["redaction"] = {"replacements": n, "residual_findings": len(findings)}
         rec_final["results_dir"] = str(self.results.relative_to(REPO_ROOT))
         (self.results / "record.json").write_text(json.dumps(rec_final, indent=1, sort_keys=True))
@@ -656,6 +733,25 @@ class Trial:
         self.record.update(rec_final)
         if not self.opts.keep_raw and "cleanup_error" not in rec:
             shutil.rmtree(self.raw, ignore_errors=True)
+
+
+def _redact_fields(red: Redactor, value: object) -> tuple[object, int]:
+    """Redact every string, keys included, in a JSON-shaped value. Returns (copy, replacements)."""
+    if isinstance(value, str):
+        data, n = red.redact(value.encode("utf-8", "surrogatepass"))
+        return data.decode("utf-8", "surrogatepass"), n
+    if isinstance(value, dict):
+        out, total = {}, 0
+        for k, v in value.items():
+            k2, a = _redact_fields(red, str(k))
+            v2, b = _redact_fields(red, v)
+            out[k2] = v2
+            total += a + b
+        return out, total
+    if isinstance(value, (list, tuple)):
+        items = [_redact_fields(red, v) for v in value]
+        return [v for v, _ in items], sum(c for _, c in items)
+    return value, 0
 
 
 def host_ips() -> list[str]:

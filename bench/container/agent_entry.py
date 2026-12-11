@@ -42,6 +42,12 @@ def main() -> None:
             argv += ["--effort", os.environ["BENCH_EFFORT"]]
     elif runner == "fake":
         argv = ["python3", "-I", "/bench/fake_agent.py", "/work/.bench/fake.json"]
+    elif runner == "codex":
+        argv = ["codex", "exec", "--json", "-s", "workspace-write"]
+        argv += ["-m", os.environ["BENCH_CODEX_MODEL"]]
+        if os.environ.get("BENCH_CODEX_EFFORT"):
+            argv += ["-c", f'model_reasoning_effort="{os.environ["BENCH_CODEX_EFFORT"]}"']
+        argv.append("-")  # the prompt, from stdin
     elif runner == "command":
         argv = command_argv()
         os.environ["BENCH_PROMPT_FILE"] = PROMPT

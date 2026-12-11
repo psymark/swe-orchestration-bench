@@ -14,7 +14,7 @@ from bench.paths import REPO_ROOT, tree_files, tree_sha256, tree_size
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}$")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-RUNNERS = ("claude-code", "command", "fake")  # codex arrives with the codex runner (M2)
+RUNNERS = ("claude-code", "codex", "command", "fake")
 PROBES = ("super_team",)
 MAX_COMMAND_BYTES = 8192
 MAX_INSTALL_BYTES = 20 << 20
@@ -210,6 +210,8 @@ def load_arm(path: Path) -> Arm:
 
     if runner == "claude-code" and claude is None:
         raise FormatError(f"{path}: runner claude-code needs a claude: {{model: …}} block")
+    if runner == "codex" and (codex is None or claude is not None):
+        raise FormatError(f"{path}: runner codex needs a codex: {{model: …}} block and no claude:")
     if runner == "fake" and fake_script is None:
         raise FormatError(f"{path}: runner fake needs fake: {{script: …}}")
     if runner != "fake" and fake_script is not None:

@@ -4,7 +4,11 @@ Agent containers sit on an --internal Docker network whose only other member is 
 get HTTPS_PROXY pointing here. The proxy accepts only `CONNECT <host>:443` for hostnames on the
 allowlist (exact match), resolves the name itself, refuses unless every address is publicly
 routable (no loopback, LAN, link-local, metadata or Docker host addresses), and connects to the
-address it checked. Every decision is logged as one JSON line on stdout.
+address it checked. After `200`, the client's first bytes must be a TLS ClientHello whose single
+server name (SNI) is the CONNECT host, without Encrypted Client Hello. Otherwise the tunnel closes
+before anything reaches the upstream server. Without this check, a client could CONNECT to an
+allowed host and then name another site on the same shared front end. Every decision is logged
+as one JSON line on stdout; nothing the client sent is ever echoed into the log.
 
 Standard library only; run with `python3 -I`.
 """
@@ -28,6 +32,16 @@ HOST_RE = re.compile(
 MAX_HEAD = 8192
 IDLE_TIMEOUT = 1800
 MAX_CONNS = 64
+MAX_HELLO = 1 << 16  # a ClientHello with post-quantum key shares is a few KiB
+MAX_HELLO_READ = MAX_HELLO + 16 * 5 + 16384  # the message, its record headers, one spare record
+EXT_SNI = 0x0000
+EXT_ECH = 0xFE0D
+EXT_ECH_OUTER = 0xFD00
+# Every code point that has carried an encrypted server name: ECH and its drafts (0xfe08-0xfe0d,
+# ech_outer_extensions 0xfd00) and the older ESNI drafts (0xffce, 0xff02). A front end that still
+# honours a draft could route by the hidden name, so all of them are refused.
+EXT_ENCRYPTED = frozenset({*range(0xFE08, 0xFE0E), EXT_ECH_OUTER, 0xFFCE, 0xFF02})
+HELLO_DEADLINE_S = 30  # the whole ClientHello must arrive within this, however it trickles
 _lock = threading.Lock()
 _active = 0
 
@@ -74,6 +88,87 @@ def decide(target: str, allow: frozenset[str]) -> tuple[str, int, str | None]:
     if host not in allow:
         return host, port, "not-allowlisted"
     return host, port, None
+
+
+class NeedMore(Exception):
+    """The ClientHello hasn't fully arrived yet."""
+
+
+class EncryptedHello(ValueError):
+    """Encrypted Client Hello hides the real server name, so it is refused."""
+
+
+def client_hello(buf: bytes) -> bytes:
+    """The ClientHello handshake message, reassembled from TLS records at the start of buf."""
+    body = b""
+    i = 0
+    while True:
+        if len(buf) < i + 5:
+            raise NeedMore
+        ctype, major, length = buf[i], buf[i + 1], int.from_bytes(buf[i + 3 : i + 5], "big")
+        if ctype != 0x16 or major != 3 or not 0 < length <= 16384:
+            raise ValueError("not a TLS handshake record")
+        if len(buf) < i + 5 + length:
+            raise NeedMore
+        body += buf[i + 5 : i + 5 + length]
+        i += 5 + length
+        if len(body) >= 4:
+            if body[0] != 1:
+                raise ValueError("first handshake message is not a ClientHello")
+            need = 4 + int.from_bytes(body[1:4], "big")
+            if need > MAX_HELLO:
+                raise ValueError("ClientHello too large")
+            if len(body) >= need:
+                return body[4:need]
+
+
+def _vec(data: bytes, pos: int, width: int) -> tuple[bytes, int]:
+    n = int.from_bytes(data[pos : pos + width], "big")
+    end = pos + width + n
+    if len(data) < pos + width or end > len(data):
+        raise ValueError("truncated ClientHello")
+    return data[pos + width : end], end
+
+
+def server_name(hello: bytes) -> str:
+    """The single host_name in the SNI extension. Refuses ECH, duplicates and anything odd."""
+    pos = 2 + 32  # legacy_version, random
+    _, pos = _vec(hello, pos, 1)  # session id
+    _, pos = _vec(hello, pos, 2)  # cipher suites
+    _, pos = _vec(hello, pos, 1)  # compression methods
+    exts, pos = _vec(hello, pos, 2)
+    if pos != len(hello):
+        raise ValueError("trailing bytes after extensions")
+    names = []
+    seen = set()
+    p = 0
+    while p < len(exts):
+        if len(exts) < p + 4:
+            raise ValueError("truncated extension")
+        etype = int.from_bytes(exts[p : p + 2], "big")
+        data, p = _vec(exts, p + 2, 2)
+        if etype in seen:
+            raise ValueError("duplicate extension")
+        seen.add(etype)
+        if etype in EXT_ENCRYPTED:
+            raise EncryptedHello("encrypted ClientHello")
+        if etype == EXT_SNI:
+            lst, end = _vec(data, 0, 2)
+            if end != len(data):
+                raise ValueError("bad server_name extension")
+            q = 0
+            while q < len(lst):
+                kind = lst[q]
+                name, q = _vec(lst, q + 1, 2)
+                if kind != 0:
+                    raise ValueError("unknown server name type")
+                names.append(name)
+    if len(names) != 1:
+        raise ValueError("no SNI" if not names else "several SNI names")
+    try:
+        return names[0].decode("ascii").lower()
+    except UnicodeDecodeError:
+        raise ValueError("SNI is not ASCII") from None
 
 
 class Handler(socketserver.BaseRequestHandler):
@@ -129,6 +224,15 @@ class Handler(socketserver.BaseRequestHandler):
             log({"event": "deny", "client": client, "reason": why})
             self._reply(403, "Forbidden")
             return
+        try:
+            c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        except OSError:
+            return
+        hello, why = self._client_hello(head.split(b"\r\n\r\n", 1)[1], host)
+        if why is not None:
+            # After 200 the only refusal left is closing the tunnel. Nothing reached upstream.
+            log({"event": "deny", "client": client, "host": host, "port": port, "reason": why})
+            return
         upstream = None
         for a in addrs:
             try:
@@ -146,7 +250,6 @@ class Handler(socketserver.BaseRequestHandler):
                     "reason": "connect-failed",
                 }
             )
-            self._reply(502, "Bad Gateway")
             return
         t0 = time.time()
         log(
@@ -159,11 +262,10 @@ class Handler(socketserver.BaseRequestHandler):
             }
         )
         try:
-            c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            rest = head.split(b"\r\n\r\n", 1)[1]
-            if rest:
-                upstream.sendall(rest)
+            upstream.sendall(hello)
             up, down = self._relay(c, upstream)
+        except OSError:
+            up = down = 0
         finally:
             upstream.close()
         log(
@@ -175,6 +277,41 @@ class Handler(socketserver.BaseRequestHandler):
                 "seconds": round(time.time() - t0, 1),
             }
         )
+
+    def _client_hello(self, buf: bytes, host: str) -> tuple[bytes, str | None]:
+        """Read until a whole ClientHello has arrived; (bytes read, deny reason or None)."""
+        c = self.request
+        deadline = time.monotonic() + HELLO_DEADLINE_S
+        while True:
+            try:
+                hello = client_hello(buf)
+                break
+            except NeedMore:
+                pass
+            except ValueError:
+                return buf, "not-tls-client-hello"
+            if len(buf) > MAX_HELLO_READ:
+                return buf, "not-tls-client-hello"
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return buf, "no-client-hello"
+            try:
+                c.settimeout(min(15, left))
+                chunk = c.recv(16384)
+            except OSError:
+                return buf, "no-client-hello"
+            if not chunk:
+                return buf, "no-client-hello"
+            buf += chunk
+        try:
+            name = server_name(hello)
+        except EncryptedHello:
+            return buf, "ech"
+        except ValueError:
+            return buf, "bad-sni"
+        if name.rstrip(".") != host:
+            return buf, "sni-mismatch"
+        return buf, None
 
     @staticmethod
     def _relay(a: socket.socket, b: socket.socket) -> tuple[int, int]:

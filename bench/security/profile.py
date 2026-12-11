@@ -60,6 +60,8 @@ ENV_ALLOW = frozenset(
         "BENCH_FAKE_SCRIPT",
         "BENCH_MODEL",
         "BENCH_EFFORT",
+        "BENCH_CODEX_MODEL",
+        "BENCH_CODEX_EFFORT",
     }
 )
 ENV_DENY_RE = re.compile(

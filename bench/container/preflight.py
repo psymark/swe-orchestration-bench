@@ -138,13 +138,44 @@ def check_codex_sandbox() -> dict:
     }
 
 
-CHECKS = {"env": check_env, "claude": check_claude, "codex-sandbox": check_codex_sandbox}
+CODEX_BIN = ["codex"]
+CODEX_STATUS = {
+    "Logged in using ChatGPT": "chatgpt",
+    "Logged in using an API key": "api-key",
+    "Not logged in": "not-logged-in",
+}
+
+
+def check_codex() -> dict:
+    """§5.1: the trial's Codex must be logged in with ChatGPT. The status line of an API-key
+    login carries part of the key, so only a fixed label is recorded."""
+    try:
+        cp = subprocess.run(
+            [*CODEX_BIN, "login", "status"], capture_output=True, timeout=60, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "error": e.__class__.__name__}
+    text = (cp.stdout + cp.stderr).decode(errors="replace")
+    found = [label for phrase, label in CODEX_STATUS.items() if phrase in text]
+    status = found[0] if len(found) == 1 else "unrecognized"
+    return {"ok": cp.returncode == 0 and status == "chatgpt", "status": status}
+
+
+CHECKS = {
+    "env": check_env,
+    "claude": check_claude,
+    "codex": check_codex,
+    "codex-sandbox": check_codex_sandbox,
+}
 
 
 def main() -> None:
     args = sys.argv[1:]
     if args[:1] == ["--claude-bin"]:  # self-tests only: a stub that fakes `claude auth status`
         CLAUDE_BIN[:] = [args[1]]
+        args = args[2:]
+    if args[:1] == ["--codex-bin"]:  # self-tests only: a stub that fakes `codex login status`
+        CODEX_BIN[:] = [args[1]]
         args = args[2:]
     results = {name: CHECKS[name]() for name in args}
     ok = bool(results) and all(r["ok"] for r in results.values())

@@ -1,0 +1,5 @@
+# Built-in baseline (DESIGN §2): Codex alone, no skills, plain task prompt, on the ChatGPT
+# subscription through the dedicated bench login (§5.1).
+id: solo-codex
+runner: codex
+codex: { model: gpt-6.2-sol, effort: high }

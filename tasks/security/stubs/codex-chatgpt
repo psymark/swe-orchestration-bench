@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fakes `codex login status` for the ChatGPT login the bench requires.
+echo 'Logged in using ChatGPT'

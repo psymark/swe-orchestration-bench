@@ -1,8 +1,11 @@
+import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import socket
+import ssl
 import tarfile
 import tempfile
 import unittest
@@ -26,6 +29,36 @@ def _load_container_script(name):
     return mod
 
 
+def _hello(host: str | None) -> bytes:
+    """A real TLS ClientHello from Python's ssl module, as records."""
+    ctx = ssl.create_default_context()
+    if host is None:
+        ctx.check_hostname = False
+    obj = ctx.wrap_bio(ssl.MemoryBIO(), out := ssl.MemoryBIO(), server_hostname=host)
+    with contextlib.suppress(ssl.SSLWantReadError):
+        obj.do_handshake()
+    return out.read()
+
+
+def _records(msg: bytes, size: int = 16384) -> bytes:
+    return b"".join(
+        b"\x16\x03\x01" + len(msg[i : i + size]).to_bytes(2, "big") + msg[i : i + size]
+        for i in range(0, len(msg), size)
+    )
+
+
+def _with_extension(records: bytes, ext_type: int, data: bytes) -> bytes:
+    """Append one extension to a ClientHello and re-frame it."""
+    body = proxy.client_hello(records)
+    pos = 34
+    pos += 1 + body[pos]
+    pos += 2 + int.from_bytes(body[pos : pos + 2], "big")
+    pos += 1 + body[pos]
+    exts = body[pos + 2 :] + ext_type.to_bytes(2, "big") + len(data).to_bytes(2, "big") + data
+    body = body[:pos] + len(exts).to_bytes(2, "big") + exts
+    return _records(b"\x01" + len(body).to_bytes(3, "big") + body)
+
+
 class ProxyTests(unittest.TestCase):
     allow = frozenset({"api.anthropic.com"})
 
@@ -47,6 +80,101 @@ class ProxyTests(unittest.TestCase):
             self.assertNotIn(token, log.getvalue())
             self.assertEqual(set(event), {"ts", "event", "client", "reason"})
             self.assertIn(sock.sendall.call_args.args[0].split()[1], (b"403", b"405"))
+
+    def test_sni_must_be_the_connect_host(self):
+        good = _hello("api.anthropic.com")
+        self.assertEqual(proxy.server_name(proxy.client_hello(good)), "api.anthropic.com")
+        body = proxy.client_hello(good)
+        split = _records(b"\x01" + len(body).to_bytes(3, "big") + body, 100)
+        self.assertEqual(proxy.server_name(proxy.client_hello(split)), "api.anthropic.com")
+        for cut in (0, 4, 5, 60, len(good) - 1):
+            with self.assertRaises(proxy.NeedMore):
+                proxy.client_hello(good[:cut])
+        cases = {
+            "no SNI": _hello(None),
+            "ECH": _with_extension(good, proxy.EXT_ECH, b"\x00" * 8),
+            "second SNI extension": _with_extension(good, proxy.EXT_SNI, b"\x00\x00"),
+        }
+        for what, data in cases.items():
+            with self.subTest(what), self.assertRaises(ValueError):
+                proxy.server_name(proxy.client_hello(data))
+        for junk in (b"GET / HTTP/1.1\r\n\r\n", b"\x16\x03\x01\x00\x04\x02\x00\x00\x00"):
+            with self.assertRaises(ValueError):
+                proxy.client_hello(junk)
+        huge = b"\x01" + (proxy.MAX_HELLO + 1).to_bytes(3, "big")
+        with self.assertRaises(ValueError):
+            proxy.client_hello(_records(huge))
+
+    def test_sni_refuses_odd_name_lists_and_every_encrypted_name_code_point(self):
+        def sni(*entries: tuple[int, bytes]) -> bytes:
+            lst = b"".join(bytes([k]) + len(n).to_bytes(2, "big") + n for k, n in entries)
+            return len(lst).to_bytes(2, "big") + lst
+
+        bare = _hello(None)
+        cases = {
+            "two names": _with_extension(
+                bare, proxy.EXT_SNI, sni((0, b"api.anthropic.com"), (0, b"example.com"))
+            ),
+            "a non-host_name type": _with_extension(bare, proxy.EXT_SNI, sni((1, b"x"))),
+        }
+        good = _hello("api.anthropic.com")
+        for code in (0xFD00, 0xFE08, 0xFE0A, 0xFE0C, 0xFE0D, 0xFFCE, 0xFF02):
+            cases[f"extension {code:#06x}"] = _with_extension(good, code, b"\x00")
+        for what, data in cases.items():
+            with self.subTest(what), self.assertRaises(ValueError):
+                proxy.server_name(proxy.client_hello(data))
+        for code in (0xFD00, 0xFFCE, 0xFE0A):
+            with self.assertRaises(proxy.EncryptedHello):
+                proxy.server_name(proxy.client_hello(_with_extension(good, code, b"\x00")))
+
+    def test_a_trickled_client_hello_hits_the_overall_deadline(self):
+        handler = proxy.Handler.__new__(proxy.Handler)
+        handler.request = mock.Mock()
+        trickle = itertools.chain([b"\x16\x03\x01\x40\x00\x01"], itertools.repeat(b"\x00"))
+        handler.request.recv.side_effect = lambda _n: next(trickle)  # a valid start, then drips
+        clock = iter(range(0, 10_000, 5))
+        with mock.patch.object(proxy.time, "monotonic", side_effect=lambda: next(clock)):
+            _, why = handler._client_hello(b"", "api.anthropic.com")
+        self.assertEqual(why, "no-client-hello")
+        self.assertLessEqual(handler.request.recv.call_count, proxy.HELLO_DEADLINE_S // 5 + 1)
+
+    def _tunnel(self, after_connect: bytes) -> tuple[list[dict], mock.Mock]:
+        """Run one CONNECT to the allowed host; return the log and the (mock) upstream."""
+        sock = mock.Mock()
+        sock.recv.side_effect = [
+            b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n",
+            after_connect,
+            b"",
+        ]
+        upstream = mock.Mock()
+        upstream.getpeername.return_value = ("160.79.104.10", 443)
+        with (
+            mock.patch.object(proxy, "public_addresses", return_value=(["160.79.104.10"], None)),
+            mock.patch.object(proxy.socket, "create_connection", return_value=upstream),
+            mock.patch.object(proxy.Handler, "_relay", return_value=(0, 0)),
+            mock.patch.object(proxy.Handler, "allow", self.allow),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as log,
+        ):
+            proxy.Handler(sock, ("192.0.2.1", 1000), None)
+        return [json.loads(x) for x in log.getvalue().splitlines()], upstream
+
+    def test_tunnel_refuses_other_server_names_before_reaching_upstream(self):
+        for data, why in (
+            (_hello("example.com"), "sni-mismatch"),
+            (_hello(None), "bad-sni"),
+            (_with_extension(_hello("api.anthropic.com"), proxy.EXT_ECH, b"\x00"), "ech"),
+            (b"GET / HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n", "not-tls-client-hello"),
+            (b"", "no-client-hello"),
+        ):
+            with self.subTest(why):
+                events, upstream = self._tunnel(data)
+                self.assertEqual(events[-1]["reason"], why)
+                self.assertNotIn("example.com", json.dumps(events))
+                upstream.sendall.assert_not_called()
+        good = _hello("api.anthropic.com")
+        events, upstream = self._tunnel(good)
+        self.assertEqual([e["event"] for e in events], ["allow", "close"])
+        upstream.sendall.assert_called_once_with(good)
 
     def test_decide(self):
         self.assertIsNone(proxy.decide("api.anthropic.com:443", self.allow)[2])
