@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fakes `codex login status` for a stored API-key login (the masked key is part of the line).
+echo 'Logged in using an API key - sk-proj-***FAKE'

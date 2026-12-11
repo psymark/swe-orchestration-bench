@@ -21,6 +21,8 @@ import re
 import secrets
 import shutil
 import socket
+import stat
+import sys
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -28,12 +30,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
 
-from bench import grade, images, pricing, provenance, sandbox, watchdog
+from bench import codex_auth, grade, images, pricing, provenance, sandbox, watchdog
 from bench.arm import INSTALL_SKIP, Arm
 from bench.errors import BenchError, SetupError
 from bench.paths import REPO_ROOT, tree_files
 from bench.probes import super_team
-from bench.runners import claude_code, command, fake
+from bench.runners import claude_code, codex, command, fake
 from bench.runners.base import RunnerSpec
 from bench.security import profile
 from bench.security.redact import Redactor
@@ -66,6 +68,8 @@ class TrialOptions:
     run_grade: bool = True
     force_default_seccomp: bool = False  # proves a broken Codex sandbox aborts the trial
     claude_token_file: Path | None = None  # default: local/secrets/claude-oauth-token
+    codex_master: Path | None = None  # default: local/secrets/codex-home/auth.json
+    allowlist: list[str] | None = None  # self-tests only: replaces the runner's allowlist
     limits: dict = field(default_factory=dict)  # watchdog.Limits overrides, for self-tests
 
 
@@ -90,9 +94,11 @@ def render_prompt(arm: Arm, task: Task) -> str:
 
 def runner_spec(arm: Arm, opts: TrialOptions) -> RunnerSpec:
     if arm.runner == "claude-code":
-        return claude_code.spec(arm, opts.claude_token_file)
+        return claude_code.spec(arm, opts.claude_token_file, opts.codex_master)
+    if arm.runner == "codex":
+        return codex.spec(arm, opts.codex_master)
     if arm.runner == "command":
-        return command.spec(arm, opts.claude_token_file)
+        return command.spec(arm, opts.claude_token_file, opts.codex_master)
     if arm.runner == "fake":
         return fake.spec(arm)
     raise BenchError(f"runner {arm.runner} is not available yet")
@@ -101,6 +107,8 @@ def runner_spec(arm: Arm, opts: TrialOptions) -> RunnerSpec:
 def summarize(arm: Arm, stdout: BinaryIO) -> dict:
     if arm.runner == "claude-code":
         return claude_code.summarize(stdout)
+    if arm.runner == "codex":
+        return codex.summarize(stdout)
     if arm.runner == "command":
         return command.summarize(stdout)
     return fake.summarize(stdout)
@@ -165,6 +173,21 @@ def _copy_seed(src: Path, dst: Path) -> None:
     else:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
+
+
+def _take_codex_auth(collected: Path) -> bytes | None:
+    """Move the trial's Codex login out of the collected tree before anything else reads it."""
+    d = collected / "codex-auth"
+    try:
+        p = d / "auth.json"
+        st = p.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > codex_auth.MAX_AUTH:
+            return None
+        return p.read_bytes()
+    except OSError:
+        return None
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def _egress_summary(log: BinaryIO) -> dict:
@@ -243,6 +266,7 @@ class Trial:
         self.roots = [CONTAINER_DIR, USAGE_DIR, task.root, self.raw]
         self.record: dict = {}
         self.watch: watchdog.Watchdog | None = None
+        self.codex_candidate: bytes | None = None  # the trial's auth.json, never published
 
     # -- helpers -----------------------------------------------------------------------------
 
@@ -310,6 +334,8 @@ class Trial:
             spec = runner_spec(self.arm, self.opts)
             spec.env.update(self.opts.extra_env)
             spec.secrets += self.opts.extra_secrets
+            if self.opts.allowlist is not None:
+                spec.allowlist = list(self.opts.allowlist)
             spec.allowlist += self.opts.extra_allow
             seccomp_path, seccomp_sha = (None, None)
             if not self.opts.force_default_seccomp:
@@ -348,6 +374,13 @@ class Trial:
                     self.watch.report if self.watch else None,
                     agent_reason == "completed",
                 )
+                if spec.codex_master is not None:
+                    rec["codex_login"] = self._codex_copy_back(spec)
+                if self.arm.codex is not None:
+                    models = rec["usage"]["codex"]["audit"]["models"]
+                    rec["usage"]["codex"]["model_mismatch"] = sorted(
+                        m for m in models if m != self.arm.codex.model
+                    )
                 if not rec["usage"]["codex"]["audit"]["ok"] and collected is not None:
                     # Codex usage without proof of a subscription is unscored (§5.1).
                     rec["exit_reason"] = "audit_failed"
@@ -388,6 +421,13 @@ class Trial:
             _copy_seed(src, seed / "claude" / name)
         for name, src in spec.seed_codex.items():
             _copy_seed(src, seed / "codex" / name)
+        for name, data in spec.codex_files.items():
+            if name in spec.seed_codex:  # the arm may not replace the login or its lock
+                raise SetupError(f"arm {self.arm.id} installs {name}, which the bench writes")
+            (seed / "codex").mkdir(mode=0o700, exist_ok=True)
+            fd = os.open(seed / "codex" / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
         (seed / "prompt.md").write_text(render_prompt(self.arm, self.task))
         if spec.fake_script is not None:
             (seed / "fake.json").write_bytes(spec.fake_script)
@@ -401,7 +441,11 @@ class Trial:
             self._m("bind", CONTAINER_DIR, "/bench"),
         ]
         name, argv = self._offline("prepare", mounts, ["python3", "-I", "/bench/prepare.py"])
-        res, out, err = self._run("prepare", name, argv, 300)
+        try:
+            res, out, err = self._run("prepare", name, argv, 300)
+        finally:
+            for fname in spec.codex_files:  # the login now lives only in the trial volume
+                (seed / "codex" / fname).unlink(missing_ok=True)
         info = _json_or_none(out)
         if res.exit_code != 0 or res.truncated or res.timed_out or not info:
             raise SetupError(f"prepare failed: {_tail(err)}")
@@ -539,6 +583,19 @@ class Trial:
             "watchdog": dog.summary(),
         }
 
+    def _codex_copy_back(self, spec: RunnerSpec) -> dict:
+        """Keep a refreshed bench login only under the §5.1 rules, and redact its new tokens."""
+        cand = self.codex_candidate
+        if cand is not None and len(cand) <= codex_auth.MAX_AUTH:
+            try:
+                spec.secrets += codex_auth.secrets(json.loads(cand))
+            except (ValueError, RecursionError):
+                pass
+        result = codex_auth.copy_back(cand, spec.codex_master)
+        if result["action"] == "kept" and result["reason"] != "unchanged":
+            print(f"warning: Codex login not copied back: {result['reason']}", file=sys.stderr)
+        return result
+
     def _stop_proxy(self) -> dict:
         path = self.raw / "egress.jsonl"
         sandbox.save_logs(self.proxy, path)
@@ -556,9 +613,12 @@ class Trial:
         ]
         name, argv = self._offline("collect", mounts, ["python3", "-I", "/bench/collect.py"])
         (self.raw / "collect").mkdir(mode=0o700)
-        res = sandbox.run_to_tar(
-            argv, name, dest, timeout_s=600, stderr_path=self.raw / "collect" / "stderr"
-        )
+        try:
+            res = sandbox.run_to_tar(
+                argv, name, dest, timeout_s=600, stderr_path=self.raw / "collect" / "stderr"
+            )
+        finally:
+            self.codex_candidate = _take_codex_auth(dest)
         if res.exit_code != 0 or res.timed_out or res.truncated:
             detail = _tail(self.raw / "collect" / "stderr")
             raise BenchError(f"collect failed ({res}): {detail}")

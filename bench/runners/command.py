@@ -3,7 +3,8 @@ Claude Code or Codex.
 
 The arm's argument list runs in /work/repo with the prompt on stdin. It gets credentials only for
 the tools the arm declares: `claude:` adds the Claude token, its preflight and `api.anthropic.com`
-to the egress allowlist. An arm that declares nothing gets a deny-all proxy. Tokens are counted
+to the egress allowlist, and `codex:` the Codex bench login and `chatgpt.com`
+(bench/runners/codex.py). An arm that declares nothing gets a deny-all proxy. Tokens are counted
 from the transcripts and rollouts the CLIs write under /work/home, so they are measured the same
 way as for every other runner. The command's stdout is its own format: any Claude stream events
 in it are audited, but nothing there is required.
@@ -15,11 +16,11 @@ from pathlib import Path
 from typing import BinaryIO
 
 from bench.arm import Arm
-from bench.runners import claude_code
+from bench.runners import claude_code, codex
 from bench.runners.base import RunnerSpec
 
 
-def spec(arm: Arm, token_file: Path | None = None) -> RunnerSpec:
+def spec(arm: Arm, token_file: Path | None = None, codex_master: Path | None = None) -> RunnerSpec:
     env = {"BENCH_RUNNER": "command"}
     secrets: list[str] = []
     allow: list[str] = []
@@ -32,9 +33,7 @@ def spec(arm: Arm, token_file: Path | None = None) -> RunnerSpec:
         secrets.append(tok)
         allow += claude_code.ALLOWLIST
         preflight.append("claude")
-    if arm.uses_codex:
-        preflight.append("codex-sandbox")
-    return RunnerSpec(
+    s = RunnerSpec(
         allowlist=allow,
         env=env,
         secrets=secrets,
@@ -42,6 +41,9 @@ def spec(arm: Arm, token_file: Path | None = None) -> RunnerSpec:
         seed_claude=dict(arm.install.items()),
         command=arm.command,
     )
+    if arm.uses_codex:
+        codex.add_login(s, codex_master)
+    return s
 
 
 def summarize(stdout: bytes | BinaryIO) -> dict:

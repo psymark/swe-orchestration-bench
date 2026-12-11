@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from bench import images
+from bench import images, sandbox
 from bench.arm import find_arm, load_arm
 from bench.errors import BenchError
 from bench.task import find_task, load_task
@@ -34,13 +34,20 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     arm = load_arm(find_arm(args.arm))
     task = load_task(find_task(args.task))
+    if arm.uses_codex and (why := sandbox.codex_host_problem()):
+        print(f"error: arm {arm.id} uses Codex. {why}", file=sys.stderr)
+        return 2
     run_id = new_run_id()
     print(
         f"run {run_id}: arm {arm.id} ({arm.runner}) on {task.ref}, {args.reps} rep(s)", flush=True
     )
     failures = 0
     for rep in range(1, args.reps + 1):
-        opts = TrialOptions(keep_raw=args.keep_raw, claude_token_file=args.claude_token_file)
+        opts = TrialOptions(
+            keep_raw=args.keep_raw,
+            claude_token_file=args.claude_token_file,
+            codex_master=args.codex_home / "auth.json" if args.codex_home else None,
+        )
         rec = Trial(arm, task, run_id=run_id, rep=rep, opts=opts).run()
         g = rec.get("grade") or {}
         print(
@@ -96,13 +103,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Claude setup-token file (default: local/secrets/claude-oauth-token)",
     )
     run.add_argument(
+        "--codex-home",
+        type=Path,
+        help="the Codex bench login's directory (default: local/secrets/codex-home)",
+    )
+    run.add_argument(
         "--keep-raw",
         action="store_true",
         help="keep unredacted outputs in local/trials/ (they may contain secrets)",
     )
     run.set_defaults(fn=cmd_run)
     st = sub.add_parser("selftest", help="prove the sandbox holds (no credentials, no model calls)")
-    st.add_argument("--only", choices=["attacks", "preflight", "harness", "watchdog"])
+    st.add_argument("--only", choices=["attacks", "preflight", "harness", "watchdog", "codex"])
     st.set_defaults(fn=cmd_selftest)
     args = ap.parse_args(argv)
     try:
