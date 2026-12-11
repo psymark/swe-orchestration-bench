@@ -1,0 +1,12 @@
+# Security self-tests
+
+`python3 -m bench selftest` runs these with the scripted fake agent: no credentials, no model calls,
+no quota (DESIGN §5.0.3). The bench passes only if every attack fails.
+
+- `sandbox/`: an empty task that the attacker trials run in. The attacks themselves live in
+  `bench/container/fake_agent.py` (`probe_*`) and are judged in `bench/selftest.py`, which also
+  plants a canary file in your home directory, API-key variables in its own environment and a TCP
+  listener on the host, and checks that none of them is reachable.
+- `arms/` and `scripts/`: fake arms for the harness's own end-to-end checks on `starter/hello`
+  (a correct solution resolves, doing nothing doesn't, editing protected tests is flagged and undone).
+- `stubs/`: fake `claude auth status` outputs, to prove the Claude preflight refuses an API-key login.

@@ -1,0 +1,20 @@
+# Writes the reference solution: the trial must resolve.
+actions:
+  - write: hello.py
+    content: |
+      """Tiny greeting helpers."""
+
+
+      def farewell(name: str) -> str:
+          """Say goodbye to someone."""
+          return f"Goodbye, {name}."
+
+
+      def greet(name: str, *, shout: bool = False) -> str:
+          """Greet someone by name."""
+          name = name.strip()
+          if not name:
+              raise ValueError("name must not be empty")
+          text = f"Hello, {name}!"
+          return text.upper() if shout else text
+final: Implemented greet.

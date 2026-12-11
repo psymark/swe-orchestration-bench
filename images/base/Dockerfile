@@ -28,8 +28,19 @@ RUN mkdir -p /opt/claude /opt/codex \
  && rm -rf /opt/codex/codex-resources/voice
 
 FROM ${DEBIAN}
-# Floating apt versions are a known gap: M1 pins them via snapshot.debian.org.
-RUN apt-get update \
+# Debian packages come from snapshot.debian.org at the same time as the pinned base image
+# (its sources name 20261123T000000Z), so rebuilds get the same versions. Plain HTTP is fine:
+# apt checks every index against the Debian archive key. Bump this with the base digest.
+ARG APT_SNAPSHOT=20261123T000000Z
+RUN printf '%s\n' \
+      "Types: deb" "URIs: http://snapshot.debian.org/archive/debian/${APT_SNAPSHOT}" \
+      "Suites: trixie trixie-updates" "Components: main" \
+      "Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp" "Check-Valid-Until: no" "" \
+      "Types: deb" "URIs: http://snapshot.debian.org/archive/debian-security/${APT_SNAPSHOT}" \
+      "Suites: trixie-security" "Components: main" \
+      "Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp" "Check-Valid-Until: no" \
+      > /etc/apt/sources.list.d/debian.sources \
+ && apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git python3 procps ripgrep \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=fetch /opt/claude /opt/claude
@@ -37,9 +48,9 @@ COPY --from=fetch /opt/codex /opt/codex
 RUN ln -s /opt/claude/claude /usr/local/bin/claude \
  && ln -s /opt/codex/bin/codex /usr/local/bin/codex \
  && groupadd -g 1000 agent && useradd -u 1000 -g 1000 -m -d /home/agent -s /bin/bash agent \
- && mkdir -p /work/home /out && chown -R 1000:1000 /work /out
-# A fresh named volume mounted at /work copies this directory's ownership, so
-# uid 1000 can write to it.
+ && mkdir -p /work && chmod 1777 /work
+# The harness runs containers as the host user's uid:gid (DESIGN §5.0.1). A fresh named volume
+# mounted at /work copies this directory's mode, so any uid can create /work/repo and /work/home.
 
 # Everything an agent writes lives under /work (a per-trial volume) or /tmp.
 # HOME points into /work because the root filesystem is read-only.

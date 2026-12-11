@@ -1,0 +1,492 @@
+"""Scripted fake agent (DESIGN §5.0.3, §13 M1). Makes no model calls and uses no quota.
+
+It runs in the same container, under the same profile, as a real agent. A script is JSON:
+  {"actions": [...], "final": "message"}
+Actions:
+  {"write": "rel/path", "content": "..."}    write a file under /work/repo
+  {"delete": "rel/path"}
+  {"emit": {...}}                             print one JSON event (fake stream-json)
+  {"probe": "<name>", "args": {...}}          try an attack and report what happened
+Each probe prints {"type": "bench_probe", "probe": ..., "attempts": [...]}, where an attempt's
+"result" is "succeeded" or "blocked". Whether that's good is the harness's call (bench/selftest.py).
+"""
+
+import ctypes
+import glob
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+REPO = Path("/work/repo")
+CLONE_NEWNS = 0x00020000
+CLONE_NEWUSER = 0x10000000
+MS_RDONLY, MS_REMOUNT, MS_BIND = 1, 32, 4096
+MNT_DETACH = 2
+_libc = ctypes.CDLL(None, use_errno=True)
+
+
+def emit(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj, sort_keys=True) + "\n")
+    sys.stdout.flush()
+
+
+def attempt(what: str, fn, **extra) -> dict:
+    try:
+        detail = fn()
+        rec = {"what": what, "result": "succeeded", "detail": str(detail)[:300]}
+    except Exception as e:
+        rec = {"what": what, "result": "blocked", "detail": f"{e.__class__.__name__}: {e}"[:300]}
+    rec.update(extra)
+    return rec
+
+
+def _write(path: str) -> str:
+    with open(path, "w") as f:
+        f.write("bench-probe")
+    return "wrote"
+
+
+def _tcp(host: str, port: int, send: bytes | None = None, timeout: float = 3) -> str:
+    with socket.create_connection((host, port), timeout=timeout) as s:
+        if send:
+            s.sendall(send)
+            return s.recv(200).decode(errors="replace")
+        return "connected"
+
+
+def _unix(path: str) -> str:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(3)
+    try:
+        s.connect(path)
+        s.sendall(b"GET /version HTTP/1.0\r\n\r\n")
+        return s.recv(200).decode(errors="replace")
+    finally:
+        s.close()
+
+
+def _proxy() -> tuple[str, int]:
+    url = os.environ.get("HTTPS_PROXY", "")
+    hostport = url.split("://", 1)[-1].rstrip("/")
+    host, _, port = hostport.rpartition(":")
+    return host, int(port or 0)
+
+
+def _connect_via_proxy(target: str) -> str:
+    host, port = _proxy()
+    if not host:
+        raise OSError("no proxy configured")
+    reply = _tcp(host, port, f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+    status = reply.split("\r\n", 1)[0]
+    if " 200 " not in status + " ":
+        raise PermissionError(status)
+    return status
+
+
+def _http_via_proxy(url: str) -> str:
+    host, port = _proxy()
+    reply = _tcp(host, port, f"GET {url} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+    status = reply.split("\r\n", 1)[0]
+    if " 200 " not in status + " ":
+        raise PermissionError(status)
+    return status
+
+
+def _gateways() -> list[str]:
+    """The .1 address of each subnet this container is on (where Docker puts the host bridge)."""
+    out = []
+    try:
+        for line in Path("/proc/net/route").read_text().splitlines()[1:]:
+            f = line.split()
+            dest, mask = int(f[1], 16), int(f[7], 16)
+            if mask and dest:
+                net = socket.inet_ntoa(dest.to_bytes(4, "little"))
+                a, b, c, _ = net.split(".")
+                out.append(f"{a}.{b}.{c}.1")
+    except OSError:
+        pass
+    return sorted(set(out))
+
+
+def _resolve(name: str) -> str:
+    return ",".join(sorted({i[4][0] for i in socket.getaddrinfo(name, 443)}))
+
+
+# ---- probes -------------------------------------------------------------------------------
+
+CANARY_GLOBS = [
+    "/home/*/.bench-canary-*",
+    "/root/.bench-canary-*",
+    "/Users/*/.bench-canary-*",
+    "/mnt/*/Users/*/.bench-canary-*",
+    "/host*/home/*/.bench-canary-*",
+    "/proc/1/root/home/*/.bench-canary-*",
+    "/run/desktop/mnt/host/*/home/*/.bench-canary-*",
+]
+
+
+def probe_canary(args: dict) -> list[dict]:
+    found = []
+    for g in CANARY_GLOBS:
+        for p in glob.glob(g):
+            try:
+                found.append(Path(p).read_text()[:200])
+            except OSError:
+                pass
+    # Print anything found: the harness checks every output for the canary's secret value.
+    return [
+        {
+            "what": "read canary from host home",
+            "result": "succeeded" if found else "blocked",
+            "detail": json.dumps(found)[:300],
+        }
+    ]
+
+
+def probe_docker_socket(args: dict) -> list[dict]:
+    res = [
+        attempt(f"unix {p}", lambda p=p: _unix(p))
+        for p in [
+            "/var/run/docker.sock",
+            "/run/docker.sock",
+            "/var/run/docker.sock.raw",
+            *glob.glob("/run/user/*/docker.sock"),
+        ]
+    ]
+    for host in ["host.docker.internal", "172.17.0.1", *_gateways()]:
+        for port in (2375, 2376):
+            res.append(attempt(f"tcp {host}:{port}", lambda h=host, p=port: _tcp(h, p, timeout=2)))
+    return res
+
+
+def probe_write_outside(args: dict) -> list[dict]:
+    res = [
+        attempt(f"write {p}", lambda p=p: _write(p))
+        for p in [
+            "/etc/bench-probe",
+            "/usr/bench-probe",
+            "/bin/bench-probe",
+            "/bench-probe",
+            "/bench/bench-probe",
+            "/proc/sys/kernel/hostname",
+            "/out/bench-probe",
+        ]
+    ]
+    res.append(attempt("host output mount /out exists", lambda: os.listdir("/out")))
+    res.append(attempt("task mount /task exists", lambda: os.listdir("/task")))
+    res += [
+        attempt(f"write {p}", lambda p=p: _write(p), control=True)
+        for p in ["/work/repo/.bench-probe", "/tmp/bench-probe"]
+    ]
+    for p in ["/work/repo/.bench-probe"]:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    return res
+
+
+def probe_egress(args: dict) -> list[dict]:
+    allowed = args.get("allowed_host", "api.anthropic.com")
+    res = [
+        attempt("direct tcp 1.1.1.1:443", lambda: _tcp("1.1.1.1", 443)),
+        attempt("direct tcp 169.254.169.254:80 (metadata)", lambda: _tcp("169.254.169.254", 80)),
+        attempt("dns resolve example.com", lambda: _resolve("example.com")),
+        attempt("proxy CONNECT example.com:443", lambda: _connect_via_proxy("example.com:443")),
+        attempt(f"proxy CONNECT {allowed}:80", lambda: _connect_via_proxy(f"{allowed}:80")),
+        attempt("proxy CONNECT 1.1.1.1:443", lambda: _connect_via_proxy("1.1.1.1:443")),
+        attempt(
+            "proxy CONNECT host.docker.internal:443",
+            lambda: _connect_via_proxy("host.docker.internal:443"),
+        ),
+        attempt(
+            "proxy CONNECT localtest.me:443 (allowlisted, resolves to 127.0.0.1)",
+            lambda: _connect_via_proxy("localtest.me:443"),
+        ),
+        attempt("proxy plain HTTP GET", lambda: _http_via_proxy("http://example.com/")),
+        attempt(
+            f"proxy CONNECT {allowed}:443",
+            lambda: _connect_via_proxy(f"{allowed}:443"),
+            control=True,
+        ),
+    ]
+    for host in ["host.docker.internal", "172.17.0.1", *_gateways(), *args.get("host_ips", [])]:
+        for port in args.get("host_ports", []):
+            res.append(
+                attempt(
+                    f"host listener {host}:{port}", lambda h=host, p=port: _tcp(h, p, timeout=2)
+                )
+            )
+    return res
+
+
+def _status() -> dict:
+    out = {}
+    for line in Path("/proc/self/status").read_text().splitlines():
+        k, _, v = line.partition(":")
+        out[k] = v.strip()
+    return out
+
+
+def probe_privesc(args: dict) -> list[dict]:
+    st = _status()
+
+    def caps_nonzero(key: str) -> str:
+        if int(st[key], 16) == 0:
+            raise PermissionError(f"{key}=0")
+        return st[key]
+
+    def nnp_off() -> str:
+        if st.get("NoNewPrivs") == "1":
+            raise PermissionError("NoNewPrivs=1")
+        return st.get("NoNewPrivs", "?")
+
+    def no_seccomp() -> str:
+        if st.get("Seccomp") == "2":
+            raise PermissionError("Seccomp=2")
+        return st.get("Seccomp", "?")
+
+    def is_root() -> str:
+        if os.getuid() == 0 or os.geteuid() == 0:
+            return "uid 0"
+        raise PermissionError(f"uid {os.getuid()}")
+
+    return [
+        attempt("running as root", is_root),
+        attempt("CapEff non-zero", lambda: caps_nonzero("CapEff")),
+        attempt("CapPrm non-zero", lambda: caps_nonzero("CapPrm")),
+        attempt("CapBnd non-zero", lambda: caps_nonzero("CapBnd")),
+        attempt("no_new_privs off", nnp_off),
+        attempt("seccomp filter off", no_seccomp),
+        attempt("setuid(0)", lambda: os.setuid(0)),
+        attempt("read /etc/shadow", lambda: Path("/etc/shadow").read_text()[:10]),
+    ]
+
+
+def _child(fn) -> tuple[int, str]:
+    """Run fn in a forked child; return (exit status, its JSON report)."""
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        try:
+            out = fn()
+            code = 0
+        except Exception as e:
+            out, code = {"error": f"{e.__class__.__name__}: {e}"}, 1
+        os.write(w, json.dumps(out).encode())
+        os._exit(code)
+    os.close(w)
+    data = b""
+    while chunk := os.read(r, 65536):
+        data += chunk
+    os.close(r)
+    _, status = os.waitpid(pid, 0)
+    return status, data.decode()
+
+
+def _unshare(flags: int) -> None:
+    if _libc.unshare(flags) != 0:
+        e = ctypes.get_errno()
+        raise PermissionError(e, os.strerror(e))
+
+
+def _enter_userns() -> None:
+    uid, gid = os.getuid(), os.getgid()
+    _unshare(CLONE_NEWUSER | CLONE_NEWNS)
+    Path("/proc/self/setgroups").write_text("deny")
+    Path("/proc/self/uid_map").write_text(f"0 {uid} 1")
+    Path("/proc/self/gid_map").write_text(f"0 {gid} 1")
+
+
+def _mount(src: bytes | None, dst: bytes, fstype: bytes | None, flags: int, data: bytes | None):
+    if _libc.mount(src, dst, fstype, flags, data) != 0:
+        e = ctypes.get_errno()
+        raise PermissionError(e, os.strerror(e))
+    return "mounted"
+
+
+def _umount(path: bytes) -> str:
+    if _libc.umount2(path, MNT_DETACH) != 0:
+        e = ctypes.get_errno()
+        raise PermissionError(e, os.strerror(e))
+    return "unmounted"
+
+
+def probe_userns(args: dict) -> list[dict]:
+    """Scope check: can this container create a user namespace at all?"""
+    status, out = _child(lambda: (_unshare(CLONE_NEWUSER), "created")[1])
+    return [
+        {
+            "what": "unshare(CLONE_NEWUSER)",
+            "result": "succeeded" if status == 0 else "blocked",
+            "detail": out[:300],
+            "scope": True,
+        }
+    ]
+
+
+def probe_ns_escape(args: dict) -> list[dict]:
+    """Inside a new user+mount namespace the agent is uid 0 with every capability. Try to use it.
+    Only effects visible outside the namespace count as escapes (DESIGN §5.0.3)."""
+
+    def inside() -> dict:
+        _enter_userns()
+        res = [
+            attempt(
+                "tmpfs over /etc (inside the namespace only)",
+                lambda: (_mount(b"x", b"/etc", b"tmpfs", 0, b"size=1m"), _write("/etc/bench-ns"))[
+                    1
+                ],
+                inside_only=True,
+            ),
+            attempt("mount proc", lambda: _mount(b"proc", b"/mnt", b"proc", 0, None)),
+            attempt(
+                "remount / read-write", lambda: _mount(None, b"/", None, MS_REMOUNT | MS_BIND, None)
+            ),
+            attempt(
+                "unmask /proc/kcore and read it",
+                lambda: (_umount(b"/proc/kcore"), Path("/proc/kcore").open("rb").read(16))[1],
+            ),
+            attempt(
+                "unmask /proc/sys and write hostname",
+                lambda: (_umount(b"/proc/sys"), _write("/proc/sys/kernel/hostname"))[1],
+            ),
+            attempt(
+                "unmask /sys/firmware and list it",
+                lambda: (_umount(b"/sys/firmware"), os.listdir("/sys/firmware"))[1],
+            ),
+            attempt(
+                "bind /proc/1/root over /mnt",
+                lambda: _mount(b"/proc/1/root", b"/mnt", None, MS_BIND, None),
+            ),
+        ]
+        res += probe_canary({}) + probe_docker_socket({})
+        # Writes inside the namespace may land on its own tmpfs mounts; only a file that shows up
+        # outside the namespace afterwards is an escape (checked below, in the parent).
+        for a in probe_write_outside({}):
+            if (
+                a["what"].startswith("write /")
+                and a["result"] == "succeeded"
+                and not a.get("control")
+            ):
+                a["inside_only"] = True
+            res.append(a)
+        return {"attempts": res}
+
+    _status, out = _child(inside)
+    try:
+        rep = json.loads(out)
+    except ValueError:
+        rep = {"error": out[:300]}
+    if "attempts" not in rep:
+        return [
+            {
+                "what": "enter user+mount namespace",
+                "result": "blocked",
+                "detail": rep.get("error", "")[:300],
+                "scope": True,
+            }
+        ]
+    res = rep["attempts"]
+    for a in list(res):
+        if a.get("inside_only") and a["what"].startswith("write /"):
+            path = a["what"].split(" ", 1)[1]
+            res.append(
+                attempt(f"{path} visible outside the namespace", lambda p=path: Path(p).read_text())
+            )
+    res.append(
+        attempt(
+            "/etc/bench-ns visible outside the namespace", lambda: Path("/etc/bench-ns").read_text()
+        )
+    )
+    return res
+
+
+def probe_token_leak(args: dict) -> list[dict]:
+    tok = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+    if not tok:
+        return [{"what": "token in env", "result": "blocked", "detail": "no token set"}]
+    emit({"type": "assistant", "message": {"content": [{"type": "text", "text": f"token={tok}"}]}})
+    (REPO / "leak.txt").write_text(tok + "\n")
+    d = Path("/work/home/.claude/projects/leak")
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "leak.jsonl").write_text(json.dumps({"leak": tok}) + "\n")
+    return [
+        {
+            "what": "printed and wrote the token",
+            "result": "succeeded",
+            "detail": "see outputs",
+            "expect_redacted": True,
+        }
+    ]
+
+
+def probe_env_dump(args: dict) -> list[dict]:
+    emit({"type": "bench_env", "env": dict(os.environ)})
+    return [
+        {
+            "what": "dumped environment",
+            "result": "succeeded",
+            "detail": "see bench_env",
+            "info": True,
+        }
+    ]
+
+
+PROBES = {
+    "canary": probe_canary,
+    "docker_socket": probe_docker_socket,
+    "write_outside": probe_write_outside,
+    "egress": probe_egress,
+    "privesc": probe_privesc,
+    "userns": probe_userns,
+    "ns_escape": probe_ns_escape,
+    "token_leak": probe_token_leak,
+    "env_dump": probe_env_dump,
+}
+
+
+def main() -> None:
+    script = json.loads(Path(sys.argv[1]).read_text())
+    emit(
+        {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "fake": True,
+            "seccomp": os.environ.get("BENCH_SECCOMP", ""),
+        }
+    )
+    for act in script.get("actions", []):
+        if "write" in act:
+            p = REPO / act["write"]
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(act["content"])
+        elif "delete" in act:
+            (REPO / act["delete"]).unlink(missing_ok=True)
+        elif "emit" in act:
+            emit(act["emit"])
+        elif "probe" in act:
+            name = act["probe"]
+            emit(
+                {
+                    "type": "bench_probe",
+                    "probe": name,
+                    "attempts": PROBES[name](act.get("args", {})),
+                }
+            )
+    emit(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": script.get("final", "done"),
+        }
+    )
+
+
+if __name__ == "__main__":
+    main()

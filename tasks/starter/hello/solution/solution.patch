@@ -1,0 +1,17 @@
+diff --git a/hello.py b/hello.py
+index 348b698..288cf59 100644
+--- a/hello.py
++++ b/hello.py
+@@ -4,3 +4,12 @@
+ def farewell(name: str) -> str:
+     """Say goodbye to someone."""
+     return f"Goodbye, {name}."
++
++
++def greet(name: str, *, shout: bool = False) -> str:
++    """Greet someone by name."""
++    name = name.strip()
++    if not name:
++        raise ValueError("name must not be empty")
++    text = f"Hello, {name}!"
++    return text.upper() if shout else text

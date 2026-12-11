@@ -1,0 +1,209 @@
+import importlib.util
+import io
+import json
+import os
+import socket
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bench import grade
+from bench.egress import proxy
+from bench.errors import BenchError, UnsafePathError
+from bench.paths import REPO_ROOT
+from bench.runners import claude_code
+from bench.sandbox import safe_extract
+from bench.task import load_task
+
+
+def _load_container_script(name):
+    path = REPO_ROOT / "bench" / "container" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"container_{name}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class ProxyTests(unittest.TestCase):
+    allow = frozenset({"api.anthropic.com"})
+
+    def test_decide(self):
+        self.assertIsNone(proxy.decide("api.anthropic.com:443", self.allow)[2])
+        self.assertIsNone(proxy.decide("API.Anthropic.com.:443", self.allow)[2])
+        for target, why in [
+            ("example.com:443", "not-allowlisted"),
+            ("api.anthropic.com:80", "port-not-443"),
+            ("1.1.1.1:443", "ip-literal"),
+            ("[::1]:443", "ip-literal"),
+            ("api.anthropic.com", "bad-target"),
+            ("bad_host!:443", "bad-hostname"),
+        ]:
+            self.assertEqual(proxy.decide(target, self.allow)[2], why, target)
+
+    def _resolve(self, addrs):
+        infos = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, 443)) for a in addrs]
+        with mock.patch.object(proxy.socket, "getaddrinfo", return_value=infos):
+            return proxy.public_addresses("x.example")
+
+    def test_only_public_addresses(self):
+        self.assertEqual(self._resolve(["160.79.104.10"]), (["160.79.104.10"], None))
+        for bad in (
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.65.254",
+            "172.17.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",  # noqa: S104 - an address to refuse, not a bind
+        ):
+            addrs, why = self._resolve(["160.79.104.10", bad])
+            self.assertEqual(addrs, [], bad)
+            self.assertIn("non-public", why)
+
+
+class GradeTests(unittest.TestCase):
+    task = load_task(REPO_ROOT / "tasks" / "starter" / "hello")
+
+    def test_matches(self):
+        self.assertTrue(grade.matches("hidden.test_greet", "hidden.test_greet.G.test_a"))
+        self.assertTrue(grade.matches("tests/", "tests/test_x.py::t"))
+        self.assertFalse(grade.matches("hidden.test_greet", "hidden.test_greeting.G.t"))
+
+    def test_score(self):
+        tests = {
+            "hidden.test_greet.G.a": "pass",
+            "hidden.test_greet.G.b": "pass",
+            "tests.test_farewell.F.c": "pass",
+        }
+        s = grade.score(self.task, {"apply": "ok", "tests": tests})
+        self.assertTrue(s["resolved"])
+        s = grade.score(
+            self.task, {"apply": "ok", "tests": {**tests, "hidden.test_greet.G.b": "fail"}}
+        )
+        self.assertFalse(s["resolved"])
+        self.assertEqual(s["partial"], 0.5)
+        self.assertFalse(grade.score(self.task, {"apply": "failed", "tests": tests})["resolved"])
+        self.assertFalse(
+            grade.score(self.task, {"apply": "ok", "tests": {"hidden.test_greet.G.a": "pass"}})[
+                "resolved"
+            ]
+        )  # pass-to-pass missing
+
+    def test_tamper_flags(self):
+        flags = grade.tamper_flags(
+            self.task,
+            "M\ttests/test_farewell.py\nD\ttests/test_x.py\n",
+            "+++ b/x\n+    @pytest.mark.skip\n",
+        )
+        self.assertEqual(len(flags), 4)
+        self.assertEqual(grade.tamper_flags(self.task, "M\thello.py\n", "+x = 1\n"), [])
+
+
+class ClaudeRunnerTests(unittest.TestCase):
+    def test_token_file_checks(self):
+        td = Path(tempfile.mkdtemp())
+        p = td / "tok"
+        p.write_text("sk-ant-oat01-" + "a" * 40 + "\n")
+        p.chmod(0o644)
+        with self.assertRaises(BenchError):
+            claude_code.read_token(p)
+        p.chmod(0o600)
+        self.assertTrue(claude_code.read_token(p).startswith("sk-ant-oat01-"))
+        p.write_text("sk-ant-api03-" + "a" * 40)
+        with self.assertRaises(BenchError):
+            claude_code.read_token(p)
+
+    def _stream(self, *events):
+        return "\n".join(json.dumps(e) for e in events).encode()
+
+    def test_summarize(self):
+        init = {
+            "type": "system",
+            "subtype": "init",
+            "apiKeySource": "none",
+            "skills": ["s"],
+            "plugins": [{"name": "p"}],
+            "claude_code_version": "2.1.340",
+        }
+        rl = {
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "isUsingOverage": False,
+                "overageStatus": "rejected",
+                "unifiedWindows": {"five_hour": {"utilization": 0.1}},
+            },
+        }
+        r1 = {"type": "result", "result": "first", "modelUsage": {"m": {"inputTokens": 1}}}
+        r2 = {"type": "result", "result": "final", "modelUsage": {"m": {"inputTokens": 5}}}
+        s = claude_code.summarize(self._stream(init, rl, r1, init, r2))
+        self.assertTrue(s["audit"]["ok"], s["audit"])
+        self.assertEqual(s["final_message"], "final")
+        self.assertEqual(s["tokens"]["by_model"]["m"]["inputTokens"], 5)
+        self.assertEqual(s["init"]["plugins"], ["p"])
+        bad = claude_code.summarize(
+            self._stream(
+                init,
+                {**init, "apiKeySource": "ANTHROPIC_API_KEY"},
+                {"type": "rate_limit_event", "rate_limit_info": {"isUsingOverage": True}},
+                r2,
+            )
+        )
+        self.assertEqual(len(bad["audit"]["problems"]), 2)
+
+
+class PreflightTests(unittest.TestCase):
+    mod = _load_container_script("preflight")
+
+    def _claude(self, status):
+        cp = mock.Mock(stdout=json.dumps(status).encode(), returncode=0)
+        with mock.patch.object(self.mod.subprocess, "run", return_value=cp):
+            return self.mod.check_claude()
+
+    def test_claude_preflight(self):
+        good = {"loggedIn": True, "authMethod": "oauth_token", "apiProvider": "firstParty"}
+        self.assertTrue(self._claude(good)["ok"])
+        for bad in (
+            {**good, "authMethod": "api_key"},
+            {**good, "apiKeySource": "x"},
+            {**good, "authMethod": "claude.ai"},
+            {**good, "loggedIn": False},
+            {**good, "apiProvider": "bedrock"},
+        ):
+            self.assertFalse(self._claude(bad)["ok"], bad)
+
+    def test_env_check(self):
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "x"}):
+            self.assertFalse(self.mod.check_env()["ok"])
+
+
+class SafeExtractTests(unittest.TestCase):
+    def _tar(self, members):
+        td = Path(tempfile.mkdtemp())
+        p = td / "t.tar"
+        with tarfile.open(p, "w") as tf:
+            for ti, data in members:
+                tf.addfile(ti, io.BytesIO(data) if data is not None else None)
+        return p, td / "out"
+
+    def test_rejects_traversal_and_drops_links(self):
+        for name in ("/etc/x", "../x", "a/../../x"):
+            ti = tarfile.TarInfo(name)
+            ti.size = 1
+            p, out = self._tar([(ti, b"x")])
+            with self.assertRaises(UnsafePathError, msg=name):
+                safe_extract(p, out)
+        link = tarfile.TarInfo("l")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "/etc/passwd"
+        ok = tarfile.TarInfo("a/b.txt")
+        ok.size = 2
+        p, out = self._tar([(link, None), (ok, b"hi")])
+        self.assertEqual(safe_extract(p, out), ["a/b.txt"])
+        self.assertFalse((out / "l").exists())
+        self.assertEqual(oct((out / "a" / "b.txt").stat().st_mode & 0o777), "0o600")
+
+
+if __name__ == "__main__":
+    unittest.main()

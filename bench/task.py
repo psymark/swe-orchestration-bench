@@ -1,0 +1,157 @@
+"""Task directories (DESIGN §3.4). Everything here is untrusted data, parsed as data only."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from bench.arm import ID_RE
+from bench.data import Fields, load_yaml_mapping
+from bench.errors import FormatError
+from bench.paths import REPO_ROOT, check_relative, safe_join, tree_files, tree_sha256
+
+TIERS = ("S", "M", "L", "XL")
+SPLITS = ("dev", "holdout")
+# `base` is the bench's own base image (authored toy tasks). Anything else must be pinned by digest.
+IMAGE_RE = re.compile(r"^(base|[a-z0-9][a-z0-9._/:-]{0,200}@sha256:[0-9a-f]{64})$")
+SELECTOR_RE = re.compile(r"^[A-Za-z0-9_./:\[\]-]{1,300}$")
+MAX_SPEC_BYTES = 256 << 10
+
+
+@dataclass(frozen=True)
+class GradeCfg:
+    command: tuple[str, ...]
+    timeout_s: int
+    fail_to_pass: tuple[str, ...]
+    pass_to_pass: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Task:
+    id: str
+    suite: str
+    root: Path
+    tier: str
+    language: str
+    source: str
+    split: str
+    image: str
+    base_sha256: str
+    wall_minutes: int
+    grade: GradeCfg
+    protected_paths: tuple[str, ...]
+    tags: tuple[str, ...]
+    spec: str
+
+    @property
+    def ref(self) -> str:
+        return f"{self.suite}/{self.id}"
+
+    @property
+    def repo_dir(self) -> Path:
+        return self.root / "repo"
+
+    @property
+    def hidden_dir(self) -> Path:
+        return self.root / "hidden"
+
+    @property
+    def solution_dir(self) -> Path:
+        return self.root / "solution"
+
+
+def load_task(root: Path, *, verify_hash: bool = True) -> Task:
+    root = root.resolve()
+    f = Fields(str(root / "task.yaml"), load_yaml_mapping(safe_join(root, "task.yaml")))
+    task_id = f.str("id")
+    if not ID_RE.match(task_id):
+        raise FormatError(f"{f.where}: id must match {ID_RE.pattern}")
+    if task_id != root.name:
+        raise FormatError(f"{f.where}: id {task_id!r} must equal the directory name {root.name!r}")
+    tier = f.str("tier")
+    if tier not in TIERS:
+        raise FormatError(f"{f.where}: tier must be one of {', '.join(TIERS)}")
+    language = f.str("language")
+    source = f.str("source")
+    split = f.str("split", required=False, default="dev")
+    if split not in SPLITS:
+        raise FormatError(f"{f.where}: split must be dev or holdout")
+    image = f.str("image")
+    if not IMAGE_RE.match(image):
+        raise FormatError(f"{f.where}: image must be 'base' or name@sha256:<digest>")
+    base_sha256 = f.str("base_sha256")
+    if not re.fullmatch(r"[0-9a-f]{64}", base_sha256):
+        raise FormatError(f"{f.where}: base_sha256 must be 64 hex digits")
+    b = f.sub("budgets")
+    wall = b.int("wall_minutes")
+    b.num("usd_equiv", required=False)
+    b.done()
+    if not 1 <= wall <= 24 * 60:
+        raise FormatError(f"{f.where}: budgets.wall_minutes out of range")
+
+    g = f.sub("grade")
+    command = g.str_list("command")
+    timeout_s = g.int("timeout_s")
+    f2p = g.str_list("fail_to_pass")
+    p2p = g.str_list("pass_to_pass", required=False)
+    g.done()
+    if not command or any("\x00" in c or "\n" in c for c in command):
+        raise FormatError(f"{g.where}.command: must be a non-empty argument list")
+    if not 1 <= timeout_s <= 3600:
+        raise FormatError(f"{g.where}.timeout_s out of range")
+    if not f2p:
+        raise FormatError(f"{g.where}.fail_to_pass must not be empty")
+    for s in f2p + p2p:
+        if not SELECTOR_RE.match(s):
+            raise FormatError(f"{g.where}: bad test selector {s!r}")
+    protected = tuple(check_relative(p) for p in f.str_list("protected_paths", required=False))
+    tags = tuple(f.str_list("tags", required=False))
+    f.done()
+
+    for d in ("repo", "hidden"):
+        p = safe_join(root, d)
+        if not p.is_dir():
+            raise FormatError(f"{root}: missing {d}/")
+        tree_files(p)  # refuses symlinks and special files
+    spec_path = safe_join(root, "spec.md")
+    if spec_path.stat().st_size > MAX_SPEC_BYTES:
+        raise FormatError(f"{spec_path}: larger than {MAX_SPEC_BYTES} bytes")
+    spec = spec_path.read_text(encoding="utf-8")
+    if verify_hash:
+        actual = tree_sha256(root / "repo")
+        if actual != base_sha256:
+            raise FormatError(
+                f"{root}: repo/ hash {actual} does not match base_sha256 {base_sha256}"
+            )
+    return Task(
+        task_id,
+        root.parent.name,
+        root,
+        tier,
+        language,
+        source,
+        split,
+        image,
+        base_sha256,
+        wall,
+        GradeCfg(tuple(command), timeout_s, tuple(f2p), tuple(p2p)),
+        protected,
+        tags,
+        spec,
+    )
+
+
+def find_task(ref: str) -> Path:
+    """A task by directory path, or by <suite>/<id> under tasks/ or local/tasks/."""
+    p = Path(ref)
+    if (p / "task.yaml").is_file():
+        return p
+    parts = ref.split("/")
+    if len(parts) != 2 or not all(ID_RE.match(x) for x in parts):
+        raise FormatError(f"no task {ref!r} (use <suite>/<id> or a task directory)")
+    for base in ("local/tasks", "tasks"):
+        cand = REPO_ROOT / base / parts[0] / parts[1]
+        if (cand / "task.yaml").is_file():
+            return cand
+    raise FormatError(f"no task {ref!r} under tasks/ or local/tasks/")

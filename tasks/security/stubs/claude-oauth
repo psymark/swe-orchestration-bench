@@ -1,0 +1,3 @@
+#!/bin/sh
+# Fakes `claude auth status --json` for a `claude setup-token` login.
+echo '{"loggedIn":true,"authMethod":"oauth_token","apiProvider":"firstParty"}'

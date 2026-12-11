@@ -2,14 +2,14 @@
 
 This bench runs AI agents with full permissions, code from third-party datasets, and code the agents write, all on your own computer. It's built so that none of that can reach your files, your other credentials, your network or your money. The full threat model is in [docs/DESIGN.md §5](docs/DESIGN.md#5-security).
 
-> **Status: design stage.** The guarantees below describe what the harness will enforce. `bench selftest` is how you'll check them once it exists.
+> **Status: M1.** The guarantees below are enforced by the harness, and `python3 -m bench selftest` checks them: it needs no credentials and makes no model calls. Arms that use Codex arrive in M2.
 
 ## What the bench will never do
 
-- Mount your home directory, or anything outside a per-trial output folder, into a container.
+- Mount your home directory into a container, or give a container any writable host folder. Agents' outputs come back as a size-limited stream that the harness checks before writing.
 - Mount the Docker socket, or run a container with `--privileged` or host networking.
 - Put an API key into a container. Runs use your Claude and ChatGPT subscriptions through the official CLIs only.
-- Let a container reach anything except the model providers' hosts. Grading has no network at all.
+- Let a container reach anything except the model providers' hosts: not your machine's own services and not your LAN. Grading has no network at all.
 - Write a token into a log, a command line or a results file.
 - Run code from a dataset (Dockerfiles, test scripts, solutions) anywhere but inside a container.
 - Send telemetry, or download anything that isn't pinned by version and checksum.
