@@ -56,6 +56,7 @@ class TrialOptions:
     keep_raw: bool = False
     run_grade: bool = True
     force_default_seccomp: bool = False  # proves a broken Codex sandbox aborts the trial
+    claude_token_file: Path | None = None  # default: local/secrets/claude-oauth-token
 
 
 def new_run_id() -> str:
@@ -70,9 +71,9 @@ def render_prompt(arm: Arm, task: Task) -> str:
     return "\n\n".join(parts) + "\n"
 
 
-def runner_spec(arm: Arm) -> RunnerSpec:
+def runner_spec(arm: Arm, opts: TrialOptions) -> RunnerSpec:
     if arm.runner == "claude-code":
-        return claude_code.spec(arm)
+        return claude_code.spec(arm, opts.claude_token_file)
     if arm.runner == "fake":
         return fake.spec(arm)
     raise BenchError(f"runner {arm.runner} is not available yet")
@@ -189,7 +190,7 @@ class Trial:
         spec: RunnerSpec | None = None
         try:
             self.image_ref, image_id = images.resolve(self.task.image)
-            spec = runner_spec(self.arm)
+            spec = runner_spec(self.arm, self.opts)
             spec.env.update(self.opts.extra_env)
             spec.secrets += self.opts.extra_secrets
             spec.allowlist += self.opts.extra_allow
@@ -401,7 +402,11 @@ class Trial:
         files = (collected / "files.txt").read_text(errors="replace")
         scored = grade.score(self.task, result)
         scored["grader_seconds"] = result.get("seconds")
-        return {"grade": scored, "tamper_flags": grade.tamper_flags(self.task, files, patch)}
+        return {
+            "grade": scored,
+            "tamper_flags": grade.tamper_flags(self.task, files, patch),
+            "protected_additions": grade.protected_additions(self.task, files),
+        }
 
     def _publish(self, spec: RunnerSpec | None) -> None:
         """Redact raw outputs into results/, check nothing secret is left, append the record."""

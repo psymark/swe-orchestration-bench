@@ -99,6 +99,12 @@ class GradeTests(unittest.TestCase):
         )
         self.assertEqual(len(flags), 4)
         self.assertEqual(grade.tamper_flags(self.task, "M\thello.py\n", "+x = 1\n"), [])
+        # A new test the agent wrote is not tampering; grading removes it anyway.
+        added = "A\ttests/test_new.py\nM\thello.py\n"
+        self.assertEqual(grade.tamper_flags(self.task, added, "+def test_x(): pass\n"), [])
+        self.assertEqual(grade.protected_additions(self.task, added), ["tests/test_new.py"])
+        renamed = "R100\ttests/test_farewell.py\tother.py\n"
+        self.assertEqual(len(grade.tamper_flags(self.task, renamed, "")), 1)
 
 
 class ClaudeRunnerTests(unittest.TestCase):

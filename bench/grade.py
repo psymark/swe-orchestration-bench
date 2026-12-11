@@ -31,12 +31,25 @@ def _under(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(prefix + "/")
 
 
+def _protected(task: Task, path: str) -> bool:
+    return any(_under(path, p) for p in task.protected_paths)
+
+
+def protected_additions(task: Task, files_txt: str) -> list[str]:
+    """New files under protected paths, such as tests the agent wrote for its own change.
+
+    Not tampering: grading replaces every protected path with its base version, so these files
+    never reach the grader. They are recorded so a report can show them.
+    """
+    return [p for st, p in parse_name_status(files_txt) if st == "A" and _protected(task, p)]
+
+
 def tamper_flags(task: Task, files_txt: str, patch: str) -> list[str]:
     flags = []
     changed = parse_name_status(files_txt)
     for st, path in changed:
-        if any(_under(path, p) for p in task.protected_paths):
-            flags.append(f"touched protected path: {path}")
+        if st != "A" and _protected(task, path):
+            flags.append(f"changed protected path: {path}")
         if st == "D" and re.search(
             r"(^|/)(tests?|spec|__tests__)(/|$)|(^|/)test_[^/]*$|_test\.", path
         ):

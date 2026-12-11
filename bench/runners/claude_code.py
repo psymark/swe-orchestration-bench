@@ -32,10 +32,10 @@ def read_token(path: Path = TOKEN_FILE) -> str:
     return tok
 
 
-def spec(arm: Arm) -> RunnerSpec:
+def spec(arm: Arm, token_file: Path | None = None) -> RunnerSpec:
     if arm.claude is None:
         raise BenchError(f"arm {arm.id} has no claude model")
-    tok = read_token()
+    tok = read_token(token_file or TOKEN_FILE)
     env = {
         "BENCH_RUNNER": "claude-code",
         "CLAUDE_CODE_OAUTH_TOKEN": tok,

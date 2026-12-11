@@ -42,9 +42,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     )
     failures = 0
     for rep in range(1, args.reps + 1):
-        rec = Trial(
-            arm, task, run_id=run_id, rep=rep, opts=TrialOptions(keep_raw=args.keep_raw)
-        ).run()
+        opts = TrialOptions(keep_raw=args.keep_raw, claude_token_file=args.claude_token_file)
+        rec = Trial(arm, task, run_id=run_id, rep=rep, opts=opts).run()
         g = rec.get("grade") or {}
         print(
             json.dumps(
@@ -85,6 +84,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--arm", required=True, help="arm id or path")
     run.add_argument("--task", required=True, help="<suite>/<id> or a task directory")
     run.add_argument("--reps", type=int, default=1)
+    run.add_argument(
+        "--claude-token-file",
+        type=Path,
+        help="Claude setup-token file (default: local/secrets/claude-oauth-token)",
+    )
     run.add_argument(
         "--keep-raw",
         action="store_true",
