@@ -228,6 +228,16 @@ class ClaudeRunnerTests(unittest.TestCase):
         )
         self.assertEqual(len(bad["audit"]["problems"]), 2)
 
+    def test_interrupted_stream_keeps_last_known_usage_or_unknown(self):
+        init = {"type": "system", "subtype": "init", "apiKeySource": "none"}
+        partial = {"type": "assistant", "message": {"usage": {"input_tokens": 3}}}
+        self.assertIsNone(claude_code.summarize(self._stream(init, partial))["tokens"])
+        usage = {"type": "result", "modelUsage": {"m": {"inputTokens": 11}}}
+        later = {"type": "result", "result": "later"}
+        summary = claude_code.summarize(self._stream(init, usage, later, partial))
+        self.assertEqual(summary["final_message"], "later")
+        self.assertEqual(summary["tokens"]["by_model"]["m"]["inputTokens"], 11)
+
 
 class PreflightTests(unittest.TestCase):
     mod = _load_container_script("preflight")
@@ -284,6 +294,51 @@ class PreflightTests(unittest.TestCase):
 
 
 class SafeExtractTests(unittest.TestCase):
+    def test_rejects_extension_metadata_before_tarfile_expands_it(self):
+        for kind in (
+            tarfile.XHDTYPE,
+            tarfile.XGLTYPE,
+            tarfile.GNUTYPE_SPARSE,
+            tarfile.GNUTYPE_LONGLINK,
+        ):
+            header = tarfile.TarInfo("extension")
+            header.type = kind
+            payload = b"5 x=\n" * 1024
+            header.size = len(payload)
+            p, out = self._tar([(header, payload), (tarfile.TarInfo("file"), None)])
+            with (
+                self.subTest(kind=kind),
+                mock.patch("tarfile.open", side_effect=AssertionError),
+                self.assertRaises(UnsafePathError),
+            ):
+                safe_extract(p, out)
+
+    def test_gnu_long_names_are_bounded_and_checked_for_traversal(self):
+        long_name = "nested/" + "é" * 70
+        p, out = self._tar([(tarfile.TarInfo(long_name), None)])
+        self.assertEqual(safe_extract(p, out), [long_name])
+        self.assertTrue((out / long_name).is_file())
+        for name in ("../" + long_name, "x" * 4096):
+            p, out = self._tar([(tarfile.TarInfo(name), None)])
+            with self.assertRaises(UnsafePathError):
+                safe_extract(p, out)
+
+    def test_incomplete_archive_or_chained_long_names_refused(self):
+        p, out = self._tar([])
+        header = tarfile.TarInfo("name")
+        header.type = tarfile.GNUTYPE_LONGNAME
+        header.size = 2
+        record = header.tobuf() + b"x" + bytes(511)
+        for data in (
+            record * 2 + tarfile.TarInfo("file").tobuf() + bytes(1024),
+            record,
+            tarfile.TarInfo("file").tobuf(),
+            bytes(512),
+        ):
+            p.write_bytes(data)
+            with self.assertRaises(UnsafePathError):
+                safe_extract(p, out)
+
     def test_member_and_path_limits_include_links_directories_and_implicit_parents(self):
         directory = tarfile.TarInfo("dir")
         directory.type = tarfile.DIRTYPE
@@ -307,7 +362,7 @@ class SafeExtractTests(unittest.TestCase):
     def _tar(self, members):
         td = Path(tempfile.mkdtemp())
         p = td / "t.tar"
-        with tarfile.open(p, "w") as tf:
+        with tarfile.open(p, "w", format=tarfile.GNU_FORMAT) as tf:
             for ti, data in members:
                 tf.addfile(ti, io.BytesIO(data) if data is not None else None)
         return p, td / "out"

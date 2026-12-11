@@ -53,10 +53,6 @@ NAME_RE = re.compile(r"^bench-[a-z0-9][a-z0-9_.-]{0,100}$")
 ENV_ALLOW = frozenset(
     {
         "CLAUDE_CODE_OAUTH_TOKEN",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "NO_PROXY",
-        "no_proxy",
         "BENCH_ROLE",
         "BENCH_RUNNER",
         "BENCH_TRIAL",
@@ -141,8 +137,21 @@ def _check_bind_sources(mounts: list[Mount], allowed_roots: list[Path]) -> None:
             raise BenchError(f"bind mount {m.src} is outside the allowed roots")
 
 
+def _proxy_environment(network: str) -> list[str]:
+    """Override every Docker client proxy default. Only the trial's proxy may be nonempty."""
+    proxy = ""
+    if network.startswith("bench-egress-"):
+        trial = network.removeprefix("bench-egress-")
+        proxy = f"http://bench-{trial}-proxy:3128"
+    values = []
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "ALL_PROXY", "NO_PROXY"):
+        value = proxy if key == "HTTPS_PROXY" else ""
+        values.extend((f"{key}={value}", f"{key.lower()}={value}"))
+    return values
+
+
 _SWITCHES = {"--rm", "--read-only", "--detach"}
-_REPEATABLE = {"--mount", "--label", "--security-opt"}
+_REPEATABLE = {"--mount", "--label", "--security-opt", "--env"}
 _VALUED = {
     "--pull",
     "--cap-drop",
@@ -157,6 +166,7 @@ _VALUED = {
     "--network",
     "--mount",
     "--env-file",
+    "--env",
     "--name",
     "--label",
     "--workdir",
@@ -206,6 +216,8 @@ def check_argv(
     if "--entrypoint" not in flags:
         raise BenchError("explicit entrypoint required")
     net = flags.get("--network", [""])[0]
+    if flags.get("--env") != _proxy_environment(net):
+        raise BenchError("expected only explicit, isolated proxy settings")
     if "--detach" in flags:
         from bench.images import base_tag
 
@@ -257,6 +269,7 @@ def _base(
         "bench",
         "--network",
         network,
+        *[arg for pair in _proxy_environment(network) for arg in ("--env", pair)],
         *logs,
     ]
     for k, v in sorted(labels.items()):

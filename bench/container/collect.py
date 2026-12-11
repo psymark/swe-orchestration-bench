@@ -48,7 +48,8 @@ def main() -> None:
         if p.is_file() and not p.is_symlink():
             hashes[name] = hashlib.sha256(p.read_bytes()).hexdigest()
     meta["claude_fetched_settings_sha256"] = hashes
-    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tf:
+    # The host accepts regular GNU tar headers and one bounded long-name record per file.
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.GNU_FORMAT) as tf:
         tar_add_bytes(tf, diff, "patch.diff")
         tar_add_bytes(tf, names, "files.txt")
         tar_add_bytes(tf, json.dumps(meta, sort_keys=True).encode(), "meta.json")

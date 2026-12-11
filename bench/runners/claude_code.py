@@ -166,7 +166,12 @@ def summarize(stdout: bytes | BinaryIO) -> dict:
                 if rate["isUsingOverage"] is not False:
                     problems.add("rate_limit_event without isUsingOverage=false")
             elif ev["type"] == "result":
-                last = _result(ev)
+                result = _result(ev)
+                # modelUsage is cumulative. Preserve the last known total when a later
+                # message has no usage, and never manufacture a zero for an interrupted run.
+                if result["tokens"] is None:
+                    result["tokens"] = last["tokens"]
+                last = result
                 results += 1
         except (ValueError, RecursionError):
             malformed += 1

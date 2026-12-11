@@ -1,0 +1,11 @@
+{
+  "proxies": {
+    "default": {
+      "httpProxy": "http://synthetic-canary.invalid:3128",
+      "httpsProxy": "http://synthetic-canary.invalid:3128",
+      "ftpProxy": "http://synthetic-canary.invalid:3128",
+      "allProxy": "http://synthetic-canary.invalid:3128",
+      "noProxy": "synthetic-canary.invalid"
+    }
+  }
+}

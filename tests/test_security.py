@@ -50,6 +50,21 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(argvs[-1][argvs[-1].index("--") + 1], images.base_tag())
         for argv in argvs:
             self.assertIn("--entrypoint", argv[: argv.index("--")])
+            overrides = dict(
+                argv[i + 1].split("=", 1) for i, arg in enumerate(argv) if arg == "--env"
+            )
+            expected = {}
+            for key in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY"):
+                url = (
+                    "http://bench-t-proxy:3128" if key == "HTTPS_PROXY" and argv == argvs[1] else ""
+                )
+                expected[key] = expected[key.lower()] = url
+            self.assertEqual(overrides, expected)
+            missing = argv.copy()
+            missing.remove("HTTP_PROXY=")
+            missing.remove("--env")
+            with self.assertRaises(BenchError):
+                profile.check_argv(missing, allowed_roots=[td])
             for tok in profile.FLOOR:
                 self.assertIn(tok, argv)
             self.assertIn(f"{os.getuid()}:{os.getgid()}", argv)

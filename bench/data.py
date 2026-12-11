@@ -43,6 +43,8 @@ class Fields:
     def __init__(self, where: str, doc: Any):
         if not isinstance(doc, dict):
             raise FormatError(f"{where}: expected a mapping")
+        if not all(isinstance(k, str) for k in doc):
+            raise FormatError(f"{where}: expected string keys")
         self.where = where
         self.doc = doc
         self.seen: set[str] = set()
@@ -53,7 +55,10 @@ class Fields:
             if required:
                 raise FormatError(f"{self.where}: missing required field '{key}'")
             return None
-        return self.doc[key]
+        value = self.doc[key]
+        if required and value is None:
+            raise FormatError(f"{self.where}.{key}: required field cannot be null")
+        return value
 
     def str(self, key: str, required: bool = True, default: str | None = None) -> str | None:
         v = self._get(key, required)

@@ -63,4 +63,7 @@ jobs:
       - name: Build the base image
         run: python -m bench image build
       - name: bench selftest (no credentials, no model calls)
+        env:
+          # Exercise Docker's implicit proxy injection with synthetic client settings.
+          DOCKER_CONFIG: ${{ github.workspace }}/tasks/security/docker-config
         run: python -m bench selftest

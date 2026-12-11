@@ -1,6 +1,7 @@
 """Exercise the trial state transitions without Docker, credentials or a real agent."""
 
 import json
+import os
 import subprocess
 import tarfile
 import tempfile
@@ -141,16 +142,25 @@ class SandboxTests(unittest.TestCase):
         with (
             mock.patch.object(selftest, "Trial") as fake,
             mock.patch.object(sandbox, "security_options") as options,
-            mock.patch("builtins.print"),
+            mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}),
+            mock.patch("builtins.print") as output,
         ):
             fake.return_value.run.return_value = refusal
             fake.return_value.raw = workdir / "raw"
             for active in (True, False):
+                output.reset_mock()
                 options.return_value = ["name=apparmor"] if active else []
                 report = selftest.Report()
                 selftest.attacker_trial(report, ctx, codex=True, workdir=workdir)
                 self.assertEqual(report.ok, active)
                 self.assertEqual(report.unsupported, ["Codex-arm attacks"] if active else [])
+                warnings = [
+                    c.args[0] for c in output.call_args_list if c.args[0].startswith("::warning::")
+                ]
+                self.assertEqual(len(warnings), int(active))
+                if active:
+                    self.assertIn("[UNSUPPORTED] Codex-arm attacks", warnings[0])
+                    self.assertIn("bwrap: Failed to make / slave: Permission denied", warnings[0])
 
     def test_specific_bwrap_refusal_required(self):
         sbx = {

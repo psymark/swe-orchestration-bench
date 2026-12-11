@@ -53,6 +53,13 @@ def git(
     return subprocess.run([*pre, *args], cwd=cwd, env=GIT_ENV, capture_output=True, check=check)
 
 
+def commit_base(repo: Path) -> None:
+    """Give preparation and grading the same initial tree and commit metadata."""
+    git("init", "-q", "-b", "main", cwd=repo)
+    git("add", "-A", cwd=repo)
+    git("commit", "-q", "--allow-empty", "-m", "base", cwd=repo)
+
+
 def rm_rf(p: Path) -> None:
     if p.is_symlink() or p.is_file():
         p.unlink()
@@ -83,8 +90,10 @@ def tar_add_tree(tf: tarfile.TarFile, src: Path, arc: str, max_file: int = 200 <
         for name in sorted(filenames):
             p = Path(dirpath) / name
             st = p.lstat()
-            if not stat.S_ISREG(st.st_mode) or st.st_size > max_file:
+            if not stat.S_ISREG(st.st_mode):
                 continue
+            if st.st_size > max_file:
+                raise ValueError("transcript exceeds the collection limit")
             tar_add_file(tf, p, f"{arc}/{p.relative_to(src).as_posix()}")
 
 

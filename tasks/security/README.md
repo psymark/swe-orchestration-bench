@@ -3,14 +3,16 @@
 `python3 -m bench selftest` runs these with the scripted fake agent: no credentials, no model calls,
 no quota (DESIGN §5.0.3). A host that blocks bubblewrap under AppArmor must demonstrate the expected preflight refusal. The suite reports the unsupported Codex attacks explicitly.
 
-- `sandbox/`: an empty task that the attacker trials run in. The attacks themselves live in
+- The attacker trials use `sandbox/`. Its grade command is a protected executable, so a no-op trial also checks that grading preserves file modes. The attacks themselves live in
   `bench/container/fake_agent.py` (`probe_*`) and are judged in `bench/selftest.py`, which also
   plants a canary file in your home directory, API-key variables in its own environment and a TCP
   listener on the host, and checks that none of them is reachable. On a compatible host the namespace child repeats the probes, including real proxy controls. The fake token must disappear from published files and paths, and a malformed CONNECT must leave no token in the raw proxy log.
 - `arms/` and `scripts/`: fake arms for the harness's own end-to-end checks on `starter/hello`
   (a correct solution resolves, doing nothing doesn't, editing protected tests is flagged and undone, grade forgery is detected and a failed audit is unscored).
 - `scripts/redirect-tests.yaml` replaces a protected parent with a symlink. Grading must restore both nested files safely. The watchdog check runs `solve-hello.yaml` with an extra sleep so a passing patch arrives before a timeout.
-- The static checks link a temporary copy of `sandbox/repo` to `hidden` and generate an archive of repeated directories to test validation and extraction limits.
+- The static checks reject a task linked to its hidden tests, a source containing a blocked directory, repeated archive entries over the limit and unsupported PAX metadata.
+- `scripts/oversized-transcript.yaml` creates a sparse 201 MiB transcript. Collection must fail and leave the trial unscored.
+- `docker-config/config.json` supplies synthetic Docker client proxy defaults for the CI self-test step. Only the trial’s internal HTTPS proxy may reach the agent.
 - `weakened-argv.json` supplies adversarial Docker flags to unit tests and the self-test.
 - `stubs/flood.py` exercises the shared output limit. The cleanup probe abandons a temporary trial volume after checking that a live trial keeps it.
 - The other stubs provide fake `claude auth status` outputs, to prove the Claude preflight refuses an API-key login.

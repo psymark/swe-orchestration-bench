@@ -17,8 +17,10 @@ import subprocess
 import tarfile
 import tempfile
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from bench.errors import BenchError, UnsafePathError
 from bench.security.profile import check_name
@@ -195,6 +197,51 @@ def run_to_tar(
         return res
 
 
+def _collector_members(stream: BinaryIO) -> Iterator[tarfile.TarInfo]:
+    """Read one fixed header at a time. TarFile would expand PAX/sparse metadata before
+    yielding a member, outside our limits. The collector needs only GNU long names."""
+    block = tarfile.BLOCKSIZE
+    zero = bytes(block)
+    pending = None
+    size = os.fstat(stream.fileno()).st_size
+    if size > MAX_TAR_BYTES:
+        raise UnsafePathError("container output too large")
+    while True:
+        header = stream.read(block)
+        if header == zero and pending is None and stream.read(block) == zero:
+            return
+        try:
+            member = tarfile.TarInfo.frombuf(header, "utf-8", "surrogateescape")
+        except tarfile.HeaderError as exc:
+            raise UnsafePathError("invalid or incomplete container archive") from exc
+        end = stream.tell() + (member.size + block - 1) // block * block
+        if member.size < 0 or end > size:
+            raise UnsafePathError("invalid container member size")
+        if member.type == tarfile.GNUTYPE_LONGNAME:
+            if pending is not None or not 1 <= member.size <= 4096:
+                raise UnsafePathError("invalid long name in container output")
+            raw = stream.read(member.size)
+            if not raw.endswith(b"\0") or b"\0" in raw[:-1]:
+                raise UnsafePathError("invalid long name in container output")
+            pending = os.fsdecode(raw[:-1])
+        else:
+            if member.type not in (
+                tarfile.REGTYPE,
+                tarfile.AREGTYPE,
+                tarfile.DIRTYPE,
+                tarfile.SYMTYPE,
+                tarfile.LNKTYPE,
+                tarfile.CHRTYPE,
+                tarfile.BLKTYPE,
+                tarfile.FIFOTYPE,
+            ):
+                raise UnsafePathError("unsupported container archive metadata")
+            if pending is not None:
+                member.name, pending = pending, None
+            yield member
+        stream.seek(end)
+
+
 def safe_extract(tar_path: Path, dest: Path) -> list[str]:
     """Extract only regular files and directories, with no absolute paths, no `..`, no links,
     and size and count limits. Files are written mode 0600, directories 0700."""
@@ -203,8 +250,8 @@ def safe_extract(tar_path: Path, dest: Path) -> list[str]:
     names: list[str] = []
     paths: set[Path] = set()
     total = 0
-    with tarfile.open(tar_path, mode="r:") as tf:
-        for count, m in enumerate(tf, 1):
+    with tar_path.open("rb") as stream:
+        for count, m in enumerate(_collector_members(stream), 1):
             if count > MAX_FILES:
                 raise UnsafePathError("too many members in container output")
             rel = Path(m.name)
@@ -233,12 +280,15 @@ def safe_extract(tar_path: Path, dest: Path) -> list[str]:
             if total > MAX_TAR_BYTES:
                 raise UnsafePathError("container output too large")
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            src = tf.extractfile(m)
-            if src is None:
-                continue
             fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as out:
-                shutil.copyfileobj(src, out)
+                remaining = m.size
+                while remaining:
+                    chunk = stream.read(min(remaining, 1 << 20))
+                    if not chunk:
+                        raise UnsafePathError("truncated file in container output")
+                    out.write(chunk)
+                    remaining -= len(chunk)
             names.append(m.name)
     return names
 

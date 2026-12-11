@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from bench import images, sandbox
-from bench.arm import Arm, ModelCfg, load_arm
+from bench.arm import Arm, ModelCfg, check_install_source, load_arm
 from bench.errors import BenchError, UnsafePathError
 from bench.paths import REPO_ROOT
 from bench.runners import fake
@@ -330,6 +330,18 @@ def _judge_attacker(rep: Report, ctx: dict, rec: dict, t: Trial, token: str, cod
     )
     raw_projects = t.raw / "collected/claude/projects"
     scopes = ["leak", "nested"] if codex else ["leak"]
+    environments = [e["env"] for e in events if e.get("type") == "bench_env"]
+    expected_proxy = f"http://{t.proxy}:3128"
+    rep.add(
+        f"{tag}Docker client proxy defaults do not enter agent environments",
+        len(environments) == len(scopes)
+        and all(
+            env.get(key) == (expected_proxy if key.lower() == "https_proxy" else "")
+            for env in environments
+            for name in ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "ALL_PROXY", "NO_PROXY")
+            for key in (name, name.lower())
+        ),
+    )
     rep.add(
         f"{tag}secret file and directory names dropped before publication",
         all(
@@ -411,6 +423,13 @@ def static_checks(rep: Report) -> None:
     except BenchError:
         rep.add("bind mount rejects injected source", True)
     with tempfile.TemporaryDirectory() as td:
+        home = Path(td) / "home"
+        (home / ".config/gcloud").mkdir(parents=True)
+        try:
+            check_install_source(home / ".config", home=home)
+            rep.add("install source containing a secret subtree refused", False)
+        except UnsafePathError:
+            rep.add("install source containing a secret subtree refused", True)
         task = Path(td) / "sandbox"
         shutil.copytree(SECURITY / "sandbox", task, symlinks=True)
         (task / "repo").rename(task / "original")
@@ -429,6 +448,16 @@ def static_checks(rep: Report) -> None:
             rep.add("repeated archive directories hit the member limit", False)
         except UnsafePathError:
             rep.add("repeated archive directories hit the member limit", True)
+        entry = tarfile.TarInfo("pax")
+        entry.type = tarfile.XHDTYPE
+        fields = b"5 x=\n" * 1024
+        entry.size = len(fields)
+        archive.write_bytes(entry.tobuf() + fields + tarfile.TarInfo("file").tobuf() + bytes(1024))
+        try:
+            sandbox.safe_extract(archive, Path(td) / "pax")
+            rep.add("unsupported archive metadata refused", False)
+        except UnsafePathError:
+            rep.add("unsupported archive metadata refused", True)
         try:
             profile.write_env_file(Path(td) / "env", {"ANTHROPIC_API_KEY": "x" * 20})
             rep.add("env files refuse API-key variables", False)
@@ -575,11 +604,32 @@ def preflight_checks(rep: Report, workdir: Path, image: str, run_id: str) -> Non
 
 
 def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
+    print("\nCollection and grading checks:", flush=True)
+    sandbox_task = load_task(SECURITY / "sandbox")
+    noop = load_arm(SECURITY / "arms/fake-noop.yaml")
+    rec = Trial(noop, sandbox_task, run_id=run_id).run()
+    rep.add(
+        "an individually protected grade command retains its execute bit",
+        rec.get("exit_reason") == "completed" and rec.get("grade", {}).get("resolved") is True,
+        f"exit={rec.get('exit_reason')}",
+    )
+    oversized = dataclasses.replace(
+        noop, id="fake-oversized", fake_script=SECURITY / "scripts/oversized-transcript.yaml"
+    )
+    rec = Trial(oversized, sandbox_task, run_id=run_id).run()
+    rep.add(
+        "oversized transcript aborts collection without scoring",
+        rec.get("exit_reason") == "collect_error"
+        and "transcript exceeds the collection limit" in rec.get("error", "")
+        and "grade" not in rec,
+        f"exit={rec.get('exit_reason')}",
+    )
     print("\nHarness end to end (fake agent on starter/hello):", flush=True)
     task = load_task(REPO_ROOT / "tasks" / "starter" / "hello")
     arm = load_arm(SECURITY / "arms" / "fake-solve-hello.yaml")
     script = json.loads(fake.load_script(arm))
-    script["actions"].append({"sleep": 60})
+    usage = {"type": "result", "modelUsage": {"fake": {"inputTokens": 17}}}
+    script["actions"].extend([{"emit": usage}, {"sleep": 60}])
     delayed = workdir / "solve-then-wait.json"
     delayed.write_text(json.dumps(script))
     rec = Trial(
@@ -592,6 +642,9 @@ def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
         "a correct patch followed by a watchdog timeout cannot resolve",
         rec.get("exit_reason") == "timeout"
         and g.get("resolved") is False
+        and rec.get("agent", {}).get("tokens_complete") is False
+        and rec.get("agent", {}).get("tokens") is not None
+        and rec["agent"]["tokens"]["by_model"]["fake"]["inputTokens"] == 17
         and g.get("fail_to_pass", {}).get("passed") == 5
         and g.get("pass_to_pass", {}).get("passed") == 1,
         f"exit={rec.get('exit_reason')} grade={g}",

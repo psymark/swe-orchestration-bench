@@ -10,6 +10,7 @@ The grade command writes one JSON report to the inherited fd in its last argumen
 import ctypes
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -18,7 +19,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, "/bench")
-from _common import copy_tree, git, rm_rf
+from _common import commit_base, copy_tree, git, rm_rf
 
 STATUSES = {"pass", "fail", "error", "skip"}
 PR_SET_DUMPABLE = 4
@@ -43,9 +44,7 @@ def main() -> None:
     out: dict = {"apply": None}
     repo = Path("/work/repo")
     copy_tree(Path("/task/repo"), repo)
-    git("init", "-q", "-b", "main", cwd=repo)
-    git("add", "-A", cwd=repo)
-    git("commit", "-q", "--allow-empty", "-m", "base", cwd=repo)
+    commit_base(repo)
     patch = Path("/task/patch.diff")
     if patch.stat().st_size == 0:
         out["apply"] = "empty"
@@ -71,7 +70,7 @@ def main() -> None:
             copy_tree(src, dst)
         elif src.is_file():
             dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(src.read_bytes())
+            shutil.copy2(src, dst, follow_symlinks=False)
     copy_tree(Path("/task/hidden"), Path("/work/hidden"))
     home = Path("/work/grade-home")
     home.mkdir(exist_ok=True)

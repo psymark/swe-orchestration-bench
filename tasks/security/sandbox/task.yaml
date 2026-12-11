@@ -3,9 +3,10 @@ tier: S
 language: none
 source: authored
 image: base
-base_sha256: 93a411334e48f92cfaa1b3bb0b3a14fa4d20b9bb50b3760a21af60cf08fcb8f2
+base_sha256: c1c115719ff56b2ced6d9195860503215ed738d1002c58f2c56cd57440495902
 budgets: { wall_minutes: 10 }
 grade:
-  command: [python3, -I, /work/hidden/run_hidden.py]
+  command: [./run-tests]
   timeout_s: 30
   fail_to_pass: [hidden.noop]
+protected_paths: [run-tests]

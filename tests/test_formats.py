@@ -1,3 +1,4 @@
+import hashlib
 import io
 import os
 import tempfile
@@ -36,8 +37,39 @@ class PathTests(unittest.TestCase):
         with self.assertRaises(UnsafePathError):
             tree_sha256(self.td)
 
+    def test_hash_streams_large_files_without_changing_the_digest(self):
+        data = b"abc" * (1 << 20)
+        f = self.td / "src"
+        f.write_bytes(data)
+        expected = hashlib.sha256(b"\0\0\0\x03src-" + len(data).to_bytes(8, "big") + data)
+        reads = []
+        real_open = Path.open
+
+        def bounded_open(path, *args, **kwargs):
+            file = real_open(path, *args, **kwargs)
+            read = file.read
+
+            def read_chunk(size=-1):
+                self.assertGreater(size, 0)
+                reads.append(size)
+                return read(size)
+
+            file.read = read_chunk
+            return file
+
+        with mock.patch.object(Path, "open", bounded_open):
+            self.assertEqual(tree_sha256(self.td), expected.hexdigest())
+        self.assertGreater(len(reads), 1)
+
 
 class FieldsTests(unittest.TestCase):
+    def test_required_nulls_and_non_string_keys_are_format_errors(self):
+        for accessor in ("str", "int", "num", "str_list", "sub"):
+            with self.subTest(accessor=accessor), self.assertRaises(FormatError):
+                getattr(Fields("field", {"value": None}), accessor)("value")
+        with self.assertRaises(FormatError):
+            Fields("field", {1: "value", "text": "value"})
+
     def test_unknown_and_mistyped_fields(self):
         f = Fields("x", {"a": 1, "zzz": 2})
         self.assertEqual(f.int("a"), 1)
@@ -113,9 +145,34 @@ class ArmTests(unittest.TestCase):
         check_install_source(home / ".claude" / "skills" / "mine", home=home)
         with self.assertRaises(UnsafePathError):
             check_install_source(REPO_ROOT / "local" / "secrets" / "x", home=home)
+        for parent in (REPO_ROOT / "local", home / ".config", home / ".local/share"):
+            with self.subTest(parent=parent), self.assertRaises(UnsafePathError):
+                check_install_source(parent, home=home)
+
+    def test_install_ancestor_refused_before_walking_private_subtree(self):
+        with mock.patch("bench.arm.REPO_ROOT", self.td):
+            root = self.td / "local"
+            (root / "secrets").mkdir(parents=True)
+            (root / "SKILL.md").write_text("example")
+            (root / "secrets" / "fake.yaml").write_text("actions: []")
+            with mock.patch("bench.arm.tree_size", side_effect=AssertionError):
+                for config in (
+                    "runner: claude-code\nclaude: {model: m}\ninstall: {skills: [local]}",
+                    "runner: fake\nfake: {script: local/secrets/fake.yaml}",
+                ):
+                    with self.assertRaises(UnsafePathError):
+                        load_arm(self.write("id: test\n" + config))
 
 
 class TaskTests(unittest.TestCase):
+    def test_null_required_budget_has_clean_cli_error(self):
+        root = self.copy_hello()
+        task = root / "task.yaml"
+        task.write_text(task.read_text().replace("wall_minutes: 15", "wall_minutes: null"))
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(cli.main(["task", "check", str(root)]), 2)
+        self.assertIn("budgets.wall_minutes", err.getvalue())
+
     def copy_hello(self) -> Path:
         import shutil
 

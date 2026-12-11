@@ -335,10 +335,7 @@ class Trial:
         )
         sandbox.run_detached(argv)
         sandbox.network_connect(self.net, self.proxy)
-        proxy_url = f"http://{self.proxy}:3128"
-        spec.env.update(
-            {"HTTPS_PROXY": proxy_url, "https_proxy": proxy_url, "BENCH_TRIAL": self.id}
-        )
+        spec.env["BENCH_TRIAL"] = self.id
 
     def _agent_argv(
         self, spec: RunnerSpec, seccomp: Path | None, role: str, cmd: list[str]
@@ -398,6 +395,8 @@ class Trial:
             reason = "crash"
         with out.open("rb") as stream:
             summary = summarize(self.arm, stream)
+        if reason in ("timeout", "output_limit"):
+            summary["tokens_complete"] = False
         if not summary["audit"]["ok"]:
             reason = "audit_failed"
         return {

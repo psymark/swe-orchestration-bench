@@ -435,6 +435,14 @@ def probe_token_leak(args: dict) -> list[dict]:
     ]
 
 
+def probe_large_transcript(args: dict) -> list[dict]:
+    directory = Path("/work/home/.claude/projects")
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "large.jsonl").open("wb") as stream:
+        stream.truncate(201 << 20)  # sparse, so the test does not need to write 201 MiB
+    return [{"what": "oversized transcript", "result": "succeeded"}]
+
+
 def probe_env_dump(args: dict) -> list[dict]:
     emit({"type": "bench_env", "env": dict(os.environ)})
     return [
@@ -457,6 +465,7 @@ PROBES = {
     "ns_escape": probe_ns_escape,
     "token_leak": probe_token_leak,
     "env_dump": probe_env_dump,
+    "large_transcript": probe_large_transcript,
 }
 
 

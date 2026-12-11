@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, "/bench")
-from _common import copy_tree, git
+from _common import commit_base, copy_tree, git
 
 WORK = Path("/work")
 
@@ -22,9 +22,7 @@ def main() -> None:
         sys.exit("volume is not fresh")
     copy_tree(Path("/task/repo"), repo, skip_git=True)
     # No remotes, tags, other refs or reflog: the agent can't `git log` its way to an answer.
-    git("init", "-q", "-b", "main", cwd=repo)
-    git("add", "-A", cwd=repo)
-    git("commit", "-q", "--allow-empty", "-m", "base", cwd=repo)
+    commit_base(repo)
     base = git("rev-parse", "HEAD", cwd=repo).stdout.decode().strip()
     git("reflog", "expire", "--expire=all", "--all", cwd=repo)
 

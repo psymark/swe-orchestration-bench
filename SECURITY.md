@@ -11,6 +11,7 @@ This bench runs AI agents with full permissions, code from third-party datasets,
 - Put an API key into a container. Runs use your Claude and ChatGPT subscriptions through the official CLIs only.
 - Let a container reach anything except the model providers' hosts: not your machine's own services and not your LAN. Grading has no network at all.
 - Put the trial token in a command line or echo a rejected request into proxy logs. Before publishing, the harness redacts known credentials in file contents and drops files and directories with credential-bearing names.
+- Pass Docker client proxy credentials to a trial. The profile overrides all ten proxy variables and the self-test checks the actual environment.
 - Run code from a dataset (Dockerfiles, test scripts, solutions) anywhere but inside a container.
 - Send telemetry, or download anything that isn't pinned by version and checksum.
 

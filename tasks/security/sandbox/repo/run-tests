@@ -1,0 +1,11 @@
+#!/usr/bin/python3 -I
+"""An individually protected executable must still run after the grader restores it."""
+
+import subprocess
+import sys
+
+subprocess.run(
+    [sys.executable, "-I", "/work/hidden/run_hidden.py", sys.argv[1]],
+    pass_fds=(int(sys.argv[1]),),
+    check=True,
+)

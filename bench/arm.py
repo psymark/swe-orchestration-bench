@@ -103,12 +103,13 @@ def check_install_source(p: Path, home: Path | None = None) -> None:
     r = p.resolve()
     if r == Path("/") or r == home or r in home.parents:
         raise UnsafePathError(f"refusing to install {p}: it is / or contains your home directory")
-    if r == REPO_ROOT / "local" / "secrets" or (REPO_ROOT / "local" / "secrets") in r.parents:
-        raise UnsafePathError(f"refusing to install {p}: it is in local/secrets")
+    secrets = REPO_ROOT / "local" / "secrets"
+    if r.is_relative_to(secrets) or secrets.is_relative_to(r):
+        raise UnsafePathError(f"refusing to install {p}: overlaps local/secrets")
     for d in _SECRET_DIRS:
         s = home / d
-        if r == s or s in r.parents:
-            raise UnsafePathError(f"refusing to install {p}: it is in ~/{d}")
+        if r.is_relative_to(s) or s.is_relative_to(r):
+            raise UnsafePathError(f"refusing to install {p}: overlaps ~/{d}")
     for d in _AGENT_HOMES:
         base = home / d
         if r == base or base in r.parents:
@@ -187,7 +188,7 @@ def load_arm(path: Path) -> Arm:
     if fk is not None:
         raw = fk.str("script")
         fk.done()
-        fake_script = (arm_dir / raw).resolve() if not Path(raw).is_absolute() else Path(raw)
+        fake_script = _install_path(f"{fk.where}.script", arm_dir, raw)
         if not fake_script.is_file():
             raise FormatError(f"{fk.where}.script: {raw} is not a file")
     f.done()

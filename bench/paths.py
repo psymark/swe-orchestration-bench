@@ -68,8 +68,9 @@ def tree_sha256(root: Path) -> str:
         exe = b"x" if f.stat().st_mode & 0o111 else b"-"
         h.update(len(rel).to_bytes(4, "big") + rel + exe)
         with f.open("rb") as fh:
-            data = fh.read()
-        h.update(len(data).to_bytes(8, "big") + data)
+            h.update(os.fstat(fh.fileno()).st_size.to_bytes(8, "big"))
+            while chunk := fh.read(1 << 20):
+                h.update(chunk)
     return h.hexdigest()
 
 
