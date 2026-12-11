@@ -4,13 +4,13 @@ Adopt an agent orchestration workflow because the numbers say so, not because it
 
 Point the bench at your own skill, prompt or orchestration CLI. It runs your workflow and a set of baselines on the same coding tasks, each trial starting from an identical sandboxed state. It then grades the results with hidden acceptance tests and reports how often each workflow succeeds, how many tokens it burned (Claude and Codex) and how long it took.
 
-> **Status: M1 (one trial end to end).** What runs today, from the repo root:
+> **Status: M2 in progress (watchdog and accounting).** What runs today, from the repo root:
 > ```bash
 > python3 -m bench image build                      # the pinned base image
 > python3 -m bench selftest                         # no credentials, no model calls
 > python3 -m bench run --arm solo-claude --task starter/hello
 > ```
-> The rest of this page (`bench doctor`, `arm new`, `fetch`, `report`, more runners) is the interface we're building toward. The full design is in [docs/DESIGN.md](docs/DESIGN.md).
+> Each trial runs under a watchdog (time, a combined Claude + Codex budget in API-equivalent dollars, stalls, disk) and records its tokens and price. Arms can use the `claude-code` runner or the `command` runner for any other CLI. The rest of this page (`bench doctor`, `arm new`, `fetch`, `report`, the `codex` runner) is the interface we're building toward. The full design is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Benchmark your own workflow
 

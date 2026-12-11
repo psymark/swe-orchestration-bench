@@ -14,7 +14,9 @@ from bench.paths import REPO_ROOT, tree_files, tree_sha256, tree_size
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}$")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-RUNNERS = ("claude-code", "fake")  # codex and command arrive in M2 (DESIGN §13)
+RUNNERS = ("claude-code", "command", "fake")  # codex arrives with the codex runner (M2)
+PROBES = ("super_team",)
+MAX_COMMAND_BYTES = 8192
 MAX_INSTALL_BYTES = 20 << 20
 
 # Never copy these into a trial, whatever an arm file says. Paths are relative to $HOME.
@@ -33,6 +35,8 @@ _SECRET_DIRS = (
 )
 # Agent homes: only their skills/ subdirectories may be installed from.
 _AGENT_HOMES = (".claude", ".codex")
+# Never installed from a skill directory: its git metadata can hold remote credentials (M2).
+INSTALL_SKIP = (".git",)
 
 
 @dataclass(frozen=True)
@@ -68,6 +72,7 @@ class Arm:
     invoke: str = ""
     fake_script: Path | None = None
     probes: tuple[str, ...] = ()
+    command: tuple[str, ...] = ()  # runner command: argv run in /work/repo, prompt on stdin
 
     @property
     def uses_codex(self) -> bool:
@@ -78,7 +83,9 @@ class Arm:
         h = hashlib.sha256()
         for name, src in self.install.items():
             digest = (
-                tree_sha256(src) if src.is_dir() else hashlib.sha256(src.read_bytes()).hexdigest()
+                tree_sha256(src, INSTALL_SKIP)
+                if src.is_dir()
+                else hashlib.sha256(src.read_bytes()).hexdigest()
             )
             h.update(f"{name}\0{digest}\n".encode())
         return h.hexdigest()
@@ -145,8 +152,16 @@ def load_arm(path: Path) -> Arm:
     codex = _model(f.sub("codex", required=False))
     invoke = f.str("invoke", required=False, default="")
     probes = tuple(f.str_list("probes", required=False))
-    if probes:
-        raise FormatError(f"{path}: probes arrive in M2")
+    unknown = sorted(set(probes) - set(PROBES))
+    if unknown:
+        raise FormatError(f"{path}: unknown probe(s) {unknown}; known: {', '.join(PROBES)}")
+    command = tuple(f.str_list("command", required=False))
+    if command and (
+        not command[0]
+        or any("\x00" in a or "\n" in a or "\r" in a for a in command)
+        or sum(len(a.encode()) for a in command) > MAX_COMMAND_BYTES
+    ):
+        raise FormatError(f"{path}: command must be a short argument list without line breaks")
     arm_dir = path.parent
 
     install = Install()
@@ -175,9 +190,9 @@ def load_arm(path: Path) -> Arm:
         install = Install(tuple(skills), md.get("claude_md"), md.get("agents_md"))
         total = 0
         for _, src in install.items():
-            total += tree_size(src) if src.is_dir() else src.stat().st_size
+            total += tree_size(src, INSTALL_SKIP) if src.is_dir() else src.stat().st_size
             if src.is_dir():
-                tree_files(src)  # refuses symlinks and special files
+                tree_files(src, INSTALL_SKIP)  # refuses symlinks and special files
         if total > MAX_INSTALL_BYTES:
             raise FormatError(
                 f"{path}: installed files total {total} bytes (limit {MAX_INSTALL_BYTES})"
@@ -199,7 +214,9 @@ def load_arm(path: Path) -> Arm:
         raise FormatError(f"{path}: runner fake needs fake: {{script: …}}")
     if runner != "fake" and fake_script is not None:
         raise FormatError(f"{path}: fake: is only for runner fake")
-    return Arm(arm_id, runner, path, claude, codex, install, invoke, fake_script, probes)
+    if (runner == "command") != bool(command):
+        raise FormatError(f"{path}: runner command needs command: [argv…], and only it takes one")
+    return Arm(arm_id, runner, path, claude, codex, install, invoke, fake_script, probes, command)
 
 
 def find_arm(ref: str) -> Path:

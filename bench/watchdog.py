@@ -1,0 +1,178 @@
+"""The trial watchdog (DESIGN §7): wall clock, combined token budget, stall and disk limits.
+
+A monitor container (bench/container/monitor.py) runs beside the agent with no network and the
+trial volume read-only. It reports Claude and Codex usage read live from transcripts and
+rollouts, disk use and the age of the newest change. The watchdog prices that usage, checks the
+limits every half second and names the reason when it stops the agent. Claude's own
+`--max-budget-usd` sees only the Claude process; this budget covers Codex workers too.
+
+Reports carry counts derived from agent-writable files. An agent can hide usage by forging or
+deleting its transcripts, but not lower a count already reported: the final accounting takes
+the largest value seen from the monitor, the collected files and the CLI's own stream.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import asdict, dataclass
+
+from bench import pricing, sandbox
+from bench.errors import BenchError
+from bench.task import Task
+
+GIB = 1 << 30
+# Provisional until the pilot sets each task's budget at about 3x the baseline median (§7).
+DEFAULT_USD = {"S": 5.0, "M": 15.0, "L": 30.0, "XL": 60.0}
+KILL_REASONS = ("timeout", "output_limit", "budget", "stall", "disk")
+
+
+@dataclass(frozen=True)
+class Limits:
+    wall_s: float
+    usd: float | None
+    stall_s: float
+    max_repeat: int = 25  # the same tool call this many times in a row is a loop
+    disk_bytes: int = 20 * GIB
+    free_reserve: int = 5 * GIB  # never let Docker storage fall below this
+    max_entries: int = 2_000_000
+    unreadable_scans: int = 3  # directories hidden from the scan for this many scans in a row
+    interval_s: float = 2.0
+    scan_interval_s: float = 10.0
+    silence_s: float = 90.0  # no monitor report for this long stops the trial, unscored
+
+    @classmethod
+    def for_task(cls, task: Task) -> Limits:
+        b = task.budgets
+        return cls(
+            wall_s=task.wall_minutes * 60,
+            usd=b.usd_equiv if b.usd_equiv is not None else DEFAULT_USD[task.tier],
+            stall_s=(b.stall_minutes or 15) * 60,
+            disk_bytes=int((b.disk_gb or 20) * GIB),
+        )
+
+
+class Watchdog:
+    def __init__(self, limits: Limits, monitor: sandbox.Attached, prices: pricing.Pricing):
+        self.limits, self.monitor, self.prices = limits, monitor, prices
+        now = time.monotonic()
+        self.report: dict | None = None
+        self.reports = 0
+        self.bad_reports = 0
+        self.last_report_t = now
+        self.tokens_key: str | None = None
+        self.tokens_t = now
+        self.output_bytes = 0
+        self.output_t = now
+        self.usd = 0.0
+        self.unreadable_run = 0
+        self.last_scan_seq = 0
+        self.peak = {"work_bytes": 0, "entries": 0, "usd": 0.0}
+        self.reason: str | None = None
+        self.detail = ""
+
+    # -- monitor reports -------------------------------------------------------------------------
+
+    def poll(self) -> None:
+        for line in self.monitor.lines():
+            try:
+                rep = json.loads(line)
+            except ValueError:
+                self.bad_reports += 1
+                continue
+            if not isinstance(rep, dict) or rep.get("type") != "report":
+                self.bad_reports += 1
+                continue
+            try:
+                self._absorb(rep)
+            except (KeyError, TypeError, ValueError, BenchError):
+                self.bad_reports += 1
+                continue
+            self.report = rep
+            self.reports += 1
+            self.last_report_t = time.monotonic()
+
+    def _absorb(self, rep: dict) -> None:
+        tokens = (rep["claude"]["tokens"], rep["codex"]["tokens"])
+        key = json.dumps(tokens, sort_keys=True)
+        if key != self.tokens_key:
+            self.tokens_key = key
+            self.tokens_t = time.monotonic()
+            self.usd = self.prices.total(*tokens)
+            self.peak["usd"] = max(self.peak["usd"], self.usd)
+        disk = rep.get("disk")
+        if disk and disk["seq"] != self.last_scan_seq:
+            self.last_scan_seq = disk["seq"]
+            self.unreadable_run = self.unreadable_run + 1 if disk["unreadable_dirs"] else 0
+            self.peak["work_bytes"] = max(self.peak["work_bytes"], disk["bytes"])
+            self.peak["entries"] = max(self.peak["entries"], disk["entries"])
+
+    def wait_first(self, timeout_s: float) -> dict | None:
+        """The first report with a disk scan, before the agent starts."""
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline and self.monitor.alive():
+            self.poll()
+            if self.report and self.report.get("disk"):
+                return self.report
+            time.sleep(0.2)
+        return None
+
+    # -- limits ----------------------------------------------------------------------------------
+
+    def _stop(self, reason: str, detail: str) -> str:
+        self.reason, self.detail = reason, detail
+        return reason
+
+    def tick(self, output_bytes: int) -> str | None:
+        now = time.monotonic()
+        self.poll()
+        lim = self.limits
+        if output_bytes != self.output_bytes:
+            self.output_bytes, self.output_t = output_bytes, now
+        if not self.monitor.alive() or now - self.last_report_t > lim.silence_s:
+            return self._stop("watchdog_error", "the monitor stopped reporting")
+        rep = self.report
+        if rep is None:
+            return None
+        if lim.usd is not None and self.usd > lim.usd:
+            return self._stop("budget", f"${self.usd:.4f} API-equivalent > ${lim.usd:.2f}")
+        free = rep.get("free_bytes")
+        if free is not None and free < lim.free_reserve:
+            return self._stop("disk", f"Docker storage free {free} bytes")
+        disk = rep.get("disk")
+        if disk:
+            if disk["over_limit"]:
+                return self._stop("disk", f"more than {lim.max_entries} entries under /work")
+            if disk["bytes"] > lim.disk_bytes:
+                return self._stop("disk", f"/work uses {disk['bytes']} bytes > {lim.disk_bytes}")
+            if disk["free_bytes"] < lim.free_reserve:
+                return self._stop("disk", f"Docker storage free {disk['free_bytes']} bytes")
+            if self.unreadable_run >= lim.unreadable_scans:
+                return self._stop("disk", "unreadable directories hide disk use under /work")
+        repeat = max(
+            rep["claude"]["max_repeated_tool_call"], rep["codex"]["max_repeated_tool_call"]
+        )
+        if repeat >= lim.max_repeat:
+            return self._stop("stall", f"the same tool call {repeat} times in a row")
+        idle = min(now - self.tokens_t, now - self.output_t)
+        age = rep.get("activity_age_s")
+        if age is not None:
+            idle = min(idle, age + (now - self.last_report_t))
+        if idle >= lim.stall_s:
+            return self._stop("stall", f"no new tokens, output or file changes for {idle:.0f} s")
+        return None
+
+    def summary(self) -> dict:
+        rep = self.report or {}
+        disk = rep.get("disk") or {}
+        return {
+            "limits": asdict(self.limits),
+            "kill_reason": self.reason,
+            "kill_detail": self.detail,
+            "reports": self.reports,
+            "bad_reports": self.bad_reports,
+            "usd_equiv": round(self.usd, 6),
+            "peak": self.peak,
+            "last_disk": {k: disk.get(k) for k in ("bytes", "entries", "free_bytes", "seconds")},
+            "monitor_overflow": self.monitor.overflow,
+        }

@@ -11,13 +11,14 @@ import contextlib
 import functools
 import json
 import os
+import re
 import select
 import shutil
 import subprocess
 import tarfile
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -97,6 +98,7 @@ class RunResult:
     seconds: float
     stdout_bytes: int
     truncated: bool
+    killed: str | None = None  # the watchdog's reason, when it stopped the container
 
 
 def run_container(
@@ -107,11 +109,16 @@ def run_container(
     stderr_path: Path,
     timeout_s: float,
     max_stdout: int = 512 << 20,
+    tick: Callable[[int], str | None] | None = None,
 ) -> RunResult:
-    """Drain both pipes under one byte budget, including the collector's tar and diagnostics."""
+    """Drain both pipes under one byte budget, including the collector's tar and diagnostics.
+
+    `tick`, if given, runs at least every half second with the bytes captured so far. A
+    returned reason stops the container (the watchdog, DESIGN §7)."""
     t0 = time.monotonic()
     deadline = t0 + timeout_s
     timed_out = truncated = False
+    killed = None
     remaining = max_stdout
     with contextlib.ExitStack() as stack:
 
@@ -147,17 +154,81 @@ def run_container(
                         break
                 if truncated:
                     break
-            if not timed_out and not truncated:
-                try:
-                    proc.wait(timeout=max(0, deadline - time.monotonic()))
-                except subprocess.TimeoutExpired:
+                if tick is not None and (killed := tick(out.tell() + err.tell())):
+                    break
+            # Both pipes closed. The container can still run, so keep the watchdog ticking.
+            while not timed_out and not truncated and not killed and proc.poll() is None:
+                left = deadline - time.monotonic()
+                if left <= 0:
                     timed_out = True
+                elif tick is not None and (killed := tick(out.tell() + err.tell())):
+                    break
+                else:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=min(left, 0.5))
         finally:
             proc.stdout.close()
             proc.stderr.close()
-            if timed_out or truncated or proc.poll() is None:
+            if timed_out or truncated or killed or proc.poll() is None:
                 _stop_attached(proc, name)
-        return RunResult(proc.returncode, timed_out, time.monotonic() - t0, out.tell(), truncated)
+        return RunResult(
+            proc.returncode, timed_out, time.monotonic() - t0, out.tell(), truncated, killed
+        )
+
+
+class Attached:
+    """A second attached container read without blocking: the trial monitor (DESIGN §7).
+    Its stdout is read in bounded pieces; stderr goes to a private file."""
+
+    MAX_LINE = 4 << 20
+
+    def __init__(self, argv: list[str], name: str, *, stderr_path: Path, max_bytes: int):
+        self.name = name
+        self.max_bytes = max_bytes
+        self.read_bytes = 0
+        self.overflow = False
+        self.eof = False
+        self._buf = b""
+        fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as err:
+            self.proc = subprocess.Popen(
+                _argv(argv),
+                env=docker_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=err,
+            )
+        os.set_blocking(self.proc.stdout.fileno(), False)
+
+    def lines(self) -> list[bytes]:
+        """Complete lines that have arrived since the last call."""
+        while not self.eof and not self.overflow:
+            try:
+                chunk = os.read(self.proc.stdout.fileno(), 1 << 16)
+            except BlockingIOError:
+                break
+            if not chunk:
+                self.eof = True
+                break
+            self.read_bytes += len(chunk)
+            if self.read_bytes > self.max_bytes:
+                self.overflow = True
+                break
+            self._buf += chunk
+        *complete, self._buf = self._buf.split(b"\n")
+        if len(self._buf) > self.MAX_LINE:
+            self.overflow = True
+        return complete
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None and not self.eof and not self.overflow
+
+    def stop(self) -> None:
+        try:
+            if self.proc.poll() is None:
+                _stop_attached(self.proc, self.name)
+        finally:
+            self.proc.stdout.close()
 
 
 def _stop_attached(proc: subprocess.Popen, name: str) -> None:
@@ -430,6 +501,43 @@ def run_detached(argv: list[str]) -> str:
     if cp.returncode != 0:
         raise BenchError(f"docker run failed: {cp.stderr.decode(errors='replace')[-800:]}")
     return cp.stdout.decode().strip()
+
+
+def git_ls_tree(objects: Path, commit: str, pathspec: str, algo: str) -> bytes | None:
+    """List a committed tree using only another repository's object store (bench/provenance.py).
+
+    The git directory is private and empty but for HEAD and a config that names the object
+    format; no system, global or repository config is read, so no fsmonitor, filter, hook or
+    include from the source repository applies. Pathspecs are literal."""
+    git = shutil.which("git")
+    if not git or not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", commit):
+        return None
+    with tempfile.TemporaryDirectory(prefix="bench-git-") as td:
+        gd = Path(td) / "git"
+        (gd / "refs").mkdir(parents=True)
+        (gd / "objects").mkdir()
+        (gd / "HEAD").write_text(commit + "\n")
+        fmt = "\n[extensions]\n\tobjectformat = sha256" if algo == "sha256" else ""
+        (gd / "config").write_text(f"[core]\n\trepositoryformatversion = 1{fmt}\n")
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": td,
+            "LANG": "C",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_OBJECT_DIRECTORY": str(objects),
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_LITERAL_PATHSPECS": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        argv = [str(Path(git).resolve()), f"--git-dir={gd}", "ls-tree", "-r", "-z", "--full-tree"]
+        argv += [commit, "--", pathspec] if pathspec else [commit]
+        try:
+            cp = subprocess.run(argv, env=env, capture_output=True, timeout=60, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return cp.stdout if cp.returncode == 0 else None
 
 
 def host_git_head(repo: Path) -> dict | None:

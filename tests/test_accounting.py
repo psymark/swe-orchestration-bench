@@ -1,0 +1,469 @@
+"""M2: usage parsers, pricing, the watchdog's limits, skill provenance and the new arm fields."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from bench import pricing, provenance, watchdog
+from bench.arm import load_arm
+from bench.errors import FormatError
+from bench.paths import REPO_ROOT
+from bench.probes import super_team
+from bench.task import load_task
+from bench.usage import _jsonl, claude, codex
+
+HAIKU = "claude-haiku-5-5"
+
+
+def _line(obj: dict) -> bytes:
+    return json.dumps(obj).encode()
+
+
+def _assistant(ident: str, usage: dict, model: str = HAIKU, content: list | None = None) -> bytes:
+    message = {"id": ident, "model": model, "usage": usage, "content": content or []}
+    return _line({"type": "assistant", "requestId": ident, "message": message})
+
+
+class ClaudeTranscriptTests(unittest.TestCase):
+    def feed(self, t: claude.Transcripts, *lines: bytes, role: str = "main") -> None:
+        for i, line in enumerate(lines):
+            t.feed(line, path="/p/s.jsonl", role=role, line_no=i)
+
+    def test_one_response_counts_once_and_duplicates_never_lower_it(self):
+        t = claude.Transcripts()
+        self.feed(
+            t,
+            _assistant("m1", {"input_tokens": 10, "output_tokens": 5}),
+            _assistant("m1", {"input_tokens": 10, "output_tokens": 50}),
+            _assistant("m1", {"input_tokens": 1, "output_tokens": 1}),  # forged, lower
+        )
+        self.assertEqual(t.totals()[HAIKU]["base"]["output"], 50)
+        self.assertEqual(t.totals()[HAIKU]["base"]["input"], 10)
+        self.assertEqual(t.summary()["responses"], 1)
+
+    def test_cache_writes_split_by_duration_and_large_prompts_band(self):
+        t = claude.Transcripts()
+        usage = {
+            "input_tokens": 1,
+            "cache_read_input_tokens": 120_000,
+            "cache_creation_input_tokens": 1000,
+            "cache_creation": {"ephemeral_1h_input_tokens": 300},
+        }
+        self.feed(t, _assistant("m1", usage))
+        counts = t.totals()[HAIKU]["100k+"]
+        self.assertEqual((counts["cache_write_5m"], counts["cache_write_1h"]), (700, 300))
+        # A forged 1h count can't exceed the total written.
+        usage["cache_creation"] = {"ephemeral_1h_input_tokens": 10**9}
+        t2 = claude.Transcripts()
+        self.feed(t2, _assistant("m2", {**usage, "cache_read_input_tokens": 0}))
+        self.assertEqual(t2.totals()[HAIKU]["base"]["cache_write_1h"], 1000)
+
+    def test_roles_placeholders_and_bad_values(self):
+        t = claude.Transcripts()
+        self.feed(t, _assistant("a", {"output_tokens": 3}), role="subagent")
+        self.feed(t, _assistant("s", {"output_tokens": 0}, model="<synthetic>"))
+        self.feed(t, _assistant("n", {"output_tokens": -5, "input_tokens": "9"}))
+        self.feed(t, b"{not json")
+        s = t.summary()
+        self.assertEqual(s["by_role"]["subagents"][HAIKU]["base"]["output"], 3)
+        self.assertNotIn("invalid-model", s["tokens"])
+        self.assertEqual(s["malformed_lines"], 1)
+        self.assertEqual(s["tokens"][HAIKU]["base"]["output"], 3)
+
+    def test_unusual_model_names_are_bounded(self):
+        t = claude.Transcripts()
+        for i in range(_jsonl.MAX_MODELS + 10):
+            self.feed(t, _assistant(f"m{i}", {"output_tokens": 1}, model=f"claude-x-{i}"))
+        self.feed(t, _assistant("bad", {"output_tokens": 1}, model="../../etc" * 20))
+        totals = t.totals()
+        self.assertLessEqual(len(totals), _jsonl.MAX_MODELS + 2)
+        self.assertEqual(sum(_jsonl.model_sums(totals)[m]["output"] for m in totals), 61)
+
+    def test_repeated_tool_calls(self):
+        t = claude.Transcripts()
+        call = [{"type": "tool_use", "id": "", "name": "Bash", "input": {"command": "ls"}}]
+        for i in range(4):
+            call[0]["id"] = f"t{i}"
+            self.feed(t, _assistant(f"m{i}", {}, content=call))
+        call[0]["id"] = "t3"  # the same block written again isn't another call
+        self.feed(t, _assistant("m9", {}, content=call))
+        self.assertEqual(t.summary()["max_repeated_tool_call"], 4)
+
+    def test_live_tail_reads_only_new_lines_and_survives_replacement(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "projects" / "-work-repo"
+            proj.mkdir(parents=True)
+            f = proj / "s.jsonl"
+            f.write_bytes(_assistant("m1", {"output_tokens": 7}) + b"\n")
+            t = claude.Transcripts()
+            t.scan(str(Path(td) / "projects"))
+            with f.open("ab") as out:
+                out.write(_assistant("m2", {"output_tokens": 1}) + b"\n" + b'{"partial')
+            t.scan(str(Path(td) / "projects"))
+            self.assertEqual(t.totals()[HAIKU]["base"]["output"], 8)
+            # The agent replaces the file with a shorter, lower copy: counts can't go down.
+            f.unlink()
+            f.write_bytes(_assistant("m1", {"output_tokens": 1}) + b"\n")
+            t.scan(str(Path(td) / "projects"))
+            self.assertEqual(t.totals()[HAIKU]["base"]["output"], 8)
+            (proj / "link.jsonl").symlink_to(f)
+            t.scan(str(Path(td) / "projects"))
+            self.assertEqual(t.totals()[HAIKU]["base"]["output"], 8)
+
+    def test_stream_model_usage(self):
+        got = claude.stream_usage(
+            {
+                HAIKU: {
+                    "inputTokens": 6,
+                    "outputTokens": 1428,
+                    "cacheReadInputTokens": 49361,
+                    "cacheCreationInputTokens": 8412,
+                },
+                "bad": "x",
+            }
+        )
+        self.assertEqual(got[HAIKU]["base"]["cache_write_5m"], 8412)
+        self.assertNotIn("bad", got)
+
+
+class CodexRolloutTests(unittest.TestCase):
+    def record(self, rid: str, usage: dict, model: str = "gpt-6-luna") -> bytes:
+        payload = {"response_id": rid, "model": model, "usage": usage}
+        return _line({"type": "token_usage_record", "payload": payload})
+
+    def count(self, total: dict, rate_limits: dict | None = None) -> bytes:
+        payload = {"type": "token_count", "info": {"total_token_usage": total}}
+        if rate_limits is not None:
+            payload["rate_limits"] = rate_limits
+        return _line({"type": "event_msg", "payload": payload})
+
+    def test_records_dedupe_and_input_includes_cached(self):
+        r = codex.Rollouts()
+        usage = {"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 9}
+        for _ in range(2):
+            r.feed(self.record("r1", usage), path="/s/a.jsonl")
+        got = r.totals()["gpt-6-luna"]["base"]
+        self.assertEqual((got["input"], got["cache_read"], got["output"]), (40, 60, 9))
+
+    def test_totals_beyond_records_are_charged_as_unattributed(self):
+        r = codex.Rollouts()
+        r.feed(self.record("r1", {"input_tokens": 10, "output_tokens": 10}), path="/s/a.jsonl")
+        r.feed(self.count({"input_tokens": 500, "output_tokens": 10}), path="/s/a.jsonl")
+        totals = r.totals()
+        self.assertEqual(totals["unattributed"]["base"]["input"], 490)
+        self.assertEqual(
+            pricing.current().cost("openai", totals)["unpriced_models"], ["unattributed"]
+        )
+
+    def test_subscription_audit(self):
+        good = {"plan_type": "plus", "credits": {"has_credits": False}}
+        cases = [
+            (None, False),  # usage without any rate-limit reading
+            ({"plan_type": "plus"}, False),  # no credits object
+            ({"plan_type": "plus", "credits": {"has_credits": True}}, False),
+            (good, True),
+        ]
+        for rl, ok in cases:
+            r = codex.Rollouts()
+            r.feed(self.record("r1", {"output_tokens": 1}), path="/s/a.jsonl")
+            r.feed(self.count({"output_tokens": 1}, rl), path="/s/a.jsonl")
+            with self.subTest(rate_limits=rl):
+                self.assertIs(r.audit()["ok"], ok)
+        self.assertTrue(codex.Rollouts().audit()["ok"])  # no Codex use at all
+
+
+class MergeTests(unittest.TestCase):
+    def test_lower_bounds_raise_but_never_lower(self):
+        files = {HAIKU: {"100k+": {"input": 5, "output": 10}}}
+        stream = {HAIKU: {"base": {"input": 2, "output": 30}}, "claude-x": {"base": {"output": 4}}}
+        merged = _jsonl.merge_lower_bounds(files, stream)
+        self.assertEqual(merged[HAIKU]["100k+"], {"input": 5, "output": 10})
+        self.assertEqual(merged[HAIKU]["base"], {"output": 20})
+        self.assertEqual(merged["claude-x"]["base"], {"output": 4})
+        self.assertEqual(_jsonl.excess(files, stream), {HAIKU: {"input": 3}})
+        self.assertFalse(_jsonl.same_totals(files, stream))
+
+
+class PricingTests(unittest.TestCase):
+    def test_matches_claude_code_cost_for_the_m1_haiku_run(self):
+        tokens = {HAIKU: {"base": {"input": 6, "output": 1428, "cache_read": 49361}}}
+        tokens[HAIKU]["base"]["cache_write_1h"] = 8412
+        # Claude Code reported costUSD 0.00289061 for this run (DESIGN §13.2).
+        self.assertAlmostEqual(
+            pricing.current().cost("anthropic", tokens)["usd"], 0.00289061, places=8
+        )
+
+    def test_long_context_band_and_ceiling(self):
+        p = pricing.current()
+        long = p.cost("anthropic", {HAIKU: {"100k+": {"input": 1_000_000}}})["usd"]
+        base = p.cost("anthropic", {HAIKU: {"base": {"input": 1_000_000}}})["usd"]
+        self.assertGreater(long, base)
+        forged = p.cost("openai", {"gpt-free": {"base": {"output": 1_000_000}}})
+        self.assertEqual(forged["usd"], p.ceiling["openai"]["output"])
+        with self.assertRaises(FormatError):
+            p.cost("openai", {"gpt-6-luna": {"1k+": {"output": 1}}})
+
+    def test_bad_price_files_refused(self):
+        good = (REPO_ROOT / "pricing").glob("*.yaml").__next__().read_text()
+        cases = {
+            "above: 272000": "above: 5",
+            "output: 0.50": "output: -0.50",
+            "gpt-6-luna:": "gpt 6 luna:",
+        }
+        for old, new in cases.items():
+            self.assertIn(old, good)
+            with tempfile.TemporaryDirectory() as td, self.subTest(new=new):
+                path = Path(td) / "p.yaml"
+                path.write_text(good.replace(old, new, 1))
+                with self.assertRaises(FormatError):
+                    pricing.load(path)
+
+
+class FakeMonitor:
+    def __init__(self) -> None:
+        self.queue: list[bytes] = []
+        self.overflow = False
+        self.running = True
+
+    def lines(self) -> list[bytes]:
+        q, self.queue = self.queue, []
+        return q
+
+    def alive(self) -> bool:
+        return self.running
+
+
+def _report(
+    seq: int,
+    tokens: dict | None = None,
+    *,
+    repeat: int = 0,
+    unreadable: int = 0,
+    free: int = 100 << 30,
+    used: int = 0,
+    age: float | None = 0.0,
+) -> bytes:
+    return _line(
+        {
+            "type": "report",
+            "seq": seq,
+            "claude": {"tokens": tokens or {}, "max_repeated_tool_call": repeat},
+            "codex": {"tokens": {}, "max_repeated_tool_call": 0},
+            "disk": {
+                "seq": seq,
+                "bytes": used,
+                "entries": 10,
+                "over_limit": False,
+                "unreadable_dirs": unreadable,
+                "free_bytes": free,
+            },
+            "activity_age_s": age,
+            "free_bytes": free,
+        }
+    )
+
+
+class WatchdogTests(unittest.TestCase):
+    def dog(self, **limits) -> tuple[watchdog.Watchdog, FakeMonitor]:
+        mon = FakeMonitor()
+        lim = watchdog.Limits(wall_s=600, usd=1.0, stall_s=60, **limits)
+        return watchdog.Watchdog(lim, mon, pricing.current()), mon
+
+    def test_budget(self):
+        dog, mon = self.dog()
+        mon.queue.append(_report(1, {HAIKU: {"base": {"output": 1_000_000}}}))
+        self.assertIsNone(dog.tick(0))  # $0.50
+        mon.queue.append(_report(2, {HAIKU: {"base": {"output": 3_000_000}}}))
+        self.assertEqual(dog.tick(0), "budget")
+
+    def test_disk_limits(self):
+        for kwargs, report in (
+            ({}, _report(1, used=21 << 30)),
+            ({}, _report(1, free=1 << 30)),
+        ):
+            dog, mon = self.dog(**kwargs)
+            mon.queue.append(report)
+            self.assertEqual(dog.tick(0), "disk")
+
+    def test_unreadable_directories_need_consecutive_scans(self):
+        dog, mon = self.dog(unreadable_scans=3)
+        for seq, n, want in ((1, 1, None), (2, 1, None), (3, 0, None), (4, 1, None), (5, 1, None)):
+            mon.queue.append(_report(seq, unreadable=n))
+            self.assertEqual(dog.tick(0), want, seq)
+        mon.queue.append(_report(6, unreadable=2))
+        self.assertEqual(dog.tick(0), "disk")
+
+    def test_stall_and_loops(self):
+        dog, mon = self.dog(max_repeat=5)
+        mon.queue.append(_report(1, repeat=5))
+        self.assertEqual(dog.tick(0), "stall")
+        self.assertIn("same tool call", dog.detail)
+        dog, mon = self.dog()
+        mon.queue.append(_report(1, age=0.0))
+        self.assertIsNone(dog.tick(10))
+        dog.tokens_t = dog.output_t = time.monotonic() - 120
+        mon.queue.append(_report(2, age=5.0))  # a file changed 5 s ago
+        self.assertIsNone(dog.tick(10))
+        mon.queue.append(_report(3, age=120.0))
+        self.assertEqual(dog.tick(10), "stall")
+
+    def test_monitor_failures_stop_the_trial_unscored(self):
+        dog, mon = self.dog()
+        mon.queue += [b"not json", _line({"type": "report"}), _line([1])]
+        self.assertIsNone(dog.tick(0))
+        self.assertEqual(dog.bad_reports, 3)
+        dog.last_report_t -= 1000
+        self.assertEqual(dog.tick(0), "watchdog_error")
+        dog, mon = self.dog()
+        mon.running = False
+        self.assertEqual(dog.tick(0), "watchdog_error")
+
+    def test_task_defaults(self):
+        task = load_task(REPO_ROOT / "tasks" / "starter" / "hello")
+        lim = watchdog.Limits.for_task(task)
+        self.assertEqual((lim.wall_s, lim.usd, lim.stall_s), (900, 5.0, 900))
+
+
+def _git(*args: str, cwd: Path) -> str:
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(cwd),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+    }
+    git = shutil.which("git")
+    out = subprocess.run([git, *args], cwd=cwd, env=env, capture_output=True, check=True)
+    return out.stdout.decode().strip()
+
+
+class ProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.skill = self.root / "skills" / "s"
+        self.skill.mkdir(parents=True)
+        (self.skill / "SKILL.md").write_text("hi\n")
+        (self.skill / "run.sh").write_text("#!/bin/sh\n")
+        (self.skill / "run.sh").chmod(0o755)
+        _git("init", "-q", "-b", "main", cwd=self.root)
+        _git("add", "-A", cwd=self.root)
+        _git("commit", "-q", "-m", "x", cwd=self.root)
+        self.head = _git("rev-parse", "HEAD", cwd=self.root)
+
+    def tearDown(self):
+        shutil.rmtree(self.root)
+
+    def test_clean_dirty_and_mode(self):
+        clean = provenance.git_provenance(self.skill)
+        self.assertEqual(clean, {"commit": self.head, "dirty": False, "path_in_repo": "skills/s"})
+        (self.skill / "run.sh").chmod(0o644)
+        self.assertTrue(provenance.git_provenance(self.skill)["dirty"])
+        (self.skill / "run.sh").chmod(0o755)
+        (self.skill / "new.md").write_text("untracked\n")
+        self.assertTrue(provenance.git_provenance(self.skill)["dirty"])
+
+    def test_single_file_packed_refs_and_worktree_file(self):
+        self.assertFalse(provenance.git_provenance(self.skill / "SKILL.md")["dirty"])
+        _git("pack-refs", "--all", cwd=self.root)
+        self.assertFalse((self.root / ".git" / "refs" / "heads" / "main").exists())
+        self.assertEqual(provenance.git_provenance(self.skill)["commit"], self.head)
+        wt = self.root.parent / (self.root.name + "-wt")
+        _git("worktree", "add", "-q", str(wt), cwd=self.root)
+        try:
+            got = provenance.git_provenance(wt / "skills" / "s")
+            self.assertEqual(got["commit"], self.head)
+            self.assertFalse(got["dirty"])
+        finally:
+            shutil.rmtree(wt)
+
+    def test_outside_a_repository_and_bad_head(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIsNone(provenance.git_provenance(Path(td)))
+        (self.root / ".git" / "HEAD").write_text("ref: refs/heads/../../../etc/passwd\n")
+        self.assertIsNone(provenance.git_provenance(self.skill)["commit"])
+
+    def test_install_record_has_no_absolute_paths(self):
+        rec = provenance.install_record([("s", self.skill)])
+        self.assertNotIn(str(self.root), json.dumps(rec))
+
+
+class ArmAndTaskFieldTests(unittest.TestCase):
+    def setUp(self):
+        self.td = Path(tempfile.mkdtemp())
+
+    def arm(self, text: str):
+        p = self.td / "arm.yaml"
+        p.write_text(text)
+        return load_arm(p)
+
+    def test_command_runner(self):
+        arm = self.arm("id: c\nrunner: command\ncommand: [my-cli, --flag]\nprobes: [super_team]\n")
+        self.assertEqual(arm.command, ("my-cli", "--flag"))
+        self.assertEqual(arm.probes, ("super_team",))
+        for text in (
+            "id: c\nrunner: command\n",
+            "id: c\nrunner: fake\nfake: {script: x}\ncommand: [x]\n",
+            'id: c\nrunner: command\ncommand: ["a\\nb"]\n',
+            "id: c\nrunner: command\ncommand: ['']\n",
+            f"id: c\nrunner: command\ncommand: [{'x' * 9000}]\n",
+            "id: c\nrunner: command\ncommand: [x]\nprobes: [nope]\n",
+        ):
+            with self.subTest(text=text[:60]), self.assertRaises(FormatError):
+                self.arm(text)
+
+    def test_task_budgets(self):
+        root = self.td / "suite" / "hello"
+        shutil.copytree(REPO_ROOT / "tasks" / "starter" / "hello", root)
+        y = root / "task.yaml"
+        base = y.read_text()
+        y.write_text(
+            base.replace(
+                "budgets: { wall_minutes: 15 }",
+                "budgets: { wall_minutes: 15, usd_equiv: 2.5, stall_minutes: 5, disk_gb: 1 }",
+            )
+        )
+        lim = watchdog.Limits.for_task(load_task(root))
+        self.assertEqual((lim.usd, lim.stall_s, lim.disk_bytes), (2.5, 300, 1 << 30))
+        for bad in ("usd_equiv: 0", "stall_minutes: 0", "disk_gb: 5000", "usd_equiv: -1"):
+            y.write_text(base.replace("wall_minutes: 15 }", f"wall_minutes: 15, {bad} }}"))
+            with self.subTest(bad=bad), self.assertRaises(FormatError):
+                load_task(root)
+
+
+class SuperTeamTests(unittest.TestCase):
+    def test_collect_takes_only_bounded_regular_state_files(self):
+        sys.path.insert(0, str(REPO_ROOT / "bench" / "container"))
+        try:
+            import collect  # a container script, importable only from its own directory
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            top = repo / ".super-team"
+            for run in ("a", "b", ".hidden", "big", "link"):
+                (top / run).mkdir(parents=True)
+            (top / "a" / "state.yaml").write_text("phase: x\n")
+            (top / "b" / "state.yaml").symlink_to("/etc/hostname")
+            (top / ".hidden" / "state.yaml").write_text("phase: x\n")
+            (top / "big" / "state.yaml").write_bytes(b"x" * (collect.MAX_STATE + 1))
+            (top / "link").rmdir()
+            (top / "link").symlink_to(top / "a")
+            self.assertEqual([r for r, _ in collect.state_files(repo)], ["a"])
+
+    def test_metrics_ignore_odd_values(self):
+        doc = {"phase": ["x"], "lanes": [{"status": "done"}, "junk"], "review": {"round": -1}}
+        m = super_team.run_metrics(doc)
+        self.assertEqual((m["phase"], m["lanes"], m["review_rounds"]), ("unknown", 1, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

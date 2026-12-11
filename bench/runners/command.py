@@ -1,0 +1,50 @@
+"""The `command` runner: any CLI (DESIGN §2). The escape hatch for orchestrators that aren't
+Claude Code or Codex.
+
+The arm's argument list runs in /work/repo with the prompt on stdin. It gets credentials only for
+the tools the arm declares: `claude:` adds the Claude token, its preflight and `api.anthropic.com`
+to the egress allowlist. An arm that declares nothing gets a deny-all proxy. Tokens are counted
+from the transcripts and rollouts the CLIs write under /work/home, so they are measured the same
+way as for every other runner. The command's stdout is its own format: any Claude stream events
+in it are audited, but nothing there is required.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import BinaryIO
+
+from bench.arm import Arm
+from bench.runners import claude_code
+from bench.runners.base import RunnerSpec
+
+
+def spec(arm: Arm, token_file: Path | None = None) -> RunnerSpec:
+    env = {"BENCH_RUNNER": "command"}
+    secrets: list[str] = []
+    allow: list[str] = []
+    preflight = ["env"]
+    if arm.claude is not None:
+        tok = claude_code.read_token(token_file or claude_code.TOKEN_FILE)
+        env |= {"CLAUDE_CODE_OAUTH_TOKEN": tok, "BENCH_MODEL": arm.claude.model}
+        if arm.claude.effort:
+            env["BENCH_EFFORT"] = arm.claude.effort
+        secrets.append(tok)
+        allow += claude_code.ALLOWLIST
+        preflight.append("claude")
+    if arm.uses_codex:
+        preflight.append("codex-sandbox")
+    return RunnerSpec(
+        allowlist=allow,
+        env=env,
+        secrets=secrets,
+        preflight=preflight,
+        seed_claude=dict(arm.install.items()),
+        command=arm.command,
+    )
+
+
+def summarize(stdout: bytes | BinaryIO) -> dict:
+    summary = claude_code.summarize(stdout, strict=False)
+    summary["audit"]["stream"] = "optional (command runner)"
+    return summary

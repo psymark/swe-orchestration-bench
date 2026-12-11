@@ -4,3 +4,6 @@ __pycache__/
 *.pyc
 .venv/
 .ruff_cache/
+# Claude Code app sessions: per-checkout worktrees and local settings
+.claude/worktrees/
+.claude/settings.local.json

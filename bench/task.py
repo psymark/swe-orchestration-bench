@@ -28,6 +28,15 @@ class GradeCfg:
 
 
 @dataclass(frozen=True)
+class Budgets:
+    """Per-trial limits (DESIGN §7). Unset values take the watchdog's defaults."""
+
+    usd_equiv: float | None = None  # Claude + Codex together, API-equivalent dollars
+    stall_minutes: int | None = None
+    disk_gb: float | None = None
+
+
+@dataclass(frozen=True)
 class Task:
     id: str
     suite: str
@@ -43,6 +52,7 @@ class Task:
     protected_paths: tuple[str, ...]
     tags: tuple[str, ...]
     spec: str
+    budgets: Budgets = Budgets()
 
     @property
     def ref(self) -> str:
@@ -93,10 +103,20 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
         raise FormatError(f"{f.where}: base_sha256 must be 64 hex digits")
     b = f.sub("budgets")
     wall = b.int("wall_minutes")
-    b.num("usd_equiv", required=False)
+    budgets = Budgets(
+        b.num("usd_equiv", required=False),
+        b.int("stall_minutes", required=False),
+        b.num("disk_gb", required=False),
+    )
     b.done()
     if not 1 <= wall <= 24 * 60:
         raise FormatError(f"{f.where}: budgets.wall_minutes out of range")
+    if budgets.usd_equiv is not None and not 0 < budgets.usd_equiv <= 10_000:
+        raise FormatError(f"{f.where}: budgets.usd_equiv out of range")
+    if budgets.stall_minutes is not None and not 1 <= budgets.stall_minutes <= 24 * 60:
+        raise FormatError(f"{f.where}: budgets.stall_minutes out of range")
+    if budgets.disk_gb is not None and not 0 < budgets.disk_gb <= 1000:
+        raise FormatError(f"{f.where}: budgets.disk_gb out of range")
 
     g = f.sub("grade")
     command = g.str_list("command")
@@ -147,6 +167,7 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
         protected,
         tags,
         spec,
+        budgets,
     )
 
 

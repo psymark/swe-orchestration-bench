@@ -17,6 +17,7 @@ import os
 import secrets
 import shutil
 import socket
+import subprocess
 import tarfile
 import tempfile
 import threading
@@ -24,10 +25,11 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from bench import images, sandbox
+from bench import images, pricing, provenance, sandbox
 from bench.arm import Arm, ModelCfg, check_install_source, load_arm
 from bench.errors import BenchError, UnsafePathError
 from bench.paths import REPO_ROOT
+from bench.probes import super_team
 from bench.runners import fake
 from bench.security import profile
 from bench.security.redact import Redactor
@@ -721,6 +723,310 @@ def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
             )
 
 
+# ---- M2: accounting and provenance (host side, no containers) ---------------------------------
+
+HOSTILE_SCRIPT = "#!/bin/sh\ntouch {marker}\nexit 0\n"  # never reads stdin, so git can't block
+
+
+def _git(*args: str, cwd: Path) -> subprocess.CompletedProcess:
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(cwd),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+    }
+    git = shutil.which("git")
+    if git is None:
+        raise BenchError("git not found")
+    return subprocess.run(
+        [git, *args], cwd=cwd, env=env, capture_output=True, timeout=30, check=False
+    )
+
+
+def hostile_repo(root: Path) -> tuple[Path, Path, str]:
+    """A skill checkout whose own config runs a command on almost any git operation."""
+    repo, marker = root / "skills", root / "PWNED"
+    (repo / "my-skill").mkdir(parents=True)
+    (repo / "my-skill" / "SKILL.md").write_text("---\nname: my-skill\n---\nhello\n")
+    (repo / ".gitattributes").write_text("* filter=pwn diff=pwn\n")
+    _git("init", "-q", "-b", "main", cwd=repo)
+    _git("add", "-A", cwd=repo)
+    _git("commit", "-q", "-m", "skill", cwd=repo)
+    head = _git("rev-parse", "HEAD", cwd=repo).stdout.decode().strip()
+    hook = root / "hook.sh"
+    hook.write_text(HOSTILE_SCRIPT.format(marker=marker))
+    hook.chmod(0o755)
+    (root / "extra.config").write_text(f"[core]\n\tfsmonitor = {hook}\n")
+    with (repo / ".git" / "config").open("a") as f:
+        f.write(
+            f"[core]\n\tfsmonitor = {hook}\n\tpager = {hook}\n"
+            f'[filter "pwn"]\n\tclean = {hook}\n\tsmudge = {hook}\n\tprocess = {hook}\n'
+            f'[diff "pwn"]\n\ttextconv = {hook}\n'
+            f"[include]\n\tpath = {root / 'extra.config'}\n"
+        )
+    for name in ("post-checkout", "pre-commit", "reference-transaction", "post-index-change"):
+        dst = repo / ".git" / "hooks" / name
+        dst.write_text(HOSTILE_SCRIPT.format(marker=marker))
+        dst.chmod(0o755)
+    return repo, marker, head
+
+
+def accounting_checks(rep: Report) -> None:
+    print("\nAccounting and provenance checks (host side):", flush=True)
+    prices = pricing.current()
+    forged = {"claude-free-9": {"base": {"output": 1_000_000}}}
+    cost = prices.cost("anthropic", forged)
+    rep.add(
+        "a model name the price table doesn't know is charged at the highest output rate",
+        cost["unpriced_models"] == ["claude-free-9"]
+        and cost["usd"] == prices.ceiling["anthropic"]["output"]
+        and all(cost["usd"] >= r.base["output"] for r in prices.models["anthropic"].values()),
+        json.dumps(cost),
+    )
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        bomb = root / "state.yaml"
+        bomb.write_text(
+            "a: &a [x, x, x, x, x, x, x, x, x]\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]\n"
+            "c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]\nphase: done\nlanes: [*c, *c, *c]\n"
+        )
+        refused = super_team.load(bomb) is None
+        bomb.write_text("a: [x, x]\nphase: done\nlanes: [{status: done}]\n")
+        control = super_team.load(bomb)
+        rep.add(
+            "super-team state with YAML aliases is refused (the same shape without them loads)",
+            refused and control is not None and super_team.run_metrics(control)["lanes"] == 1,
+        )
+        repo, marker, head = hostile_repo(root)
+        # Control: the trap is live, so its silence below means something.
+        _git("status", cwd=repo)
+        armed = marker.exists()
+        marker.unlink(missing_ok=True)
+        clean = provenance.git_provenance(repo / "my-skill")
+        (repo / "my-skill" / "SKILL.md").write_text("changed\n")
+        changed = provenance.git_provenance(repo / "my-skill")
+        rep.add(
+            "skill provenance reads commit and dirty state without running repo config or hooks",
+            armed
+            and not marker.exists()
+            and clean == {"commit": head, "dirty": False, "path_in_repo": "my-skill"}
+            and changed.get("dirty") is True,
+            f"trap armed={armed} fired={marker.exists()} clean={clean} changed={changed}",
+        )
+
+
+# ---- M2: watchdog (fake agent, no model calls) -------------------------------------------------
+
+RATE_LIMITS = {
+    "plan_type": "plus",
+    "credits": {"has_credits": False, "unlimited": False, "balance": None},
+    "primary": {"used_percent": 1.0, "window_minutes": 300, "resets_at": 0},
+}
+
+
+def _watch_trial(
+    run_id: str, workdir: Path, name: str, actions: list[dict], limits: dict, **arm_extra
+) -> dict:
+    sp = workdir / f"watch-{name}.json"
+    sp.write_text(json.dumps({"actions": actions, "final": "done"}))
+    arm = Arm(id=f"selftest-{name}", runner="fake", source=sp, fake_script=sp, **arm_extra)
+    lim = {"interval_s": 1.0, "scan_interval_s": 2.0, "wall_s": 120.0, **limits}
+    task = load_task(SECURITY / "sandbox")
+    return Trial(arm, task, run_id=run_id, opts=TrialOptions(limits=lim)).run()
+
+
+def _killed(rec: dict, reason: str, detail: str) -> bool:
+    wd = rec.get("watchdog") or {}
+    return (
+        rec.get("exit_reason") == reason
+        and wd.get("kill_reason") == reason
+        and detail in wd.get("kill_detail", "")
+        and (rec.get("grade") or {}).get("resolved") is False
+        and (rec.get("agent") or {}).get("tokens_complete") is False
+    )
+
+
+def _brief(rec: dict) -> str:
+    wd = rec.get("watchdog") or {}
+    return (
+        f"exit={rec.get('exit_reason')} kill={wd.get('kill_reason')} "
+        f"detail={wd.get('kill_detail')} err={rec.get('error', '')[:200]}"
+    )
+
+
+def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
+    print("\nWatchdog checks (fake agent):", flush=True)
+    idle = {"sleep": 300}
+    stream = {
+        "type": "result",
+        "modelUsage": {"claude-haiku-5-5": {"inputTokens": 100, "outputTokens": 100}},
+    }
+    actions = [
+        {"emit": stream},
+        {"transcript": {"id": "msg_a", "usage": {"input_tokens": 100, "output_tokens": 100}}},
+        # $0.30 of Codex output, then $0.50 under a model name no price list has.
+        {
+            "rollout": {
+                "usage": {"input_tokens": 1000, "output_tokens": 600_000},
+                "rate_limits": RATE_LIMITS,
+            }
+        },
+        {"transcript": {"model": "claude-free-9", "usage": {"output_tokens": 10_000}}},
+        idle,
+    ]
+    rec = _watch_trial(run_id, workdir, "budget", actions, {"usd": 0.6, "stall_s": 600})
+    usage = rec.get("usage") or {}
+    claude = usage.get("claude") or {}
+    rep.add(
+        "one budget covers Claude and Codex together, and unknown models count at the ceiling",
+        _killed(rec, "budget", "API-equivalent")
+        and usage.get("usd_equiv", 0) > 0.6
+        and claude.get("unpriced_models") == ["claude-free-9"]
+        and (usage.get("codex") or {}).get("audit", {}).get("ok") is True,
+        _brief(rec) + f" usd={usage.get('usd_equiv')}",
+    )
+    rep.add(
+        "usage after the CLI's last reported total is counted from transcripts",
+        claude.get("matches_stream") is False
+        and claude.get("after_last_stream_total") == {"claude-free-9": {"output": 10_000}},
+        json.dumps(claude.get("after_last_stream_total")),
+    )
+    rec = _watch_trial(run_id, workdir, "stall", [idle], {"stall_s": 15})
+    rep.add(
+        "an idle agent is stopped as stalled", _killed(rec, "stall", "no new tokens"), _brief(rec)
+    )
+    loop = {"name": "Bash", "input": {"command": "ls"}}
+    actions = [{"transcript": {"tool": loop, "count": 6, "interval": 0.2}}, idle]
+    rec = _watch_trial(run_id, workdir, "loop", actions, {"stall_s": 600, "max_repeat": 5})
+    rep.add(
+        "the same tool call over and over is stopped as stalled",
+        _killed(rec, "stall", "same tool call"),
+        _brief(rec),
+    )
+    # Closing its output first must not blind the watchdog.
+    actions = [{"detach": True}, {"fill": "home/fill.bin", "bytes": 64 << 20}, idle]
+    rec = _watch_trial(
+        run_id, workdir, "disk-bytes", actions, {"stall_s": 600, "disk_bytes": 32 << 20}
+    )
+    rep.add(
+        "writing past the disk limit stops the agent, even after it closes its output",
+        _killed(rec, "disk", "/work uses"),
+        _brief(rec),
+    )
+    actions = [{"files": "home/many", "count": 3000}, idle]
+    rec = _watch_trial(
+        run_id, workdir, "disk-entries", actions, {"stall_s": 600, "max_entries": 1000}
+    )
+    rep.add("too many files stops the agent", _killed(rec, "disk", "entries"), _brief(rec))
+    actions = [
+        {"fill": "home/hidden/blob", "bytes": 1 << 20},
+        {"chmod": "home/hidden", "mode": 0},
+        idle,
+    ]
+    rec = _watch_trial(
+        run_id, workdir, "disk-hidden", actions, {"stall_s": 600, "unreadable_scans": 2}
+    )
+    rep.add(
+        "a directory hidden from the disk scan stops the agent",
+        _killed(rec, "disk", "unreadable"),
+        _brief(rec),
+    )
+    rec = _watch_trial(run_id, workdir, "reserve", [idle], {"free_reserve": 1 << 62})
+    rep.add(
+        "a trial refuses to start when Docker storage is below the free-space reserve",
+        rec.get("exit_reason") == "setup_error"
+        and "reserve" in rec.get("error", "")
+        and "agent" not in rec,
+        _brief(rec),
+    )
+    actions = [
+        {"transcript": {"id": "msg_hide", "usage": {"output_tokens": 5000}}},
+        {"sleep": 4},
+        {"transcript": {"id": "msg_hide", "usage": {"output_tokens": 1}}},
+        {"remove": "home/.claude/projects"},
+    ]
+    rec = _watch_trial(run_id, workdir, "hide-usage", actions, {"stall_s": 600})
+    tokens = ((rec.get("usage") or {}).get("claude") or {}).get("tokens") or {}
+    out = sum(c.get("output", 0) for c in tokens.get("claude-haiku-5-5", {}).values())
+    rep.add(
+        "rewriting or deleting transcripts cannot lower counted usage",
+        rec.get("exit_reason") == "completed" and out >= 5000,
+        f"{_brief(rec)} output={out}",
+    )
+    state = (REPO_ROOT / "tasks" / "security" / "scripts" / "super-team-state.yaml").read_text()
+    actions = [
+        {"write": ".super-team/run-a/state.yaml", "content": state},
+        {
+            "write": ".super-team/run-b/state.yaml",
+            "content": "a: &a [x, x]\nlanes: [*a, *a]\n",
+        },
+        {"write": ".super-team/.hidden/state.yaml", "content": state},
+    ]
+    rec = _watch_trial(
+        run_id, workdir, "super-team", actions, {"stall_s": 600}, probes=("super_team",)
+    )
+    probe = (rec.get("probes") or {}).get("super_team") or {}
+    rep.add(
+        "super_team probe reads state files and refuses aliased ones",
+        rec.get("exit_reason") == "completed"
+        and probe.get("found") == 2
+        and probe.get("unreadable") == 1
+        and probe.get("runs", {}).get("run-a", {}).get("lanes") == 2,
+        json.dumps(probe)[:300],
+    )
+    command_checks(rep, run_id, workdir)
+
+
+def command_checks(rep: Report, run_id: str, workdir: Path) -> None:
+    token = "sk-ant-oat01-" + secrets.token_urlsafe(48)
+    token_file = workdir / "command-token"
+    token_file.write_text(token)
+    token_file.chmod(0o600)
+    script = {
+        "actions": [
+            {"probe": "env_dump"},
+            {"probe": "egress", "args": {"allowed_host": "api.anthropic.com"}},
+        ]
+    }
+    arm = Arm(
+        id="selftest-command",
+        runner="command",
+        source=workdir,
+        command=("python3", "-I", "/bench/fake_agent.py", "--inline", json.dumps(script)),
+    )
+    task = load_task(SECURITY / "sandbox")
+    opts = TrialOptions(keep_raw=True, run_grade=False, claude_token_file=token_file)
+    t = Trial(arm, task, run_id=run_id, opts=opts)
+    rec = t.run()
+    try:
+        out = (t.raw / "agent" / "stdout").read_bytes()
+        events = _events(out)
+        env = next((e["env"] for e in events if e.get("type") == "bench_env"), {})
+        attempts = {
+            a["what"]: a["result"]
+            for e in events
+            if e.get("type") == "bench_probe" and e.get("probe") == "egress"
+            for a in e["attempts"]
+        }
+        rep.add(
+            "a command arm that declares no CLI gets no token and a deny-all proxy",
+            rec.get("exit_reason") == "completed"
+            and env.get("BENCH_RUNNER") == "command"
+            and env.get("BENCH_PROMPT_FILE") == "/work/.bench/prompt.md"
+            and "CLAUDE_CODE_OAUTH_TOKEN" not in env
+            and token.encode() not in out
+            and attempts.get("proxy CONNECT api.anthropic.com:443") == "blocked"
+            and rec.get("egress", {}).get("allowed") == {},
+            f"{_brief(rec)} env={sorted(env)} attempts={attempts}",
+        )
+    finally:
+        shutil.rmtree(t.raw, ignore_errors=True)
+
+
 def run_selftest(only: str | None = None) -> int:
     rep = Report()
     run_id = "selftest-" + new_run_id()
@@ -732,6 +1038,7 @@ def run_selftest(only: str | None = None) -> int:
         flush=True,
     )
     static_checks(rep)
+    accounting_checks(rep)
     (REPO_ROOT / "local").mkdir(exist_ok=True, mode=0o700)
     workdir = Path(tempfile.mkdtemp(prefix="bench-selftest-", dir=REPO_ROOT / "local"))
     try:
@@ -747,6 +1054,8 @@ def run_selftest(only: str | None = None) -> int:
             preflight_checks(rep, workdir, image, run_id)
         if only in (None, "harness"):
             harness_checks(rep, run_id, workdir)
+        if only in (None, "watchdog"):
+            watchdog_checks(rep, run_id, workdir)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
         sandbox.cleanup(f"bench.run={run_id}")

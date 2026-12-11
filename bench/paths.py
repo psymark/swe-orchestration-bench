@@ -40,14 +40,16 @@ def check_relative(rel: str) -> str:
     return p.as_posix()
 
 
-def tree_files(root: Path) -> list[Path]:
-    """Regular files under root, sorted. Refuses symlinks, devices, FIFOs and sockets."""
+def tree_files(root: Path, skip: tuple[str, ...] = ()) -> list[Path]:
+    """Regular files under root, sorted. Refuses symlinks, devices, FIFOs and sockets.
+    Entries named in `skip` (for example `.git` in an installed skill) are left out entirely."""
     # followlinks=False only applies below the starting directory.
     if root.is_symlink():
         raise UnsafePathError(f"symlinked tree root: {root}")
     out: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames.sort()
+        dirnames[:] = sorted(d for d in dirnames if d not in skip)
+        filenames = [f for f in filenames if f not in skip]
         for name in dirnames + filenames:
             full = Path(dirpath) / name
             mode = full.lstat().st_mode
@@ -60,10 +62,10 @@ def tree_files(root: Path) -> list[Path]:
     return sorted(out)
 
 
-def tree_sha256(root: Path) -> str:
+def tree_sha256(root: Path, skip: tuple[str, ...] = ()) -> str:
     """Content hash of a directory tree: relative paths, executable bits and file contents."""
     h = hashlib.sha256()
-    for f in tree_files(root):
+    for f in tree_files(root, skip):
         rel = f.relative_to(root).as_posix().encode()
         exe = b"x" if f.stat().st_mode & 0o111 else b"-"
         h.update(len(rel).to_bytes(4, "big") + rel + exe)
@@ -74,5 +76,5 @@ def tree_sha256(root: Path) -> str:
     return h.hexdigest()
 
 
-def tree_size(root: Path) -> int:
-    return sum(f.stat().st_size for f in tree_files(root))
+def tree_size(root: Path, skip: tuple[str, ...] = ()) -> int:
+    return sum(f.stat().st_size for f in tree_files(root, skip))
