@@ -233,10 +233,16 @@ class ClaudeRunnerTests(unittest.TestCase):
         partial = {"type": "assistant", "message": {"usage": {"input_tokens": 3}}}
         self.assertIsNone(claude_code.summarize(self._stream(init, partial))["tokens"])
         usage = {"type": "result", "modelUsage": {"m": {"inputTokens": 11}}}
-        later = {"type": "result", "result": "later"}
-        summary = claude_code.summarize(self._stream(init, usage, later, partial))
-        self.assertEqual(summary["final_message"], "later")
-        self.assertEqual(summary["tokens"]["by_model"]["m"]["inputTokens"], 11)
+        for fields in ({}, {"modelUsage": {}}, {"modelUsage": {"m": {}}}):
+            later = {"type": "result", "result": "later", **fields}
+            with self.subTest(fields=fields):
+                self.assertIsNone(claude_code.summarize(self._stream(init, later))["tokens"])
+                summary = claude_code.summarize(self._stream(init, usage, later, partial))
+                self.assertEqual(summary["final_message"], "later")
+                self.assertEqual(summary["tokens"]["by_model"]["m"]["inputTokens"], 11)
+        zero = {"type": "result", "modelUsage": {"m": {"inputTokens": 0}}}
+        summary = claude_code.summarize(self._stream(init, zero))
+        self.assertEqual(summary["tokens"]["by_model"]["m"]["inputTokens"], 0)
 
 
 class PreflightTests(unittest.TestCase):

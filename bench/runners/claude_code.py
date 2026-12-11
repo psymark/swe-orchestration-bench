@@ -119,14 +119,15 @@ def _rate_limit(ev: dict) -> dict:
 def _result(ev: dict) -> dict:
     usage = _field(ev, "modelUsage", dict)
     tokens = None
-    if usage is not None:
+    if usage:
         by_model = {}
         for model, counts in usage.items():
             if not isinstance(counts, dict):
                 raise ValueError("model usage")
             by_model[model] = {k: _number(counts.get(k), integer=True) for k in TOKEN_FIELDS}
             by_model[model]["costUSD"] = _number(counts.get("costUSD"))
-        tokens = {"by_model": by_model, "source": "result.modelUsage"}
+        if any(counts[k] is not None for counts in by_model.values() for k in TOKEN_FIELDS):
+            tokens = {"by_model": by_model, "source": "result.modelUsage"}
     return {
         "final_message": _field(ev, "result", str),
         "is_error": _field(ev, "is_error", bool),
