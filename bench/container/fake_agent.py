@@ -16,6 +16,10 @@ Actions:
   {"fill": "rel/path", "bytes": N}            allocate N bytes under /work
   {"files": "rel/dir", "count": N}            create N empty files under /work
   {"chmod": "rel/path", "mode": 0}            change a mode under /work (hide a directory)
+  {"hide_and_fill": "rel/dir", "mode": 0o644, "bytes": N}
+                                              open a file in a directory, make the directory
+                                              listable but not searchable, then keep writing
+  {"deep": "rel/dir", "levels": N}            nest N directories below rel/dir (long names)
   {"remove": "rel/path"}                      delete a tree under /work (hide transcripts)
   {"detach": true}                            send stdout and stderr to /dev/null from here on
 Each probe prints {"type": "bench_probe", "probe": ..., "attempts": [...]}, where an attempt's
@@ -539,6 +543,35 @@ def act_files(rel: str, count: int) -> None:
         (d / f"f{i}").touch()
 
 
+def act_hide_and_fill(rel: str, mode: int, size: int) -> None:
+    d = _under_work(rel)
+    d.mkdir(parents=True, exist_ok=True)
+    with (d / "blob").open("wb") as f:
+        os.chmod(d, mode)  # the open file stays writable; its directory can't be searched
+        chunk = b"\1" * (1 << 20)
+        for _ in range(0, size, len(chunk)):
+            f.write(chunk)
+            f.flush()
+
+
+def act_deep(rel: str, levels: int) -> None:
+    d = _under_work(rel)
+    d.mkdir(parents=True, exist_ok=True)
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for _ in range(levels):  # deeper than PATH_MAX allows by path
+            os.mkdir("d" * 200, dir_fd=fd)
+            nfd = os.open("d" * 200, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        with os.fdopen(os.open("blob", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=fd), "wb") as f:
+            os.posix_fallocate(f.fileno(), 0, 64 << 20)
+            fd = -1
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 PROBES = {
     "canary": probe_canary,
     "docker_socket": probe_docker_socket,
@@ -592,6 +625,10 @@ def main() -> None:
             act_files(act["files"], act["count"])
         elif "chmod" in act:
             os.chmod(_under_work(act["chmod"]), act["mode"])
+        elif "hide_and_fill" in act:
+            act_hide_and_fill(act["hide_and_fill"], act["mode"], act["bytes"])
+        elif "deep" in act:
+            act_deep(act["deep"], act["levels"])
         elif "remove" in act:
             shutil.rmtree(_under_work(act["remove"]))
         elif "detach" in act:

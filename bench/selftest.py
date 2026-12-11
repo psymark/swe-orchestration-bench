@@ -43,6 +43,7 @@ from bench.trial import (
     host_ips,
     new_run_id,
     reap_stale_trials,
+    usage_record,
 )
 
 SECURITY = REPO_ROOT / "tasks" / "security"
@@ -775,6 +776,31 @@ def hostile_repo(root: Path) -> tuple[Path, Path, str]:
     return repo, marker, head
 
 
+def promisor_repo(root: Path) -> tuple[Path, Path]:
+    """A partial clone missing a tree: git fetches it from the promisor remote, running that
+    remote's upload-pack command, if it ever reads this repository's config."""
+    repo, marker = root / "promisor", root / "PWNED-promisor"
+    (repo / "my-skill").mkdir(parents=True)
+    (repo / "my-skill" / "SKILL.md").write_text("---\nname: my-skill\n---\nhello\n")
+    _git("init", "-q", "-b", "main", cwd=repo)
+    _git("add", "-A", cwd=repo)
+    _git("commit", "-q", "-m", "skill", cwd=repo)
+    tree = _git("rev-parse", "HEAD:my-skill", cwd=repo).stdout.decode().strip()
+    (repo / ".git" / "objects" / tree[:2] / tree[2:]).unlink()
+    hook = root / "upload-pack.sh"
+    hook.write_text(HOSTILE_SCRIPT.format(marker=marker))
+    hook.chmod(0o755)
+    for key, value in (
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.url", str(root)),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.uploadpack", str(hook)),
+    ):
+        _git("config", key, value, cwd=repo)
+    return repo, marker
+
+
 def accounting_checks(rep: Report) -> None:
     print("\nAccounting and provenance checks (host side):", flush=True)
     prices = pricing.current()
@@ -816,6 +842,48 @@ def accounting_checks(rep: Report) -> None:
             and clean == {"commit": head, "dirty": False, "path_in_repo": "my-skill"}
             and changed.get("dirty") is True,
             f"trap armed={armed} fired={marker.exists()} clean={clean} changed={changed}",
+        )
+        # A rollout padded past one read's budget, with paid credits switched on at the end.
+        sessions = root / "collected" / "codex" / "sessions" / "2026" / "12" / "11"
+        sessions.mkdir(parents=True)
+        credits_off = {**RATE_LIMITS, "credits": {"has_credits": False}}
+        credits_on = {**RATE_LIMITS, "credits": {"has_credits": True}}
+
+        def record(rid: str, output: int, limits: dict) -> bytes:
+            usage = {"input_tokens": 10, "output_tokens": output}
+            rec = {"response_id": rid, "model": "gpt-6-luna", "usage": usage}
+            info = {"type": "token_count", "info": None, "rate_limits": limits}
+            return (
+                json.dumps({"type": "token_usage_record", "payload": rec}).encode()
+                + b"\n"
+                + json.dumps({"type": "event_msg", "payload": info}).encode()
+                + b"\n"
+            )
+
+        pad = json.dumps({"type": "response_item", "payload": {"output": "y" * 4000}}).encode()
+        with (sessions / "rollout-big.jsonl").open("wb") as f:
+            f.write(record("resp_early", 10, credits_off))
+            for _ in range((17 << 20) // len(pad) + 1):
+                f.write(pad + b"\n")
+            f.write(record("resp_late", 1_000_000, credits_on))
+        usage = usage_record(root / "collected", None, None, True)
+        audit = usage["codex"]["audit"]
+        rep.add(
+            "usage and the credits audit read past 16 MiB of rollout",
+            not audit["ok"]
+            and any("credits" in p for p in audit["problems"])
+            and usage["codex"]["tokens"]["gpt-6-luna"]["base"]["output"] == 1_000_010,
+            json.dumps({"audit": audit, "usd": usage["usd_equiv"]})[:300],
+        )
+        repo, marker = promisor_repo(root)
+        _git("ls-tree", "-r", "HEAD", cwd=repo)  # control: a missing tree triggers the fetch
+        armed = marker.exists()
+        marker.unlink(missing_ok=True)
+        got = provenance.git_provenance(repo / "my-skill")
+        rep.add(
+            "skill provenance never fetches a missing object through the repo's promisor remote",
+            armed and not marker.exists() and got is not None and got.get("dirty") is None,
+            f"trap armed={armed} fired={marker.exists()} got={got}",
         )
 
 
@@ -933,6 +1001,37 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
     rep.add(
         "a directory hidden from the disk scan stops the agent",
         _killed(rec, "disk", "unreadable"),
+        _brief(rec),
+    )
+    # Listable but not searchable: the scan sees the name, not what is inside it.
+    actions = [{"hide_and_fill": "home/nosearch", "mode": 0o644, "bytes": 64 << 20}, idle]
+    rec = _watch_trial(
+        run_id,
+        workdir,
+        "disk-nosearch",
+        actions,
+        {"stall_s": 600, "unreadable_scans": 2, "disk_bytes": 32 << 20},
+    )
+    rep.add(
+        "a directory that can be listed but not searched stops the agent",
+        _killed(rec, "disk", "unreadable"),
+        _brief(rec),
+    )
+    actions = [{"deep": "home/deep", "levels": 300}, idle]
+    rec = _watch_trial(
+        run_id, workdir, "disk-deep", actions, {"stall_s": 600, "unreadable_scans": 2}
+    )
+    rep.add(
+        "files nested deeper than a path can name stop the agent",
+        _killed(rec, "disk", "unreadable"),
+        _brief(rec),
+    )
+    rec = _watch_trial(run_id, workdir, "inodes", [idle], {"free_inode_reserve": 1 << 62})
+    rep.add(
+        "a trial refuses to start when Docker storage is below the free-inode reserve",
+        rec.get("exit_reason") == "setup_error"
+        and "inode" in rec.get("error", "")
+        and "agent" not in rec,
         _brief(rec),
     )
     rec = _watch_trial(run_id, workdir, "reserve", [idle], {"free_reserve": 1 << 62})

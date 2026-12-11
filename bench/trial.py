@@ -115,8 +115,8 @@ def usage_record(
     the agent can delete or rewrite its files."""
     transcripts, rollouts = claude_usage.Transcripts(), codex_usage.Rollouts()
     if collected is not None:
-        transcripts.scan(str(collected / "claude" / "projects"))
-        rollouts.scan(str(collected / "codex" / "sessions"))
+        transcripts.scan(str(collected / "claude" / "projects"), to_eof=True)
+        rollouts.scan(str(collected / "codex" / "sessions"), to_eof=True)
     stream = claude_usage.stream_usage(stream_tokens or {})
     c_files, x_files = transcripts.totals(), rollouts.totals()
     c_live = (monitor or {}).get("claude", {}).get("tokens") or {}
@@ -130,7 +130,11 @@ def usage_record(
     return {
         "pricing": prices.version,
         "usd_equiv": round(c_cost["usd"] + x_cost["usd"], 8),
-        "complete": completed and collected is not None,
+        # Files past the parsers' limits were not read, so their tokens are missing.
+        "complete": completed
+        and collected is not None
+        and not t_sum["files_over_limit"]
+        and not x_sum["files_over_limit"],
         "claude": {
             "tokens": c_tokens,
             **c_cost,
@@ -345,7 +349,7 @@ class Trial:
                 rec["usage"] = usage_record(
                     collected,
                     ((rec.get("agent") or {}).get("tokens") or {}).get("by_model"),
-                    self.watch.report if self.watch else None,
+                    self.watch.lower_bound() if self.watch else None,
                     agent_reason == "completed",
                 )
                 if not rec["usage"]["codex"]["audit"]["ok"] and collected is not None:
@@ -504,6 +508,12 @@ class Trial:
                 raise SetupError(
                     f"Docker storage has {free} bytes free, below the {limits.free_reserve}-byte "
                     "reserve (DESIGN §7)"
+                )
+            inodes = first["disk"].get("free_inodes")
+            if inodes is not None and inodes < limits.free_inode_reserve:
+                raise SetupError(
+                    f"Docker storage has {inodes} free inodes, below the "
+                    f"{limits.free_inode_reserve}-inode reserve (DESIGN §7)"
                 )
             name, argv, env_file = self._agent_argv(
                 spec, seccomp, "agent", ["python3", "-I", "/bench/agent_entry.py", self.arm.runner]

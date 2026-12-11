@@ -52,9 +52,11 @@ def find_repo(path: Path) -> tuple[Path, Path, Path] | None:
         cur = cur.parent
     for _ in range(MAX_DEPTH):
         dot = cur / ".git"
-        if dot.is_dir() and not dot.is_symlink():
+        if dot.is_symlink():
+            return None  # unknown: never follow it, and never climb past it to an outer repo
+        if dot.is_dir():
             gitdir = dot
-        elif dot.is_file() and not dot.is_symlink():
+        elif dot.is_file():
             text = _small(dot) or ""
             if not text.startswith("gitdir: "):
                 return None

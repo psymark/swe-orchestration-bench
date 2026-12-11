@@ -41,16 +41,19 @@ class Tail:
         self.partial = b""
         self.skipping = False  # inside an over-long line
         self.line_no = 0
+        self.at_eof = False  # the last read reached the end of the file
 
     def lines(self, path: str) -> tuple[list[bytes], int]:
         """Return (new complete lines, number of over-long lines dropped)."""
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:
+            self.at_eof = True
             return [], 0
         with os.fdopen(fd, "rb") as f:
             st = os.fstat(f.fileno())
             if not stat.S_ISREG(st.st_mode):
+                self.at_eof = True
                 return [], 0
             ident = (st.st_dev, st.st_ino)
             if ident != self.ino or st.st_size < self.offset:
@@ -59,6 +62,7 @@ class Tail:
             f.seek(self.offset)
             data = f.read(READ_BUDGET)
         self.offset += len(data)
+        self.at_eof = len(data) < READ_BUDGET
         out: list[bytes] = []
         dropped = 0
         chunks = data.split(b"\n")

@@ -74,17 +74,21 @@ class Transcripts:
 
     # -- reading -------------------------------------------------------------------------------
 
-    def scan(self, projects: str) -> None:
-        """Read whatever is new under a `projects/` directory."""
+    def scan(self, projects: str, to_eof: bool = False) -> None:
+        """Read whatever is new under a `projects/` directory: up to a budget per file per pass
+        (the live monitor), or every byte (the host's final accounting, `to_eof`)."""
         paths, over = _jsonl.jsonl_files(projects, MAX_FILES)
         self.files_over_limit |= over
         for path in paths:
             role = "subagent" if f"{os.sep}subagents{os.sep}" in path else "main"
             tail = self.tails.setdefault(path, _jsonl.Tail())
-            lines, dropped = tail.lines(path)
-            self.malformed += dropped
-            for line in lines:
-                self.feed(line, path=path, role=role, line_no=tail.line_no)
+            while True:
+                lines, dropped = tail.lines(path)
+                self.malformed += dropped
+                for line in lines:
+                    self.feed(line, path=path, role=role, line_no=tail.line_no)
+                if not to_eof or tail.at_eof:
+                    break
 
     def feed(self, line: bytes, *, path: str, role: str, line_no: int = 0) -> None:
         ev = _jsonl.parse(line)

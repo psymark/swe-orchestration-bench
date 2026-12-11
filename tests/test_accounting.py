@@ -248,6 +248,7 @@ def _report(
     free: int = 100 << 30,
     used: int = 0,
     age: float | None = 0.0,
+    inodes: int | None = 10_000_000,
 ) -> bytes:
     return _line(
         {
@@ -265,8 +266,15 @@ def _report(
             },
             "activity_age_s": age,
             "free_bytes": free,
+            "free_inodes": inodes,
         }
     )
+
+
+def _codex_report(seq: int, tokens: dict) -> bytes:
+    rep = json.loads(_report(seq))
+    rep["codex"]["tokens"] = tokens
+    return _line(rep)
 
 
 class WatchdogTests(unittest.TestCase):
@@ -290,6 +298,26 @@ class WatchdogTests(unittest.TestCase):
             dog, mon = self.dog(**kwargs)
             mon.queue.append(report)
             self.assertEqual(dog.tick(0), "disk")
+
+    def test_inode_reserve(self):
+        dog, mon = self.dog()
+        mon.queue.append(_report(1, inodes=None))  # not reported by this filesystem
+        self.assertIsNone(dog.tick(0))
+        mon.queue.append(_report(2, inodes=1000))
+        self.assertEqual(dog.tick(0), "disk")
+        self.assertIn("inodes", dog.detail)
+
+    def test_a_later_report_cannot_reprice_usage_downward(self):
+        dog, mon = self.dog()
+        ceiling = {"unattributed": {"base": {"output": 1_000_000}}}
+        cheap = {"gpt-6-luna": {"base": {"output": 1_000_000}}}
+        mon.queue.append(_codex_report(1, ceiling))
+        dog.tick(0)
+        first = dog.usd
+        mon.queue.append(_codex_report(2, cheap))  # the same output, now claimed by Luna
+        dog.tick(0)
+        self.assertGreaterEqual(dog.usd, first)
+        self.assertIn("unattributed", dog.lower_bound()["codex"]["tokens"])
 
     def test_unreadable_directories_need_consecutive_scans(self):
         dog, mon = self.dog(unreadable_scans=3)
@@ -391,6 +419,21 @@ class ProvenanceTests(unittest.TestCase):
         (self.root / ".git" / "HEAD").write_text("ref: refs/heads/../../../etc/passwd\n")
         self.assertIsNone(provenance.git_provenance(self.skill)["commit"])
 
+    def test_symlinked_git_dir_is_unknown_not_the_outer_repo(self):
+        inner = self.skill / "vendored"
+        inner.mkdir()
+        (inner / "x.md").write_text("x\n")
+        (inner / ".git").symlink_to(self.root / ".git")
+        self.assertIsNone(provenance.git_provenance(inner))
+
+    def test_command_runner_says_when_the_overage_audit_had_nothing_to_read(self):
+        from bench.runners import command
+
+        audit = command.summarize(b"plain output\n")["audit"]
+        self.assertEqual(
+            (audit["overage_checked"], audit["api_key_source_checked"]), (False, False)
+        )
+
     def test_install_record_has_no_absolute_paths(self):
         rec = provenance.install_record([("s", self.skill)])
         self.assertNotIn(str(self.root), json.dumps(rec))
@@ -458,6 +501,13 @@ class SuperTeamTests(unittest.TestCase):
             (top / "link").rmdir()
             (top / "link").symlink_to(top / "a")
             self.assertEqual([r for r, _ in collect.state_files(repo)], ["a"])
+
+    def test_loader_refuses_values_safe_load_cannot_build(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "state.yaml"
+            for text in ("phase: done\nstarted: 2026-02-30\n", "phase: !!int x\n"):
+                p.write_text(text)
+                self.assertIsNone(super_team.load(p), text)
 
     def test_metrics_ignore_odd_values(self):
         doc = {"phase": ["x"], "lanes": [{"status": "done"}, "junk"], "review": {"round": -1}}
