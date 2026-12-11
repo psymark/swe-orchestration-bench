@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass
 from bench import pricing, sandbox
 from bench.errors import BenchError
 from bench.task import Task
+from bench.usage import _jsonl
 
 GIB = 1 << 30
 # Provisional until the pilot sets each task's budget at about 3x the baseline median (§7).
@@ -35,8 +36,9 @@ class Limits:
     max_repeat: int = 25  # the same tool call this many times in a row is a loop
     disk_bytes: int = 20 * GIB
     free_reserve: int = 5 * GIB  # never let Docker storage fall below this
+    free_inode_reserve: int = 500_000  # nor its free inodes (empty files use no blocks)
     max_entries: int = 2_000_000
-    unreadable_scans: int = 3  # directories hidden from the scan for this many scans in a row
+    unreadable_scans: int = 3  # entries hidden from the scan for this many scans in a row
     interval_s: float = 2.0
     scan_interval_s: float = 10.0
     silence_s: float = 90.0  # no monitor report for this long stops the trial, unscored
@@ -65,6 +67,9 @@ class Watchdog:
         self.output_bytes = 0
         self.output_t = now
         self.usd = 0.0
+        # The largest count seen per vendor, model and class: a later report can't lower it,
+        # even if the agent rewrites its files so usage is attributed to a cheaper model.
+        self.peak_tokens: dict[str, _jsonl.Tokens] = {"claude": {}, "codex": {}}
         self.unreadable_run = 0
         self.last_scan_seq = 0
         self.peak = {"work_bytes": 0, "entries": 0, "usd": 0.0}
@@ -96,9 +101,14 @@ class Watchdog:
         tokens = (rep["claude"]["tokens"], rep["codex"]["tokens"])
         key = json.dumps(tokens, sort_keys=True)
         if key != self.tokens_key:
-            self.tokens_key = key
+            peak = {
+                v: _jsonl.merge_lower_bounds(self.peak_tokens[v], t)
+                for v, t in zip(("claude", "codex"), tokens, strict=True)
+            }
+            usd = self.prices.total(peak["claude"], peak["codex"])
+            self.tokens_key, self.peak_tokens = key, peak
             self.tokens_t = time.monotonic()
-            self.usd = self.prices.total(*tokens)
+            self.usd = usd
             self.peak["usd"] = max(self.peak["usd"], self.usd)
         disk = rep.get("disk")
         if disk and disk["seq"] != self.last_scan_seq:
@@ -139,6 +149,9 @@ class Watchdog:
         free = rep.get("free_bytes")
         if free is not None and free < lim.free_reserve:
             return self._stop("disk", f"Docker storage free {free} bytes")
+        inodes = rep.get("free_inodes")
+        if inodes is not None and inodes < lim.free_inode_reserve:
+            return self._stop("disk", f"Docker storage has {inodes} free inodes")
         disk = rep.get("disk")
         if disk:
             if disk["over_limit"]:
@@ -148,7 +161,7 @@ class Watchdog:
             if disk["free_bytes"] < lim.free_reserve:
                 return self._stop("disk", f"Docker storage free {disk['free_bytes']} bytes")
             if self.unreadable_run >= lim.unreadable_scans:
-                return self._stop("disk", "unreadable directories hide disk use under /work")
+                return self._stop("disk", "unreadable entries hide disk use under /work")
         repeat = max(
             rep["claude"]["max_repeated_tool_call"], rep["codex"]["max_repeated_tool_call"]
         )
@@ -161,6 +174,10 @@ class Watchdog:
         if idle >= lim.stall_s:
             return self._stop("stall", f"no new tokens, output or file changes for {idle:.0f} s")
         return None
+
+    def lower_bound(self) -> dict:
+        """The largest usage the monitor reported, for the final accounting (DESIGN §7)."""
+        return {v: {"tokens": t} for v, t in self.peak_tokens.items()}
 
     def summary(self) -> dict:
         rep = self.report or {}

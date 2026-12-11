@@ -39,7 +39,8 @@ def load(path: Path) -> dict | None:
             doc = loader.get_single_data()
         finally:
             loader.dispose()
-    except (yaml.YAMLError, UnicodeDecodeError, RecursionError):
+    except (yaml.YAMLError, UnicodeDecodeError, RecursionError, ValueError, OverflowError):
+        # SafeLoader raises plain ValueError for bad implicit dates and tagged scalars (!!int x).
         return None
     return doc if isinstance(doc, dict) else None
 

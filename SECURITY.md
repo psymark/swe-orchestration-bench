@@ -38,7 +38,7 @@ The details and reasons are in [docs/DESIGN.md §5.0.1](docs/DESIGN.md#501-conta
 ## Remaining limits
 
 - Redaction checks literal credentials and known token patterns. An agent can encode or split secrets, so keep raw artifacts private and review results before sharing.
-- The work volume has no quota. A watchdog stops the agent when `/work` passes its size or file-count limit or Docker storage falls under a 5 GiB reserve. It checks every few seconds, so a fast writer can overshoot by what it writes in one interval.
+- The work volume has no quota. A watchdog stops the agent when `/work` passes its size or file-count limit, when anything under it can't be measured, or when Docker storage falls under a 5 GiB or 500,000-inode reserve. It checks every few seconds, so a fast writer can overshoot by what it writes in one interval.
 - Token counts come from files the agent can write. It can inflate its own count, and it can hide usage it deletes before the watchdog reads it. Nothing it does lowers a count already read, and an unknown model name is charged at the highest price.
 - The proxy checks the CONNECT host, the destination address and the TLS server name. It can't see the HTTP `Host` header inside the encrypted session, so a front end that routes by that header rather than by server name could still be reached through an allowed tunnel. Only the providers' own API hosts are allowed.
 - Submitted code runs in the test process. Grade tamper flags are heuristics. Keep results private because failure output can include hidden test excerpts.

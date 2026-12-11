@@ -54,15 +54,20 @@ class Rollouts:
         self.rate_limit: dict | None = None
         self.cli_versions: set[str] = set()
 
-    def scan(self, sessions: str) -> None:
+    def scan(self, sessions: str, to_eof: bool = False) -> None:
+        """Read whatever is new: up to a budget per file per pass (the live monitor), or every
+        byte (the host's final accounting, `to_eof`)."""
         paths, over = _jsonl.jsonl_files(sessions, MAX_FILES)
         self.files_over_limit |= over
         for path in paths:
             tail = self.tails.setdefault(path, _jsonl.Tail())
-            lines, dropped = tail.lines(path)
-            self.malformed += dropped
-            for line in lines:
-                self.feed(line, path=path)
+            while True:
+                lines, dropped = tail.lines(path)
+                self.malformed += dropped
+                for line in lines:
+                    self.feed(line, path=path)
+                if not to_eof or tail.at_eof:
+                    break
 
     def feed(self, line: bytes, *, path: str) -> None:
         ev = _jsonl.parse(line)
@@ -188,6 +193,8 @@ class Rollouts:
             problems.append("rate_limits without plan_type or credits")
         if self.credits_on:
             problems.append("credits not reported off (credits.has_credits must be false)")
+        if self.files_over_limit:
+            problems.append(f"more than {MAX_FILES} rollout files: the rest were not audited")
         return {
             "ok": not problems,
             "problems": problems,

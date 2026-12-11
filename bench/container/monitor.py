@@ -4,8 +4,8 @@ network, Docker's default seccomp and the trial volume read-only.
 Usage: monitor.py <interval_s> <scan_interval_s> <max_entries>
 Prints one JSON report per interval on stdout:
   claude/codex  token usage read live from transcripts and rollouts (bench/usage, at /pylib)
-  disk          bytes allocated under /work, entries, unreadable directories (every scan)
-  free_bytes    free space on the volume's filesystem (every report)
+  disk          bytes allocated under /work, entries, unreadable entries (every scan)
+  free_bytes, free_inodes  free space on the volume's filesystem (every report)
   activity_age_s  seconds since anything under /work last changed (inode ctime, which an
                 unprivileged process cannot set, measured on the container's own clock)
 Everything read is agent-writable; the readers are bounded and never follow links.
@@ -26,51 +26,113 @@ PROJECTS = "/work/home/.claude/projects"
 SESSIONS = "/work/home/.codex/sessions"
 
 
+MAX_DEPTH = 256  # deeper nesting is hidden from the scan, so it counts as unreadable
+GONE = (FileNotFoundError, NotADirectoryError)  # removed or replaced while scanning
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+class _Dir:
+    """An open directory and how many of its subdirectories are still waiting to be opened."""
+
+    __slots__ = ("fd", "pending")
+
+    def __init__(self, fd: int) -> None:
+        self.fd, self.pending = fd, 0
+
+
 def scan(root: str, max_entries: int) -> dict:
-    """Allocated bytes (hard links once), entry count and newest ctime, without following links."""
+    """Allocated bytes (hard links once), entry count and newest ctime, without following links.
+
+    Walks by directory file descriptor, so path length never limits the depth, and keeps open
+    only the directories on the current path. Anything that exists but can't be measured (a
+    directory that can't be opened or listed, an entry that can't be stat'ed, nesting deeper
+    than MAX_DEPTH) counts as unreadable: hidden bytes and entries stop the trial (DESIGN §7).
+    Entries removed during the scan are simply gone."""
     t0 = time.monotonic()
     blocks = entries = unreadable = 0
     inodes: set[tuple[int, int]] = set()
     newest = os.lstat(root).st_ctime_ns
     over = False
-    stack = [root]
-    while stack and not over:
-        d = stack.pop()
-        try:
-            it = os.scandir(d)
-        except PermissionError:
-            unreadable += 1
-            continue
-        except OSError:
-            continue
-        with it:
-            for e in it:
+    open_dirs: list[_Dir] = []
+    # (parent, name, depth): the directory is opened when popped, relative to its parent.
+    stack: list[tuple[_Dir | None, str, int]] = [(None, root, 0)]
+
+    def release(d: _Dir) -> None:
+        os.close(d.fd)
+        open_dirs.remove(d)
+
+    try:
+        while stack and not over:
+            parent, name, depth = stack.pop()
+            try:
+                fd = os.open(name, DIR_FLAGS, dir_fd=parent.fd if parent else None)
+            except GONE:
+                fd = None
+            except OSError:
+                fd = None
+                unreadable += 1
+            if parent is not None:
+                parent.pending -= 1
+                if parent.pending == 0:
+                    release(parent)
+            if fd is None:
+                continue
+            d = _Dir(fd)
+            open_dirs.append(d)
+            try:
+                names = [e.name for e in os.scandir(fd)]
+            except GONE:
+                names = []
+            except OSError:
+                names = []
+                unreadable += 1
+            for child in names:
                 entries += 1
                 if entries > max_entries:
                     over = True
                     break
                 try:
-                    st = e.stat(follow_symlinks=False)
+                    st = os.stat(child, dir_fd=fd, follow_symlinks=False)
+                except GONE:
+                    continue
                 except OSError:
+                    unreadable += 1
                     continue
                 newest = max(newest, st.st_ctime_ns)
                 if stat.S_ISDIR(st.st_mode):
-                    stack.append(e.path)
+                    if depth + 1 > MAX_DEPTH:
+                        unreadable += 1
+                    else:
+                        stack.append((d, child, depth + 1))
+                        d.pending += 1
                 elif st.st_nlink > 1:
                     key = (st.st_dev, st.st_ino)
                     if key in inodes:
                         continue
                     inodes.add(key)
                 blocks += st.st_blocks
+            if d.pending == 0:
+                release(d)
+    finally:
+        for d in list(open_dirs):
+            release(d)
     vfs = os.statvfs(root)
     return {
         "bytes": blocks * 512,
         "entries": entries,
         "over_limit": over,
         "unreadable_dirs": unreadable,
-        "free_bytes": vfs.f_bavail * vfs.f_frsize,
+        **free_space(vfs),
         "newest_ctime_ns": newest,
         "seconds": round(time.monotonic() - t0, 2),
+    }
+
+
+def free_space(vfs: os.statvfs_result) -> dict:
+    """Free bytes and inodes. Filesystems that allocate inodes dynamically report none (None)."""
+    return {
+        "free_bytes": vfs.f_bavail * vfs.f_frsize,
+        "free_inodes": vfs.f_favail if vfs.f_files else None,
     }
 
 
@@ -115,7 +177,7 @@ def main() -> None:
             "claude": transcripts.summary(),
             "codex": rollouts.summary(),
             "disk": disk,
-            "free_bytes": vfs.f_bavail * vfs.f_frsize,
+            **free_space(vfs),
             "activity_age_s": None
             if disk is None
             else round(max(0, time.time_ns() - disk["newest_ctime_ns"]) / 1e9, 1),
