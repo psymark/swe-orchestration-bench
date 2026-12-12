@@ -8,13 +8,15 @@ import os
 import shutil
 import socket
 import ssl
+import sys
 import tarfile
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest import mock
 
-from bench import grade, trial
+from bench import grade, images, trial
 from bench.egress import proxy
 from bench.errors import BenchError, UnsafePathError
 from bench.paths import REPO_ROOT
@@ -612,3 +614,197 @@ class SafeExtractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LintTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(REPO_ROOT / "bench" / "container"))
+        cls.mod = _load_container_script("lint_entry")
+
+    def test_findings_compare_without_line_numbers(self):
+        tree = Path("/work/repo")
+        k = self.mod.key
+        base = Counter({k(tree, "/work/repo/a.py", "F811", "Redefinition from line 3"): 1})
+        patched = Counter(
+            {
+                k(tree, "/work/repo/a.py", "F811", "Redefinition from line 9"): 2,
+                k(tree, "b.py", None, "SyntaxError"): 1,
+            }
+        )
+        out = self.mod.compare(base, patched)
+        self.assertEqual((out["base_total"], out["patched_total"], out["new_total"]), (1, 3, 2))
+        self.assertEqual(out["new_by_code"], {"F811": 1, "syntax": 1})
+        self.assertEqual(out["new"][0]["path"], "a.py")
+        self.assertEqual(out["new"][0]["message"], "Redefinition from line N")
+
+    def test_ruff_ignores_repo_config_and_mypy_loads_none(self):
+        for flag in ("--isolated", "--no-respect-gitignore", "--ignore-noqa"):
+            self.assertIn(flag, self.mod.RUFF_ARGS)
+        self.assertIn("--config-file=", self.mod.MYPY_ARGS)
+
+    def test_mypy_targets_are_packages_and_modules(self):
+        root = Path(tempfile.mkdtemp())
+        for rel in ("pkg/__init__.py", "src/lib/__init__.py", "top.py", "bad-name/__init__.py",
+                    "tests/test_x.py", "my-script.py", "docs/conf.py"):  # fmt: skip
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text("")
+        (root / "linked").symlink_to(root / "pkg")
+        self.assertEqual(self.mod.mypy_targets(root), ["pkg", "top.py", "src/lib"])
+
+    def test_added_suppressions(self):
+        patch = "+++ b/x.py\n+x = 1  # type: ignore[assignment]\n+# noqa\n-y  # noqa\n+z = 2\n"
+        self.assertEqual(grade.added_suppressions(patch), 2)
+
+
+class DerivedImageTests(unittest.TestCase):
+    def test_dockerfile_copies_and_sets_env_only(self):
+        env = json.dumps(["PATH=/usr/bin:/bin", "HOME=/work/home"]).encode()
+        with (
+            mock.patch.object(images.sandbox, "image_id", return_value="sha256:x"),
+            mock.patch.object(images.sandbox, "docker", return_value=mock.Mock(stdout=env)),
+        ):
+            text = images._derived_dockerfile("reg/img@sha256:" + "a" * 64, ("/opt/venv/bin",))
+            with self.assertRaises(BenchError):
+                images._derived_dockerfile("reg/img@sha256:" + "a" * 64, ("/opt/../etc",))
+        instructions = [ln.split()[0] for ln in text.splitlines() if ln and ln[0] != "#"]
+        self.assertEqual(set(instructions), {"FROM", "COPY", "ENV", "USER", "WORKDIR"})
+        self.assertIn('ENV PATH="/opt/claude:/opt/codex/bin:/opt/venv/bin:/usr/bin:/bin"', text)
+        self.assertIn("FROM swe-bench-src:", text)
+        self.assertIn('ENV PYTHONPATH="/work/repo"', text)
+
+    def test_task_fields(self):
+        root = Path(tempfile.mkdtemp()) / "hello"
+        shutil.copytree(REPO_ROOT / "tasks" / "starter" / "hello", root)
+        doc = (root / "task.yaml").read_text()
+        for extra, ok in (
+            ("env_path: [/opt/venv/bin]\n", True),
+            ("env_path: [opt/venv]\n", False),
+            ("env_path: [/opt/../etc]\n", False),
+        ):
+            (root / "task.yaml").write_text(doc + extra)
+            if ok:
+                self.assertEqual(load_task(root).env_path, ("/opt/venv/bin",))
+            else:
+                with self.assertRaises(BenchError, msg=extra):
+                    load_task(root)
+        for image, ok in (("x@sha256:" + "b" * 64, True), ("x:latest", False)):
+            (root / "task.yaml").write_text(
+                doc.replace("  timeout_s:", f"  image: {image}\n  timeout_s:")
+            )
+            if ok:
+                self.assertEqual(load_task(root).grade.image, image)
+            else:
+                with self.assertRaises(BenchError):
+                    load_task(root)
+
+
+class Nl2RepoImporterTests(unittest.TestCase):
+    def test_restore_paths_and_spec_edits(self):
+        from bench.importers import nl2repo_pro as n
+
+        sh = 'x\nrestore_dirs=(\n  "a/b"\n  c/tests\n)\nrestore_files=(\n  conftest.py\n)\n'
+        self.assertEqual(n._restore_paths(sh), ["a/b", "c/tests", "conftest.py"])
+        with self.assertRaises(UnsafePathError):
+            n._restore_paths('restore_dirs=(\n  "../x"\n)\nrestore_files=(\n)\n')
+        with self.assertRaises(BenchError):
+            n._restore_paths("restore_dirs=(\n  a\n)\n")
+
+    def test_suite_settings(self):
+        from bench.importers import nl2repo_pro as n
+
+        cases = {
+            'export PYTHONPATH="$TREE_DIR${PYTHONPATH:+:$PYTHONPATH}"': "$TREE_DIR",
+            'export PYTHONPATH="$TREE_DIR/src:$TREE_DIR${PYTHONPATH:+:$PYTHONPATH}"': (
+                "$TREE_DIR/src:$TREE_DIR"
+            ),
+        }
+        for line, want in cases.items():
+            self.assertEqual(n.PYTHONPATH_RE.match(line).group(1), want)
+        for bad in ('export PYTHONPATH="/etc:$TREE_DIR${PYTHONPATH:+:$PYTHONPATH}"',
+                    'export PYTHONPATH="$TREE_DIR;rm${PYTHONPATH:+:$PYTHONPATH}"'):  # fmt: skip
+            self.assertIsNone(n.PYTHONPATH_RE.match(bad))
+        self.assertEqual(n.CASE_TIMEOUT_RE.search("x\nTEST_CASE_TIMEOUT_SEC=30\n").group(1), "30")
+        moved = n._relocate("t.py::test_x[file:///root/repo/a-/root/repo]")
+        self.assertEqual(moved, "t.py::test_x[file:///work/repo/a-/work/repo]")
+
+
+class RoadmapImporterTests(unittest.TestCase):
+    IMAGE = "docker.io/org/roadmapbench-lib-1.0-roadmap@sha256:" + "c" * 64
+
+    @staticmethod
+    def _tar(entries) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for name, kind, data in entries:
+                info = tarfile.TarInfo(name)
+                if kind == "dir":
+                    info.type, info.mode = tarfile.DIRTYPE, 0o755
+                elif kind == "link":
+                    info.type, info.linkname = tarfile.SYMTYPE, data
+                else:
+                    info.size = len(data)
+                tf.addfile(info, io.BytesIO(data) if kind == "file" else None)
+        return buf.getvalue()
+
+    def _docker(self, tar: bytes):
+        def call(*args, **kw):
+            out = {"create": b"ctr\n", "cp": tar}.get(args[0], b"")
+            return mock.Mock(stdout=out, returncode=0)
+
+        return mock.patch.object(images.sandbox, "docker", side_effect=call)
+
+    def test_base_tree_keeps_regular_files_without_git(self):
+        from bench.importers import roadmapbench as r
+
+        tar = self._tar([
+            ("app", "dir", None), ("app/pkg", "dir", None), ("app/pkg/a.py", "file", b"x = 1\n"),
+            ("app/.git", "dir", None), ("app/.git/config", "file", b"[core]\n"),
+            ("app/link", "link", "/etc/passwd"), ("other/b.py", "file", b"y\n"),
+        ])  # fmt: skip
+        dest = Path(tempfile.mkdtemp())
+        with self._docker(tar):
+            r._base_tree(self.IMAGE, dest)
+        self.assertEqual(sorted(str(p.relative_to(dest)) for p in dest.rglob("*")),
+                         ["pkg", "pkg/a.py"])  # fmt: skip
+        with self._docker(self._tar([("app/../evil.py", "file", b"x\n")])):
+            with self.assertRaises(tarfile.FilterError):
+                r._base_tree(self.IMAGE, Path(tempfile.mkdtemp()))
+
+    def _source(self) -> Path:
+        src = Path(tempfile.mkdtemp()) / "lib-1.0-roadmap"
+        for rel, text in {
+            "task.toml": '[metadata]\nname = "lib-1.0-roadmap"\n'
+            '[environment]\ndocker_image = "org/roadmapbench-lib-1.0-roadmap"\n',
+            "instruction.md": "# Roadmap\n",
+            "tests/test.sh": "#!/bin/bash\n",
+            "tests/test_01_core.py": "def test_a():\n    pass\n",
+            "tests/test_02_extra.py": "def test_b():\n    pass\n",
+            "tests/helper.py": "",
+            "solution/changes.patch": "",
+        }.items():
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_text(text)
+        return src
+
+    def test_convert_checks_image_and_writes_one_feature_per_target(self):
+        from bench.importers import roadmapbench as r
+
+        src, root = self._source(), Path(tempfile.mkdtemp())
+        kw = {"suite": "roadmap", "grade_timeout_s": 600, "file_timeout_s": 300,
+              "wall_minutes": 60, "dest_root": root}  # fmt: skip
+        fill = mock.patch.object(r, "_base_tree", lambda image, d: (d / "lib.py").write_text(""))
+        with fill:
+            dest = r.convert(src, image=self.IMAGE, package="lib", **kw)
+            for image, package in ((self.IMAGE.replace("lib-1.0", "other"), "lib"),
+                                   (self.IMAGE.split("@")[0], "lib"),
+                                   (self.IMAGE, "lib;rm")):  # fmt: skip
+                with self.assertRaises(BenchError):
+                    r.convert(src, image=image, package=package, **kw)
+        t = load_task(dest)
+        self.assertEqual(t.id, "lib-1.0")
+        self.assertEqual(t.grade.fail_to_pass, ("test_01_core.py", "test_02_extra.py"))
+        self.assertEqual(dict(t.grade.features), {"target-01": ("test_01_core.py",),
+                                                  "target-02": ("test_02_extra.py",)})  # fmt: skip
+        self.assertEqual((dest / "hidden" / "pytest.ini").read_text(), "[pytest]\n")
+        self.assertFalse((dest / "hidden" / "helper.py").exists())

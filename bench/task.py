@@ -20,6 +20,7 @@ IMAGE_RE = re.compile(r"^(base|[a-z0-9][a-z0-9._/:-]{0,200}@sha256:[0-9a-f]{64})
 # Selectors are only ever compared with test ids, never passed to a command.
 SELECTOR_RE = re.compile(r"^[!-~]([ -~]{0,498}[!-~])?$")
 FEATURE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+ENV_PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]{1,200}$")
 MAX_SPEC_BYTES = 256 << 10
 MAX_FEATURES_BYTES = 16 << 20
 MAX_FEATURES = 5000
@@ -35,6 +36,8 @@ class GradeCfg:
     # Feature id -> its test selectors, from grade.features (DESIGN §3.4). Empty when not graded
     # by feature.
     features: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # A separate grading image, such as a source's verifier image. None: the task image.
+    image: str | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,8 @@ class Task:
     tags: tuple[str, ...]
     spec: str
     budgets: Budgets = Budgets()
+    # Directories put on PATH in the image derived from a task's own image (DESIGN §4.1).
+    env_path: tuple[str, ...] = ()
 
     @property
     def ref(self) -> str:
@@ -134,7 +139,14 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
     f2p = g.str_list("fail_to_pass")
     p2p = g.str_list("pass_to_pass", required=False)
     features_rel = g.str("features", required=False)
+    grade_image = g.str("image", required=False)
     g.done()
+    if grade_image is not None and not IMAGE_RE.match(grade_image):
+        raise FormatError(f"{g.where}.image must be 'base' or name@sha256:<digest>")
+    env_path = tuple(f.str_list("env_path", required=False))
+    for d in env_path:
+        if not ENV_PATH_RE.match(d) or ".." in d.split("/"):
+            raise FormatError(f"{f.where}: env_path entries must be absolute directories")
     if not command or any("\x00" in c or "\n" in c for c in command):
         raise FormatError(f"{g.where}.command: must be a non-empty argument list")
     if not 1 <= timeout_s <= 3600:
@@ -175,11 +187,12 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
         image,
         base_sha256,
         wall,
-        GradeCfg(tuple(command), timeout_s, tuple(f2p), tuple(p2p), features),
+        GradeCfg(tuple(command), timeout_s, tuple(f2p), tuple(p2p), features, grade_image),
         protected,
         tags,
         spec,
         budgets,
+        env_path,
     )
 
 

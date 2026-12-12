@@ -780,6 +780,31 @@ def lint_checks(rep: Report, run_id: str) -> None:
         shutil.rmtree(t.raw, ignore_errors=True)
 
 
+def image_checks(rep: Report, run_id: str) -> None:
+    """Building a task's derived image runs nothing from the task's image (§4.1)."""
+    print("\nDerived images (a task image with an ONBUILD trigger):", flush=True)
+    source = f"bench-selftest-onbuild:{run_id}"
+    sandbox.docker("build", "--pull=false", "--network", "none", "--build-arg",
+                   f"BASE={images.base_tag()}", "-t", source,
+                   str(SECURITY / "images" / "onbuild"), timeout=600)  # fmt: skip
+    built = None
+    try:
+        try:
+            built, _ = images.derive(source)
+            refused = ""
+        except BenchError as e:
+            refused = str(e)
+        rep.add(
+            "a task image with ONBUILD triggers is refused before any build",
+            "has ONBUILD triggers: the bench won't build from it" in refused and built is None,
+            refused or f"built {built}",
+        )
+    finally:
+        for ref in (built, images._local_tag(source), source):
+            if ref:
+                sandbox.docker("image", "rm", ref, check=False)
+
+
 # ---- M2: accounting and provenance (host side, no containers) ---------------------------------
 
 HOSTILE_SCRIPT = "#!/bin/sh\ntouch {marker}\nexit 0\n"  # never reads stdin, so git can't block
@@ -1434,6 +1459,8 @@ def run_selftest(only: str | None = None) -> int:
             harness_checks(rep, run_id, workdir)
         if only in (None, "lint"):
             lint_checks(rep, run_id)
+        if only in (None, "images"):
+            image_checks(rep, run_id)
         if only in (None, "watchdog"):
             watchdog_checks(rep, run_id, workdir)
         if only in (None, "codex"):

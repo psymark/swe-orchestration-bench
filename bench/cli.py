@@ -29,6 +29,49 @@ def cmd_task_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_validate_task(args: argparse.Namespace) -> int:
+    from bench.validate import validate
+
+    report = validate(load_task(find_task(args.task)), reps=args.reps, keep_raw=args.keep_raw)
+    print(json.dumps(report["gates"]))
+    print(f"report: {report['path']}")
+    return 0 if all(report["gates"].values()) else 1
+
+
+def cmd_import_nl2repo(args: argparse.Namespace) -> int:
+    from bench.importers import nl2repo_pro
+
+    dest = nl2repo_pro.convert(
+        Path(args.src),
+        suite=args.suite,
+        plugins=args.plugins.split(","),
+        grade_timeout_s=args.grade_timeout,
+        wall_minutes=args.wall_minutes,
+        site_packages=args.site_packages,
+    )
+    t = load_task(dest)
+    print(f"converted {t.ref} into {dest}: {len(t.grade.fail_to_pass)} graded tests, "
+          f"{len(t.grade.features)} features")  # fmt: skip
+    return 0
+
+
+def cmd_import_roadmap(args: argparse.Namespace) -> int:
+    from bench.importers import roadmapbench
+
+    dest = roadmapbench.convert(
+        Path(args.src),
+        image=args.image,
+        package=args.package,
+        suite=args.suite,
+        grade_timeout_s=args.grade_timeout,
+        file_timeout_s=args.file_timeout,
+        wall_minutes=args.wall_minutes,
+    )
+    t = load_task(dest)
+    print(f"converted {t.ref} into {dest}: {len(t.grade.features)} targets")
+    return 0
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     from bench.trial import Trial, TrialOptions, new_run_id
 
@@ -93,6 +136,34 @@ def main(argv: list[str] | None = None) -> int:
     tc = task_sub.add_parser("check", help="validate a task directory and print its repo hash")
     tc.add_argument("task")
     tc.set_defaults(fn=cmd_task_check)
+    tv = task_sub.add_parser(
+        "validate", help="oracle, null and flake checks with Docker (no model calls)"
+    )
+    tv.add_argument("task")
+    tv.add_argument("--reps", type=int, default=2, help="oracle runs for the flake check")
+    tv.add_argument("--keep-raw", action="store_true")
+    tv.set_defaults(fn=cmd_validate_task)
+    ti = task_sub.add_parser("import-nl2repo", help="hand-convert one extracted NL2Repo-Pro task")
+    ti.add_argument("src", help="the extracted task directory (holds task.toml)")
+    ti.add_argument("--suite", default="nl2repo")
+    ti.add_argument("--plugins", required=True, help="pytest plugin modules the image ships")
+    ti.add_argument("--grade-timeout", type=int, default=3600)
+    ti.add_argument("--wall-minutes", type=int, default=240)
+    ti.add_argument(
+        "--site-packages",
+        default="lib/python3.13/site-packages",
+        help="the image venv's site-packages, relative to its prefix",
+    )
+    ti.set_defaults(fn=cmd_import_nl2repo)
+    tr = task_sub.add_parser("import-roadmap", help="hand-convert one RoadmapBench Python task")
+    tr.add_argument("src", help="the task directory (holds task.toml)")
+    tr.add_argument("--image", required=True, help="the task's image, pinned by digest")
+    tr.add_argument("--package", required=True, help="the top-level package the tests import")
+    tr.add_argument("--suite", default="roadmap")
+    tr.add_argument("--grade-timeout", type=int, default=1800)
+    tr.add_argument("--file-timeout", type=int, default=600)
+    tr.add_argument("--wall-minutes", type=int, default=240)
+    tr.set_defaults(fn=cmd_import_roadmap)
     run = sub.add_parser("run", help="run trials of one arm on one task")
     run.add_argument("--arm", required=True, help="arm id or path")
     run.add_argument("--task", required=True, help="<suite>/<id> or a task directory")
@@ -115,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
     run.set_defaults(fn=cmd_run)
     st = sub.add_parser("selftest", help="prove the sandbox holds (no credentials, no model calls)")
     st.add_argument(
-        "--only", choices=["attacks", "preflight", "harness", "lint", "watchdog", "codex"]
+        "--only", choices=["attacks", "preflight", "harness", "lint", "images", "watchdog", "codex"]
     )
     st.set_defaults(fn=cmd_selftest)
     args = ap.parse_args(argv)

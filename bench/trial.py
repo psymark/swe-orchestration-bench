@@ -342,7 +342,13 @@ class Trial:
         )
         spec: RunnerSpec | None = None
         try:
-            self.image_ref, image_id = images.resolve(self.task.image)
+            self.image_ref, image_id = images.resolve(self.task.image, self.task.env_path)
+            self.grade_ref = self.image_ref
+            grade_image_id = image_id
+            if self.task.grade.image:
+                self.grade_ref, grade_image_id = images.resolve(
+                    self.task.grade.image, self.task.env_path
+                )
             spec = runner_spec(self.arm, self.opts)
             spec.env.update(self.opts.extra_env)
             spec.secrets += self.opts.extra_secrets
@@ -364,6 +370,9 @@ class Trial:
                 "bench": sandbox.host_git_head(REPO_ROOT),
                 "image": self.image_ref,
                 "image_id": image_id,
+                "task_image": self.task.image,
+                "grade_image": self.task.grade.image or self.task.image,
+                "grade_image_id": grade_image_id,
                 "docker_engine": sandbox.require_engine(),
                 "seccomp": "codex" if seccomp_path else "default",
                 "seccomp_sha256": seccomp_sha,
@@ -440,6 +449,29 @@ class Trial:
             rec["ended_at"] = datetime.now(UTC).isoformat(timespec="seconds")
             self._publish(spec)
         return rec
+
+    def grade_only(self, patch: bytes) -> dict:
+        """Grade and lint a given patch with no agent: the oracle, null and flake checks of
+        `bench validate-task` (DESIGN §3.6). Tamper flags are not computed."""
+        TRIALS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.raw.mkdir(mode=0o700)
+        try:
+            self.image_ref, _ = images.resolve(self.task.image, self.task.env_path)
+            self.grade_ref = self.image_ref
+            if self.task.grade.image:
+                self.grade_ref, _ = images.resolve(self.task.grade.image, self.task.env_path)
+            collected = self.raw / "collected"
+            collected.mkdir(mode=0o700)
+            (collected / "patch.diff").write_bytes(patch)
+            self.files = ""
+            out = self._grade(collected)
+            if self.task.language == "python":
+                out["lint"] = self._lint(collected)
+            return out
+        finally:
+            sandbox.cleanup(f"bench.trial={self.id}")
+            if not self.opts.keep_raw:
+                shutil.rmtree(self.raw, ignore_errors=True)
 
     def _prepare(self, spec: RunnerSpec) -> None:
         seed = self.raw / "seed"
@@ -701,7 +733,9 @@ class Trial:
             self._m("bind", self.raw / "grade.json", "/task/grade.json"),
             self._m("bind", CONTAINER_DIR, "/bench"),
         ]
-        name, argv = self._offline("grade", mounts, ["python3", "-I", "/bench/grade_entry.py"])
+        name, argv = self._offline(
+            "grade", mounts, ["python3", "-I", "/bench/grade_entry.py"], image=self.grade_ref
+        )
         res, out, err = self._run("grade", name, argv, self.task.grade.timeout_s + 300)
         result = _json_or_none(out, limit=16 << 20)
         if res.exit_code != 0 or res.timed_out or res.truncated or result is None:
