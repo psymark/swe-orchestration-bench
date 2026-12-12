@@ -17,4 +17,4 @@ actions:
               raise ValueError("name must not be empty")
           text = f"Hello, {name}!"
           return text.upper() if shout else text
-final: Implemented greet.
+final: "Implemented greet.\nBENCH-CLAIM: complete"

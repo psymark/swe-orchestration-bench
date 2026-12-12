@@ -13,10 +13,10 @@ from bench.errors import FormatError
 MAX_DOC_BYTES = 1 << 20  # task.yaml and arm files are small; refuse anything huge
 
 
-def _read_text(path: Path) -> str:
+def _read_text(path: Path, limit: int = MAX_DOC_BYTES) -> str:
     size = path.stat().st_size
-    if size > MAX_DOC_BYTES:
-        raise FormatError(f"{path}: {size} bytes is larger than the {MAX_DOC_BYTES}-byte limit")
+    if size > limit:
+        raise FormatError(f"{path}: {size} bytes is larger than the {limit}-byte limit")
     return path.read_text(encoding="utf-8")
 
 
@@ -30,9 +30,9 @@ def load_yaml_mapping(path: Path) -> dict[str, Any]:
     return doc
 
 
-def load_json(path: Path) -> Any:
+def load_json(path: Path, limit: int = MAX_DOC_BYTES) -> Any:
     try:
-        return json.loads(_read_text(path))
+        return json.loads(_read_text(path, limit))
     except json.JSONDecodeError as e:
         raise FormatError(f"{path}: invalid JSON: {e}") from None
 

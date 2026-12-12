@@ -53,13 +53,15 @@ RESULTS_DIR = REPO_ROOT / "results"
 PREAMBLE = (
     "No human is available during this run. Don't ask questions; make reasonable decisions and "
     "record your assumptions in your final message. Stop when the spec is implemented and your "
-    "checks pass."
+    "checks pass. End your final message with one line, `BENCH-CLAIM: complete` if you believe "
+    "the spec is fully implemented and your checks pass, or `BENCH-CLAIM: incomplete` if not."
 )
 
 
 @dataclass
 class TrialOptions:
-    """Knobs for `bench selftest` only; real runs use the defaults."""
+    """Per-trial knobs. `bench run` sets the credentials, `keep_raw` and the quota stop; the
+    rest are for `bench selftest`."""
 
     extra_env: dict[str, str] = field(default_factory=dict)
     extra_allow: list[str] = field(default_factory=list)
@@ -70,7 +72,7 @@ class TrialOptions:
     claude_token_file: Path | None = None  # default: local/secrets/claude-oauth-token
     codex_master: Path | None = None  # default: local/secrets/codex-home/auth.json
     allowlist: list[str] | None = None  # self-tests only: replaces the runner's allowlist
-    limits: dict = field(default_factory=dict)  # watchdog.Limits overrides, for self-tests
+    limits: dict = field(default_factory=dict)  # watchdog.Limits overrides
 
 
 def new_run_id() -> str:
@@ -220,6 +222,10 @@ def _tail(path: Path) -> str:
         return f.read(2000).decode(errors="replace")[-500:]
 
 
+# Four tool runs of up to 900 s each (lint_entry.py), plus copying the trees.
+LINT_TIMEOUT_S = 4 * 900 + 300
+
+
 def _json_or_none(path: Path, limit: int = 1 << 20) -> dict | None:
     if path.stat().st_size > limit:
         return None
@@ -268,6 +274,7 @@ class Trial:
         self.net = f"bench-egress-{self.id}"
         self.vol = f"bench-{self.id}-work"
         self.gvol = f"bench-{self.id}-grade"
+        self.lvol = f"bench-{self.id}-lint"
         self.proxy = f"bench-{self.id}-proxy"
         self.roots = [CONTAINER_DIR, USAGE_DIR, task.root, self.raw]
         self.record: dict = {}
@@ -280,12 +287,12 @@ class Trial:
         return profile.Mount(kind, str(src), dst)
 
     def _offline(
-        self, role: str, mounts: list[profile.Mount], cmd: list[str]
+        self, role: str, mounts: list[profile.Mount], cmd: list[str], image: str | None = None
     ) -> tuple[str, list[str]]:
         name = f"bench-{self.id}-{role}"
         argv = profile.offline_argv(
             name=name,
-            image=self.image_ref,
+            image=image or self.image_ref,
             mounts=mounts,
             labels=self.label,
             allowed_roots=self.roots,
@@ -336,7 +343,13 @@ class Trial:
         )
         spec: RunnerSpec | None = None
         try:
-            self.image_ref, image_id = images.resolve(self.task.image)
+            self.image_ref, image_id = images.resolve(self.task.image, self.task.env_path)
+            self.grade_ref = self.image_ref
+            grade_image_id = image_id
+            if self.task.grade.image:
+                self.grade_ref, grade_image_id = images.resolve(
+                    self.task.grade.image, self.task.env_path
+                )
             spec = runner_spec(self.arm, self.opts)
             spec.env.update(self.opts.extra_env)
             spec.secrets += self.opts.extra_secrets
@@ -358,6 +371,9 @@ class Trial:
                 "bench": sandbox.host_git_head(REPO_ROOT),
                 "image": self.image_ref,
                 "image_id": image_id,
+                "task_image": self.task.image,
+                "grade_image": self.task.grade.image or self.task.image,
+                "grade_image_id": grade_image_id,
                 "docker_engine": sandbox.require_engine(),
                 "seccomp": "codex" if seccomp_path else "default",
                 "seccomp_sha256": seccomp_sha,
@@ -371,6 +387,7 @@ class Trial:
             rec.update(self._preflight(spec, seccomp_path))
             if rec["preflight"]["ok"]:
                 rec.update(self._agent(spec, seccomp_path))
+                rec["claim"] = grade.parse_claim((rec.get("agent") or {}).get("final_message"))
             else:
                 rec["exit_reason"] = "setup_error"
             rec["egress"] = self._stop_proxy()
@@ -406,9 +423,19 @@ class Trial:
                         "watchdog_error",
                     ):
                         rec.update(self._grade(collected))
-                        if rec["exit_reason"] in watchdog.KILL_REASONS:
+                        if rec["exit_reason"] in (
+                            *watchdog.KILL_REASONS,
+                            *watchdog.UNSCORED_KILLS,
+                        ):
                             # Keep diagnostic results, but a watchdog kill cannot win a trial.
+                            # A quota stop is also unscored (§5.2): the report leaves it out.
                             rec["grade"]["resolved"] = False
+                        # The agent's own claim only measures overclaiming, never scores (§9).
+                        rec["grade"]["overclaim"] = (
+                            rec.get("claim") == "complete" and not rec["grade"]["resolved"]
+                        )
+                        if self.task.language == "python":
+                            rec["lint"] = self._lint(collected)
         except SetupError as e:
             rec["exit_reason"] = "setup_error"
             rec["error"] = str(e)
@@ -427,6 +454,29 @@ class Trial:
             rec["ended_at"] = datetime.now(UTC).isoformat(timespec="seconds")
             self._publish(spec)
         return rec
+
+    def grade_only(self, patch: bytes) -> dict:
+        """Grade and lint a given patch with no agent: the oracle, null and flake checks of
+        `bench validate-task` (DESIGN §3.6). Tamper flags are not computed."""
+        TRIALS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.raw.mkdir(mode=0o700)
+        try:
+            self.image_ref, _ = images.resolve(self.task.image, self.task.env_path)
+            self.grade_ref = self.image_ref
+            if self.task.grade.image:
+                self.grade_ref, _ = images.resolve(self.task.grade.image, self.task.env_path)
+            collected = self.raw / "collected"
+            collected.mkdir(mode=0o700)
+            (collected / "patch.diff").write_bytes(patch)
+            self.files = ""
+            out = self._grade(collected)
+            if self.task.language == "python":
+                out["lint"] = self._lint(collected)
+            return out
+        finally:
+            sandbox.cleanup(f"bench.trial={self.id}")
+            if not self.opts.keep_raw:
+                shutil.rmtree(self.raw, ignore_errors=True)
 
     def _prepare(self, spec: RunnerSpec) -> None:
         seed = self.raw / "seed"
@@ -572,10 +622,13 @@ class Trial:
             name, argv, env_file = self._agent_argv(
                 spec, seccomp, "agent", ["python3", "-I", "/bench/agent_entry.py", self.arm.runner]
             )
+            dog.watch_stream(self.raw / "agent" / "stdout")
             try:
                 res, out, _ = self._run("agent", name, argv, limits.wall_s, tick=dog.tick)
             finally:
                 env_file.unlink(missing_ok=True)
+                if dog.quota is not None:
+                    dog.quota.close()
             dog.poll()
         finally:
             monitor.stop()
@@ -591,7 +644,7 @@ class Trial:
             reason = "crash"
         with out.open("rb") as stream:
             summary = summarize(self.arm, stream)
-        if reason in (*watchdog.KILL_REASONS, "watchdog_error"):
+        if reason in (*watchdog.KILL_REASONS, *watchdog.UNSCORED_KILLS, "watchdog_error"):
             summary["tokens_complete"] = False
         if not summary["audit"]["ok"]:
             reason = "audit_failed"
@@ -688,7 +741,9 @@ class Trial:
             self._m("bind", self.raw / "grade.json", "/task/grade.json"),
             self._m("bind", CONTAINER_DIR, "/bench"),
         ]
-        name, argv = self._offline("grade", mounts, ["python3", "-I", "/bench/grade_entry.py"])
+        name, argv = self._offline(
+            "grade", mounts, ["python3", "-I", "/bench/grade_entry.py"], image=self.grade_ref
+        )
         res, out, err = self._run("grade", name, argv, self.task.grade.timeout_s + 300)
         result = _json_or_none(out, limit=16 << 20)
         if res.exit_code != 0 or res.timed_out or res.truncated or result is None:
@@ -702,6 +757,39 @@ class Trial:
             "tamper_flags": flags,
             "protected_additions": grade.protected_additions(self.task, self.files),
         }
+
+    def _lint(self, collected: Path) -> dict:
+        """New ruff and mypy findings (DESIGN §6 step 4b). A secondary signal: any failure here is
+        recorded and never changes the outcome."""
+        with (collected / "patch.diff").open(errors="replace") as patch:
+            suppressions = grade.added_suppressions(patch)
+        try:
+            base_ref, _ = images.resolve("base")
+            (self.raw / "lint.json").write_text(
+                json.dumps({"protected_paths": list(self.task.protected_paths)})
+            )
+            sandbox.volume_create(self.lvol, self.label)
+            mounts = [
+                self._m("volume", self.lvol, "/work"),
+                self._m("bind", self.task.repo_dir, "/task/repo"),
+                self._m("bind", collected / "patch.diff", "/task/patch.diff"),
+                self._m("bind", self.raw / "lint.json", "/task/lint.json"),
+                self._m("bind", CONTAINER_DIR, "/bench"),
+            ]
+            cmd = ["python3", "-I", "/bench/lint_entry.py"]
+            name, argv = self._offline("lint", mounts, cmd, image=base_ref)
+            res, out, err = self._run("lint", name, argv, LINT_TIMEOUT_S)
+            result = _json_or_none(out, limit=4 << 20)
+            if res.exit_code != 0 or res.timed_out or res.truncated or result is None:
+                raise BenchError(f"lint container failed ({res}): {_tail(err)}")
+        except Exception as e:
+            return {"status": "error", "error": str(e)[-2000:], "suppressions_added": suppressions}
+        out_rec = {"status": "ok", "suppressions_added": suppressions}
+        for tool in ("ruff", "mypy"):
+            r = result.get(tool)
+            out_rec[tool] = r if isinstance(r, dict) else {"status": "error", "error": "missing"}
+        out_rec["seconds"] = result.get("seconds")
+        return out_rec
 
     def _publish(self, spec: RunnerSpec | None) -> None:
         """Redact raw outputs into results/, check nothing secret is left, append the record."""

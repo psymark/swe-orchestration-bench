@@ -1,4 +1,5 @@
-"""The trial watchdog (DESIGN §7): wall clock, combined token budget, stall and disk limits.
+"""The trial watchdog (DESIGN §7): wall clock, combined token budget, stall, disk and quota
+limits.
 
 A monitor container (bench/container/monitor.py) runs beside the agent with no network and the
 trial volume read-only. It reports Claude and Codex usage read live from transcripts and
@@ -9,6 +10,9 @@ limits every half second and names the reason when it stops the agent. Claude's 
 Reports carry counts derived from agent-writable files. An agent can hide usage by forging or
 deleting its transcripts, but not lower a count already reported: the final accounting takes
 the largest value seen from the monitor, the collected files and the CLI's own stream.
+
+The quota stop (DESIGN §5.2) reads the agent's stdout as it is written: the Claude CLI's
+`rate_limit_event` readings of the subscription's usage windows.
 """
 
 from __future__ import annotations
@@ -16,9 +20,12 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import BinaryIO
 
 from bench import pricing, sandbox
 from bench.errors import BenchError
+from bench.runners import claude_code
 from bench.task import Task
 from bench.usage import _jsonl
 
@@ -26,6 +33,11 @@ GIB = 1 << 30
 # Provisional until the pilot sets each task's budget at about 3x the baseline median (§7).
 DEFAULT_USD = {"S": 5.0, "M": 15.0, "L": 30.0, "XL": 60.0}
 KILL_REASONS = ("timeout", "output_limit", "budget", "stall", "disk")
+# Stopped to keep the user's quota reserve: like a vendor rate limit, not the arm's failure, so
+# unscored (§5.2). Its usage still counts as spend.
+UNSCORED_KILLS = ("quota",)
+QUOTA_STOP = 0.9  # stop when a usage window reaches this fraction (`bench run --quota-stop`)
+READ_CHUNK = 4 << 20
 
 
 @dataclass(frozen=True)
@@ -42,6 +54,7 @@ class Limits:
     interval_s: float = 2.0
     scan_interval_s: float = 10.0
     silence_s: float = 90.0  # no monitor report for this long stops the trial, unscored
+    quota_stop: float | None = QUOTA_STOP  # None: no quota stop
 
     @classmethod
     def for_task(cls, task: Task) -> Limits:
@@ -52,6 +65,62 @@ class Limits:
             stall_s=(b.stall_minutes or 15) * 60,
             disk_bytes=int((b.disk_gb or 20) * GIB),
         )
+
+
+class StreamQuota:
+    """Follows the agent's stdout file for the CLI's usage readings. Reads at most READ_CHUNK
+    per poll and skips lines longer than the stream parser's limit."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.f: BinaryIO | None = None
+        self.buf = b""
+        self.skipping = False
+        self.readings = 0
+        self.last: dict[str, float | None] = {}
+        self.peak: dict[str, float] = {}
+
+    def poll(self) -> None:
+        if self.f is None:
+            try:
+                self.f = self.path.open("rb")
+            except OSError:
+                return
+        data = self.f.read(READ_CHUNK)
+        if not data:
+            return
+        parts = (self.buf + data).split(b"\n")
+        self.buf = parts.pop()
+        for line in parts:
+            if self.skipping:
+                self.skipping = False
+                continue
+            self._line(line)
+        if len(self.buf) > claude_code.MAX_EVENT_BYTES:
+            self.buf, self.skipping = b"", True
+
+    def _line(self, line: bytes) -> None:
+        reading = claude_code.rate_reading(line)
+        if reading is None:
+            return
+        self.readings += 1
+        self.last = dict(reading["utilization"])
+        for window, used in self.last.items():
+            if used is not None:
+                self.peak[window] = max(self.peak.get(window, 0.0), used)
+
+    def over(self, limit: float) -> str | None:
+        for window, used in sorted(self.peak.items()):
+            if used >= limit:
+                return f"{window} usage window at {used:.0%}, the stop is {limit:.0%}"
+        return None
+
+    def close(self) -> None:
+        if self.f is not None:
+            self.f.close()
+
+    def summary(self) -> dict:
+        return {"readings": self.readings, "last": self.last, "peak": self.peak}
 
 
 class Watchdog:
@@ -75,6 +144,11 @@ class Watchdog:
         self.peak = {"work_bytes": 0, "entries": 0, "usd": 0.0}
         self.reason: str | None = None
         self.detail = ""
+        self.quota: StreamQuota | None = None
+
+    def watch_stream(self, path: Path) -> None:
+        """Read the agent's stdout for usage readings (the quota stop)."""
+        self.quota = StreamQuota(path)
 
     # -- monitor reports -------------------------------------------------------------------------
 
@@ -141,6 +215,10 @@ class Watchdog:
             self.output_bytes, self.output_t = output_bytes, now
         if not self.monitor.alive() or now - self.last_report_t > lim.silence_s:
             return self._stop("watchdog_error", "the monitor stopped reporting")
+        if self.quota is not None and lim.quota_stop is not None:
+            self.quota.poll()
+            if hit := self.quota.over(lim.quota_stop):
+                return self._stop("quota", hit)
         rep = self.report
         if rep is None:
             return None
@@ -192,4 +270,5 @@ class Watchdog:
             "peak": self.peak,
             "last_disk": {k: disk.get(k) for k in ("bytes", "entries", "free_bytes", "seconds")},
             "monitor_overflow": self.monitor.overflow,
+            "quota": self.quota.summary() if self.quota is not None else None,
         }

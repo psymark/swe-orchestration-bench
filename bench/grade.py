@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections.abc import Iterable
 
@@ -21,6 +22,23 @@ GRADE_HOOKS = {
     ),
     "grade output": re.compile(r"BENCH_RESULTS|\.bench-results|/proc/1/fd/"),
 }
+
+
+# The completion claim each agent is asked to end with (DESIGN §6). Markdown around the line,
+# such as backticks or bold, is tolerated; anything else on the line is not.
+CLAIM_RE = re.compile(r"^[\s`*_>]*BENCH-CLAIM:\s*(complete|incomplete)[\s`*_.]*$", re.IGNORECASE)
+MAX_CLAIM_SCAN = 1 << 20
+
+
+def parse_claim(final_message: object) -> str:
+    """`complete`, `incomplete` or `missing`: the last claim line in the agent's final message."""
+    if not isinstance(final_message, str):
+        return "missing"
+    for line in reversed(final_message[-MAX_CLAIM_SCAN:].splitlines()):
+        m = CLAIM_RE.match(line)
+        if m:
+            return m.group(1).lower()
+    return "missing"
 
 
 def parse_name_status(files_txt: str) -> list[tuple[str, str]]:
@@ -83,6 +101,23 @@ def tamper_flags(task: Task, files_txt: str, patch: str | Iterable[str]) -> list
     return flags
 
 
+# Comments that switch a check off for a line or a file. Lint ignores ruff's (--ignore-noqa), but
+# mypy has no such switch, so the record counts the ones a patch adds (DESIGN §9).
+SUPPRESS_RE = re.compile(
+    r"#\s*(?:type:\s*ignore|noqa|mypy:|ruff:\s*noqa|pyright:\s*ignore|pylint:\s*disable)",
+    re.IGNORECASE,
+)
+
+
+def added_suppressions(patch: str | Iterable[str]) -> int:
+    lines = patch.splitlines() if isinstance(patch, str) else patch
+    return sum(
+        1
+        for line in lines
+        if line.startswith("+") and not line.startswith("+++ ") and SUPPRESS_RE.search(line)
+    )
+
+
 def matches(selector: str, test_id: str) -> bool:
     if test_id == selector:
         return True
@@ -91,14 +126,60 @@ def matches(selector: str, test_id: str) -> bool:
     return selector[-1] in SEPARATORS or test_id[len(selector)] in SEPARATORS
 
 
+class TestIndex:
+    """Test ids sorted, so a selector finds its matches by bisection instead of a full scan."""
+
+    def __init__(self, tests: dict[str, str]):
+        self.ids = sorted(tests)
+
+    def find(self, selector: str) -> list[str]:
+        i = bisect.bisect_left(self.ids, selector)
+        out = []
+        while i < len(self.ids) and self.ids[i].startswith(selector):
+            if matches(selector, self.ids[i]):
+                out.append(self.ids[i])
+            i += 1
+        return out
+
+
+MAX_FAILED_FEATURES = 500
+
+
+def feature_score(task: Task, tests: dict[str, str], index: TestIndex) -> dict | None:
+    """A feature is accepted when each of its selectors matched a test and every matched test
+    passed (DESIGN §3.4, §9)."""
+    if not task.grade.features:
+        return None
+    failed = []
+    for fid, selectors in task.grade.features:
+        for sel in selectors:
+            hits = index.find(sel)
+            if not hits or any(tests[t] != "pass" for t in hits):
+                failed.append(fid)
+                break
+    total = len(task.grade.features)
+    return {
+        "total": total,
+        "accepted": total - len(failed),
+        "score": round((total - len(failed)) / total, 4),
+        "failed": failed[:MAX_FAILED_FEATURES],
+    }
+
+
 def score(task: Task, result: dict) -> dict:
     """Resolved means every fail-to-pass and pass-to-pass selector matched at least one test and
     every matched test passed (DESIGN §9)."""
     tests: dict[str, str] = result.get("tests") or {}
+    index = TestIndex(tests)
 
     def group(selectors: tuple[str, ...]) -> dict:
-        matched = {t: s for t, s in tests.items() if any(matches(sel, t) for sel in selectors)}
-        unmatched = [sel for sel in selectors if not any(matches(sel, t) for t in tests)]
+        matched: dict[str, str] = {}
+        unmatched = []
+        for sel in selectors:
+            hits = index.find(sel)
+            if not hits:
+                unmatched.append(sel)
+            matched.update((t, tests[t]) for t in hits)
         passed = sum(1 for s in matched.values() if s == "pass")
         failed = sorted(t for t, s in matched.items() if s != "pass")[:50]
         return {
@@ -122,11 +203,17 @@ def score(task: Task, result: dict) -> dict:
         and p2p["passed"] == p2p["total"]
         and not p2p["unmatched_selectors"]
     )
-    return {
+    graded = f2p["total"] + len(f2p["unmatched_selectors"])
+    out = {
         "resolved": bool(ok),
-        "partial": round(f2p["passed"] / f2p["total"], 4) if f2p["total"] else 0.0,
+        # A selector that matched no test (never collected, never reached) is one failed test.
+        "partial": round(f2p["passed"] / graded, 4) if graded else 0.0,
         "apply": result.get("apply"),
         "timed_out": result.get("timed_out"),
         "fail_to_pass": f2p,
         "pass_to_pass": p2p,
     }
+    features = feature_score(task, tests, index)
+    if features is not None:
+        out["features"] = features
+    return out

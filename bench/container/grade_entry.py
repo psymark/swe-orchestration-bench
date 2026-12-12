@@ -10,7 +10,6 @@ The grade command writes one JSON report to the inherited fd in its last argumen
 import ctypes
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -19,7 +18,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, "/bench")
-from _common import commit_base, copy_tree, git, rm_rf
+from _common import copy_tree, patched_tree
 
 STATUSES = {"pass", "fail", "error", "skip"}
 PR_SET_DUMPABLE = 4
@@ -41,36 +40,8 @@ def main() -> None:
     if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), "cannot protect grading supervisor")
     cfg = json.loads(Path("/task/grade.json").read_text())
-    out: dict = {"apply": None}
     repo = Path("/work/repo")
-    copy_tree(Path("/task/repo"), repo)
-    commit_base(repo)
-    patch = Path("/task/patch.diff")
-    if patch.stat().st_size == 0:
-        out["apply"] = "empty"
-    else:
-        cp = git("apply", "--binary", "--whitespace=nowarn", str(patch), cwd=repo, check=False)
-        out["apply"] = "ok" if cp.returncode == 0 else "failed"
-        if cp.returncode:
-            out["apply_error"] = cp.stderr.decode(errors="replace")[-2000:]
-    # Protected paths go back to their base versions, whatever the patch did (DESIGN §6).
-    for rel in cfg["protected_paths"]:
-        dst = repo / rel
-        src = Path("/task/repo") / rel
-        # A patch can replace a parent of a protected file with a link to a sibling.
-        # Walk from the clean root, never stat or remove a path through that link.
-        parent = repo
-        for part in Path(rel).parts[:-1]:
-            parent /= part
-            if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
-                rm_rf(parent)
-        if dst.is_symlink() or dst.exists():
-            rm_rf(dst)
-        if src.is_dir():
-            copy_tree(src, dst)
-        elif src.is_file():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst, follow_symlinks=False)
+    out: dict = patched_tree(repo, cfg["protected_paths"])
     copy_tree(Path("/task/hidden"), Path("/work/hidden"))
     home = Path("/work/grade-home")
     home.mkdir(exist_ok=True)
