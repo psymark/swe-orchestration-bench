@@ -117,7 +117,18 @@ def _rate_limit(ev: dict) -> dict:
         "overageStatus": _field(info, "overageStatus", str),
         "overageDisabledReason": _field(info, "overageDisabledReason", str),
         "utilization": {k: _number(w.get("utilization")) for k, w in windows.items()},
+        "resets_at": {k: _resets_at(w.get("resetsAt")) for k, w in windows.items()},
     }
+
+
+def _resets_at(value):
+    """When a window resets, kept so a reset during the trial is visible. Its format isn't
+    confirmed, so an unexpected one is dropped rather than failing the audit."""
+    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+        return value
+    if isinstance(value, str) and len(value) <= 64 and value.isprintable():
+        return value
+    return None
 
 
 def _result(ev: dict) -> dict:
@@ -142,7 +153,8 @@ def _result(ev: dict) -> dict:
 
 
 def summarize(stdout: bytes | BinaryIO, *, strict: bool = True) -> dict:
-    """Audit every event. Retain only the first init and the latest rate and result.
+    """Audit every event. Retain only the first init, the first and latest rate, and the latest
+    result. The first and latest rate readings bracket the trial's quota use (DESIGN §5.2).
 
     Not strict (the command runner): output that isn't a stream event is the command's own and
     is skipped, and no init event is required. Stream events that are present are still audited."""
@@ -150,7 +162,7 @@ def summarize(stdout: bytes | BinaryIO, *, strict: bool = True) -> dict:
     inits = results = malformed = 0
     init_info: dict = {}
     last = _result({})
-    rate = None
+    rate = rate_first = None
     problems: set[str] = set()
     while line := stream.readline(MAX_EVENT_BYTES + 1):
         if len(line) > MAX_EVENT_BYTES:
@@ -178,6 +190,8 @@ def summarize(stdout: bytes | BinaryIO, *, strict: bool = True) -> dict:
                     init_info = info
             elif ev["type"] == "rate_limit_event":
                 rate = _rate_limit(ev)
+                if rate_first is None:
+                    rate_first = rate
                 if rate["isUsingOverage"] is not False:
                     problems.add("rate_limit_event without isUsingOverage=false")
             elif ev["type"] == "result":
@@ -198,6 +212,7 @@ def summarize(stdout: bytes | BinaryIO, *, strict: bool = True) -> dict:
         **last,
         "num_results": results,
         "num_init": inits,
+        "rate_limit_first": rate_first,
         "rate_limit": rate,
         "init": init_info,
         "audit": {"ok": not problems, "problems": sorted(problems), "unparseable_lines": malformed},

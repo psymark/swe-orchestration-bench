@@ -458,6 +458,32 @@ class ClaudeRunnerTests(unittest.TestCase):
         )
         self.assertEqual(len(bad["audit"]["problems"]), 2)
 
+    def test_summarize_keeps_first_and_last_rate_reading(self):
+        init = {"type": "system", "subtype": "init", "apiKeySource": "none"}
+
+        def rl(five_hour, seven_day):
+            windows = {
+                "five_hour": {"utilization": five_hour, "resetsAt": 1700000000},
+                "seven_day": {"utilization": seven_day, "resetsAt": "x" * 65},
+            }
+            info = {"isUsingOverage": False, "unifiedWindows": windows}
+            return {"type": "rate_limit_event", "rate_limit_info": info}
+
+        malformed = {"type": "rate_limit_event", "rate_limit_info": "wrong"}
+        s = claude_code.summarize(
+            self._stream(init, malformed, rl(0.12, 0.4), rl(0.3, 0.45), rl(0.57, 0.52))
+        )
+        self.assertEqual(
+            s["rate_limit_first"]["utilization"], {"five_hour": 0.12, "seven_day": 0.4}
+        )
+        self.assertEqual(s["rate_limit"]["utilization"], {"five_hour": 0.57, "seven_day": 0.52})
+        self.assertEqual(s["rate_limit"]["resets_at"], {"five_hour": 1700000000, "seven_day": None})
+        one = claude_code.summarize(self._stream(init, rl(0.2, 0.3)))
+        self.assertEqual(one["rate_limit_first"], one["rate_limit"])
+        none = claude_code.summarize(self._stream(init))
+        self.assertIsNone(none["rate_limit_first"])
+        self.assertIsNone(none["rate_limit"])
+
     def test_interrupted_stream_keeps_last_known_usage_or_unknown(self):
         init = {"type": "system", "subtype": "init", "apiKeySource": "none"}
         partial = {"type": "assistant", "message": {"usage": {"input_tokens": 3}}}
