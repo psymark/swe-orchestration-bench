@@ -734,6 +734,12 @@ class Nl2RepoImporterTests(unittest.TestCase):
                     'export PYTHONPATH="$TREE_DIR;rm${PYTHONPATH:+:$PYTHONPATH}"'):  # fmt: skip
             self.assertIsNone(n.PYTHONPATH_RE.match(bad))
         self.assertEqual(n.CASE_TIMEOUT_RE.search("x\nTEST_CASE_TIMEOUT_SEC=30\n").group(1), "30")
+        graded, sel, feats, emptied = n._exclude(
+            ["a", "b", "c"], ["a", "b", "c", "d"], {"f1": ["a", "b"], "f2": ["c"]}, {"b", "c"}
+        )
+        self.assertEqual((graded, sel, feats, emptied), (["a"], ["a", "d"], {"f1": ["a"]}, ["f2"]))
+        with self.assertRaises(BenchError):
+            n._exclude(["a"], ["a"], {"f1": ["a"]}, {"zz"})
         moved = n._relocate("t.py::test_x[file:///root/repo/a-/root/repo]")
         self.assertEqual(moved, "t.py::test_x[file:///work/repo/a-/work/repo]")
 

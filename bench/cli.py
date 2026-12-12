@@ -9,6 +9,7 @@ from pathlib import Path
 
 from bench import images, sandbox
 from bench.arm import find_arm, load_arm
+from bench.data import load_json
 from bench.errors import BenchError
 from bench.task import find_task, load_task
 
@@ -48,6 +49,8 @@ def cmd_import_nl2repo(args: argparse.Namespace) -> int:
         grade_timeout_s=args.grade_timeout,
         wall_minutes=args.wall_minutes,
         site_packages=args.site_packages,
+        exclude=tuple(load_json(Path(args.exclude))) if args.exclude else (),
+        exclude_reason=args.exclude_reason or "",
     )
     t = load_task(dest)
     print(f"converted {t.ref} into {dest}: {len(t.grade.fail_to_pass)} graded tests, "
@@ -168,6 +171,8 @@ def main(argv: list[str] | None = None) -> int:
         default="lib/python3.13/site-packages",
         help="the image venv's site-packages, relative to its prefix",
     )
+    ti.add_argument("--exclude", help="a JSON list of graded test ids not to run or grade")
+    ti.add_argument("--exclude-reason", help="why: recorded in task.yaml")
     ti.set_defaults(fn=cmd_import_nl2repo)
     tr = task_sub.add_parser("import-roadmap", help="hand-convert one RoadmapBench Python task")
     tr.add_argument("src", help="the task directory (holds task.toml)")

@@ -109,12 +109,27 @@ def _restore_paths(test_sh: str) -> list[str]:
     return out
 
 
+def _exclude(graded: list[str], selection: list[str], features: dict[str, list[str]],
+             excluded: set[str]) -> tuple[list, list, dict, list]:  # fmt: skip
+    """Tests the reference fails only because of the bench sandbox are neither run nor graded.
+    A feature left with no tests is dropped."""
+    if excluded - set(graded):
+        raise FormatError(
+            f"excluded tests that aren't graded: {sorted(excluded - set(graded))[:3]}"
+        )
+    emptied = sorted(k for k, v in features.items() if not set(v) - excluded)
+    kept = {k: [n for n in v if n not in excluded] for k, v in features.items() if k not in emptied}
+    return ([n for n in graded if n not in excluded], [n for n in selection if n not in excluded],
+            kept, emptied)  # fmt: skip
+
+
 def _relocate(nodeid: str) -> str:
     return nodeid.replace("/root/repo", "/work/repo")
 
 
 def convert(src: Path, *, suite: str, plugins: list[str], grade_timeout_s: int,
             wall_minutes: int, site_packages: str = "lib/python3.13/site-packages",
+            exclude: tuple[str, ...] = (), exclude_reason: str = "",
             dest_root: Path | None = None) -> Path:  # fmt: skip
     src = src.resolve()
     meta = tomllib.loads(safe_join(src, "task.toml").read_text())
@@ -144,6 +159,10 @@ def convert(src: Path, *, suite: str, plugins: list[str], grade_timeout_s: int,
     selection = [_relocate(n) for n in selection]
     features = {k: [_relocate(n) for n in v] for k, v in nodeids["features"].items() if v}
     dropped = sorted(k for k, v in nodeids["features"].items() if not v)
+    if exclude and not exclude_reason:
+        raise FormatError("an exclusion needs a reason")
+    excluded = set(exclude)
+    graded, selection, features, emptied = _exclude(graded, selection, features, excluded)
     env, pythonpath = {}, None
     for line in safe_join(tests, "programs/run_suite.sh").read_text().splitlines():
         m = EXPORT_RE.match(line.strip())
@@ -211,6 +230,8 @@ def convert(src: Path, *, suite: str, plugins: list[str], grade_timeout_s: int,
         "# limit set to grade.timeout_s; /root/repo -> /work/repo. Features without tests",
         f"# dropped: {', '.join(dropped) or 'none'}. Test ids naming /root/repo moved to",
         f"# /work/repo: {relocated} graded.",
+        *([f"# Excluded {len(excluded)} graded test(s): {exclude_reason}. Features left empty and"
+           f" dropped: {', '.join(emptied) or 'none'}."] if excluded else []),
     ]  # fmt: skip
     doc = {
         "id": name,
