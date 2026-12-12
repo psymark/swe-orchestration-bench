@@ -95,7 +95,7 @@ class TrialTests(unittest.TestCase):
         self.trial._grade.return_value = {"grade": {"resolved": True, "partial": 1.0}}
         rec = self.trial.run()
         self.assertEqual(rec["exit_reason"], reason)
-        self.assertEqual(rec["grade"], {"resolved": False, "partial": 1.0})
+        self.assertEqual(rec["grade"], {"resolved": False, "partial": 1.0, "overclaim": False})
         self.assertEqual(rec["agent"]["tokens"], {"input": 7})
 
     def test_timeout_cannot_resolve(self):
@@ -103,6 +103,24 @@ class TrialTests(unittest.TestCase):
 
     def test_output_limit_cannot_resolve(self):
         self.check_watchdog_failure("output_limit")
+
+    def test_claim_of_completion_without_resolving_is_an_overclaim(self):
+        self.collect(diff=b"x", names=b"M\0hello.py\0")
+        claim = {"final_message": "Done.\nBENCH-CLAIM: complete"}
+        # A watchdog kill forces resolved off after grading, so its claim becomes an overclaim.
+        for reason, resolved, over in (
+            ("completed", True, False),
+            ("completed", False, True),
+            ("timeout", True, True),
+        ):
+            t = trial.Trial(self.trial.arm, self.trial.task, run_id="test")
+            for name in ("_prepare", "_start_proxy", "_stop_proxy", "_publish"):
+                setattr(t, name, mock.Mock(return_value={}))
+            t._preflight = mock.Mock(return_value={"preflight": {"ok": True}})
+            t._agent = mock.Mock(return_value={"exit_reason": reason, "agent": claim})
+            t._grade = mock.Mock(return_value={"grade": {"resolved": resolved}})
+            rec = t.run()
+            self.assertEqual((rec["claim"], rec["grade"]["overclaim"]), ("complete", over), reason)
 
     def test_cleanup_failure_preserves_marker(self):
         self.collect()

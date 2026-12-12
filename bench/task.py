@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from bench.arm import ID_RE
-from bench.data import Fields, load_yaml_mapping
+from bench.data import Fields, load_json, load_yaml_mapping
 from bench.errors import FormatError, UnsafePathError
 from bench.paths import REPO_ROOT, check_relative, safe_join, tree_files, tree_sha256
 
@@ -15,8 +15,15 @@ TIERS = ("S", "M", "L", "XL")
 SPLITS = ("dev", "holdout")
 # `base` is the bench's own base image (authored toy tasks). Anything else must be pinned by digest.
 IMAGE_RE = re.compile(r"^(base|[a-z0-9][a-z0-9._/:-]{0,200}@sha256:[0-9a-f]{64})$")
-SELECTOR_RE = re.compile(r"^[A-Za-z0-9_./:\[\]-]{1,300}$")
+# Printable ASCII with no space at either end, because pytest ids carry parameters such as
+# `[1 MB-<lambda>]`.
+# Selectors are only ever compared with test ids, never passed to a command.
+SELECTOR_RE = re.compile(r"^[!-~]([ -~]{0,498}[!-~])?$")
+FEATURE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 MAX_SPEC_BYTES = 256 << 10
+MAX_FEATURES_BYTES = 16 << 20
+MAX_FEATURES = 5000
+MAX_FEATURE_SELECTORS = 200_000
 
 
 @dataclass(frozen=True)
@@ -25,6 +32,9 @@ class GradeCfg:
     timeout_s: int
     fail_to_pass: tuple[str, ...]
     pass_to_pass: tuple[str, ...]
+    # Feature id -> its test selectors, from grade.features (DESIGN §3.4). Empty when not graded
+    # by feature.
+    features: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -123,6 +133,7 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
     timeout_s = g.int("timeout_s")
     f2p = g.str_list("fail_to_pass")
     p2p = g.str_list("pass_to_pass", required=False)
+    features_rel = g.str("features", required=False)
     g.done()
     if not command or any("\x00" in c or "\n" in c for c in command):
         raise FormatError(f"{g.where}.command: must be a non-empty argument list")
@@ -142,6 +153,7 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
         if not p.is_dir():
             raise FormatError(f"{root}: missing {d}/")
         tree_files(p)  # refuses symlinks and special files
+    features = _load_features(root, features_rel) if features_rel is not None else ()
     spec_path = safe_join(root, "spec.md")
     if spec_path.stat().st_size > MAX_SPEC_BYTES:
         raise FormatError(f"{spec_path}: larger than {MAX_SPEC_BYTES} bytes")
@@ -163,12 +175,41 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
         image,
         base_sha256,
         wall,
-        GradeCfg(tuple(command), timeout_s, tuple(f2p), tuple(p2p)),
+        GradeCfg(tuple(command), timeout_s, tuple(f2p), tuple(p2p), features),
         protected,
         tags,
         spec,
         budgets,
     )
+
+
+def _load_features(root: Path, rel: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Read grade.features: a JSON file under hidden/ mapping feature ids to test selectors."""
+    where = f"{root / 'task.yaml'}: grade.features"
+    hidden = safe_join(root, "hidden")
+    path = safe_join(hidden, check_relative(rel))
+    if not path.is_file():
+        raise FormatError(f"{where}: {rel!r} must be a regular file under hidden/")
+    doc = load_json(path, MAX_FEATURES_BYTES)
+    table = doc.get("features") if isinstance(doc, dict) and set(doc) == {"features"} else None
+    if not isinstance(table, dict):
+        raise FormatError(f'{where}: expected {{"features": {{"<id>": ["<selector>", ...]}}}}')
+    if not 1 <= len(table) <= MAX_FEATURES:
+        raise FormatError(f"{where}: needs 1 to {MAX_FEATURES} features")
+    out, count = [], 0
+    for fid, selectors in table.items():
+        if not FEATURE_ID_RE.match(fid):
+            raise FormatError(f"{where}: bad feature id {fid[:120]!r}")
+        if not isinstance(selectors, list) or not selectors:
+            raise FormatError(f"{where}: feature {fid!r} needs a non-empty list of selectors")
+        count += len(selectors)
+        if count > MAX_FEATURE_SELECTORS:
+            raise FormatError(f"{where}: more than {MAX_FEATURE_SELECTORS} selectors")
+        for s in selectors:
+            if not isinstance(s, str) or not SELECTOR_RE.match(s):
+                raise FormatError(f"{where}: feature {fid!r} has a bad selector {str(s)[:120]!r}")
+        out.append((fid, tuple(selectors)))
+    return tuple(out)
 
 
 def find_task(ref: str) -> Path:

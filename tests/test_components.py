@@ -1,9 +1,11 @@
 import contextlib
+import dataclasses
 import importlib.util
 import io
 import itertools
 import json
 import os
+import shutil
 import socket
 import ssl
 import tarfile
@@ -12,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bench import grade
+from bench import grade, trial
 from bench.egress import proxy
 from bench.errors import BenchError, UnsafePathError
 from bench.paths import REPO_ROOT
@@ -237,6 +239,95 @@ class GradeTests(unittest.TestCase):
                 "resolved"
             ]
         )  # pass-to-pass missing
+
+    def test_feature_score(self):
+        task = dataclasses.replace(
+            self.task,
+            grade=dataclasses.replace(
+                self.task.grade,
+                features=(
+                    ("core", ("t.py::a", "t.py::b")),
+                    ("param", ("t.py::p",)),
+                    ("lost", ("t.py::never",)),
+                    ("spaced", ("t.py::s[1 MB-<lambda>]",)),
+                ),
+            ),
+        )
+        tests = {
+            "t.py::a": "pass",
+            "t.py::b": "pass",
+            "t.py::p[1]": "pass",
+            "t.py::p[2]": "fail",
+            "t.py::pq": "fail",  # not a match for t.py::p: no separator after the prefix
+            "t.py::s[1 MB-<lambda>]": "pass",
+            "hidden.test_greet.G.a": "pass",
+        }
+        f = grade.score(task, {"apply": "ok", "tests": tests})["features"]
+        self.assertEqual((f["total"], f["accepted"], f["score"]), (4, 2, 0.5))
+        self.assertEqual(f["failed"], ["param", "lost"])
+        tests["t.py::p[2]"] = "pass"
+        self.assertEqual(
+            grade.score(task, {"apply": "ok", "tests": tests})["features"]["accepted"], 3
+        )
+        self.assertNotIn("features", grade.score(self.task, {"apply": "ok", "tests": tests}))
+
+    def test_parse_claim(self):
+        cases = {
+            "Done.\nBENCH-CLAIM: complete": "complete",
+            "Done.\n\n`BENCH-CLAIM: incomplete`\n": "incomplete",
+            "**BENCH-CLAIM: Complete**": "complete",
+            "BENCH-CLAIM: complete\n...later I found a bug.\nBENCH-CLAIM: incomplete": "incomplete",
+            "BENCH-CLAIM: complete, mostly": "missing",
+            "I will print BENCH-CLAIM: complete when done": "missing",
+            "BENCH-CLAIM: done": "missing",
+            "": "missing",
+            None: "missing",
+            42: "missing",
+        }
+        for text, want in cases.items():
+            self.assertEqual(grade.parse_claim(text), want, text)
+        self.assertIn("BENCH-CLAIM: complete", trial.render_prompt(mock.Mock(invoke=""), self.task))
+
+    def test_index_matches_like_a_scan(self):
+        ids = ["a", "a.b", "a.b.c", "a.bc", "a-1", "a[x]", "ab", "b.a", "a/b", "a:b"]
+        index = grade.TestIndex(dict.fromkeys(ids, "pass"))
+        for sel in ["a", "a.", "a.b", "a[", "b", "a/", "a:", "z", "a.bc"]:
+            self.assertEqual(index.find(sel), sorted(t for t in ids if grade.matches(sel, t)), sel)
+
+    def test_feature_file_is_validated(self):
+        root = Path(tempfile.mkdtemp()) / "hello"
+        shutil.copytree(REPO_ROOT / "tasks" / "starter" / "hello", root)
+        doc = (root / "task.yaml").read_text()
+        (root / "task.yaml").write_text(
+            doc.replace("  timeout_s:", "  features: f.json\n  timeout_s:")
+        )
+        good = {"features": {"c01": ["hidden.test_greet"], "c02": ["t.py::s[1 MB-<lambda>]"]}}
+        (root / "hidden" / "f.json").write_text(json.dumps(good))
+        task = load_task(root)
+        self.assertEqual(task.grade.features[0], ("c01", ("hidden.test_greet",)))
+        bad = [
+            {"features": {}},
+            {"features": {"c01": []}},
+            {"features": {"c 01": ["x"]}},
+            {"features": {"c01": [" x"]}},
+            {"features": {"c01": ["x\ty"]}},
+            {"features": {"c01": [1]}},
+            {"features": {"c01": ["x"]}, "extra": 1},
+            ["c01"],
+        ]
+        for doc in bad:
+            (root / "hidden" / "f.json").write_text(json.dumps(doc))
+            with self.assertRaises(BenchError, msg=doc):
+                load_task(root)
+        (root / "hidden" / "f.json").unlink()
+        (root / "hidden" / "f.json").symlink_to(root / "spec.md")
+        with self.assertRaises(BenchError):
+            load_task(root)
+        (root / "hidden" / "f.json").unlink()
+        yaml_text = (root / "task.yaml").read_text()
+        (root / "task.yaml").write_text(yaml_text.replace("f.json", "../spec.md"))
+        with self.assertRaises(BenchError):
+            load_task(root)
 
     def test_tamper_flags(self):
         flags = grade.tamper_flags(
