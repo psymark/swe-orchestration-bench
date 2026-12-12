@@ -114,7 +114,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     run.set_defaults(fn=cmd_run)
     st = sub.add_parser("selftest", help="prove the sandbox holds (no credentials, no model calls)")
-    st.add_argument("--only", choices=["attacks", "preflight", "harness", "watchdog", "codex"])
+    st.add_argument(
+        "--only", choices=["attacks", "preflight", "harness", "lint", "watchdog", "codex"]
+    )
     st.set_defaults(fn=cmd_selftest)
     args = ap.parse_args(argv)
     try:

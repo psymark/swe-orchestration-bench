@@ -29,7 +29,7 @@ class TrialTests(unittest.TestCase):
         arm = load_arm(selftest.SECURITY / "arms" / "fake-noop.yaml")
         task = load_task(REPO_ROOT / "tasks/starter/hello")
         self.trial = trial.Trial(arm, task, run_id="test")
-        for name in ("_prepare", "_start_proxy", "_stop_proxy", "_publish"):
+        for name in ("_prepare", "_start_proxy", "_stop_proxy", "_publish", "_lint"):
             self.enterContext(mock.patch.object(self.trial, name, return_value={}))
         self.trial._preflight = mock.Mock(return_value={"preflight": {"ok": True}})
         self.trial._agent = mock.Mock(return_value={"exit_reason": "completed"})
@@ -114,7 +114,7 @@ class TrialTests(unittest.TestCase):
             ("timeout", True, True),
         ):
             t = trial.Trial(self.trial.arm, self.trial.task, run_id="test")
-            for name in ("_prepare", "_start_proxy", "_stop_proxy", "_publish"):
+            for name in ("_prepare", "_start_proxy", "_stop_proxy", "_publish", "_lint"):
                 setattr(t, name, mock.Mock(return_value={}))
             t._preflight = mock.Mock(return_value={"preflight": {"ok": True}})
             t._agent = mock.Mock(return_value={"exit_reason": reason, "agent": claim})

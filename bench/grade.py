@@ -101,6 +101,23 @@ def tamper_flags(task: Task, files_txt: str, patch: str | Iterable[str]) -> list
     return flags
 
 
+# Comments that switch a check off for a line or a file. Lint ignores ruff's (--ignore-noqa), but
+# mypy has no such switch, so the record counts the ones a patch adds (DESIGN §9).
+SUPPRESS_RE = re.compile(
+    r"#\s*(?:type:\s*ignore|noqa|mypy:|ruff:\s*noqa|pyright:\s*ignore|pylint:\s*disable)",
+    re.IGNORECASE,
+)
+
+
+def added_suppressions(patch: str | Iterable[str]) -> int:
+    lines = patch.splitlines() if isinstance(patch, str) else patch
+    return sum(
+        1
+        for line in lines
+        if line.startswith("+") and not line.startswith("+++ ") and SUPPRESS_RE.search(line)
+    )
+
+
 def matches(selector: str, test_id: str) -> bool:
     if test_id == selector:
         return True

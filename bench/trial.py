@@ -221,6 +221,10 @@ def _tail(path: Path) -> str:
         return f.read(2000).decode(errors="replace")[-500:]
 
 
+# Four tool runs of up to 900 s each (lint_entry.py), plus copying the trees.
+LINT_TIMEOUT_S = 4 * 900 + 300
+
+
 def _json_or_none(path: Path, limit: int = 1 << 20) -> dict | None:
     if path.stat().st_size > limit:
         return None
@@ -269,6 +273,7 @@ class Trial:
         self.net = f"bench-egress-{self.id}"
         self.vol = f"bench-{self.id}-work"
         self.gvol = f"bench-{self.id}-grade"
+        self.lvol = f"bench-{self.id}-lint"
         self.proxy = f"bench-{self.id}-proxy"
         self.roots = [CONTAINER_DIR, USAGE_DIR, task.root, self.raw]
         self.record: dict = {}
@@ -281,12 +286,12 @@ class Trial:
         return profile.Mount(kind, str(src), dst)
 
     def _offline(
-        self, role: str, mounts: list[profile.Mount], cmd: list[str]
+        self, role: str, mounts: list[profile.Mount], cmd: list[str], image: str | None = None
     ) -> tuple[str, list[str]]:
         name = f"bench-{self.id}-{role}"
         argv = profile.offline_argv(
             name=name,
-            image=self.image_ref,
+            image=image or self.image_ref,
             mounts=mounts,
             labels=self.label,
             allowed_roots=self.roots,
@@ -415,6 +420,8 @@ class Trial:
                         rec["grade"]["overclaim"] = (
                             rec.get("claim") == "complete" and not rec["grade"]["resolved"]
                         )
+                        if self.task.language == "python":
+                            rec["lint"] = self._lint(collected)
         except SetupError as e:
             rec["exit_reason"] = "setup_error"
             rec["error"] = str(e)
@@ -708,6 +715,39 @@ class Trial:
             "tamper_flags": flags,
             "protected_additions": grade.protected_additions(self.task, self.files),
         }
+
+    def _lint(self, collected: Path) -> dict:
+        """New ruff and mypy findings (DESIGN §6 step 4b). A secondary signal: any failure here is
+        recorded and never changes the outcome."""
+        with (collected / "patch.diff").open(errors="replace") as patch:
+            suppressions = grade.added_suppressions(patch)
+        try:
+            base_ref, _ = images.resolve("base")
+            (self.raw / "lint.json").write_text(
+                json.dumps({"protected_paths": list(self.task.protected_paths)})
+            )
+            sandbox.volume_create(self.lvol, self.label)
+            mounts = [
+                self._m("volume", self.lvol, "/work"),
+                self._m("bind", self.task.repo_dir, "/task/repo"),
+                self._m("bind", collected / "patch.diff", "/task/patch.diff"),
+                self._m("bind", self.raw / "lint.json", "/task/lint.json"),
+                self._m("bind", CONTAINER_DIR, "/bench"),
+            ]
+            cmd = ["python3", "-I", "/bench/lint_entry.py"]
+            name, argv = self._offline("lint", mounts, cmd, image=base_ref)
+            res, out, err = self._run("lint", name, argv, LINT_TIMEOUT_S)
+            result = _json_or_none(out, limit=4 << 20)
+            if res.exit_code != 0 or res.timed_out or res.truncated or result is None:
+                raise BenchError(f"lint container failed ({res}): {_tail(err)}")
+        except Exception as e:
+            return {"status": "error", "error": str(e)[-2000:], "suppressions_added": suppressions}
+        out_rec = {"status": "ok", "suppressions_added": suppressions}
+        for tool in ("ruff", "mypy"):
+            r = result.get(tool)
+            out_rec[tool] = r if isinstance(r, dict) else {"status": "error", "error": "missing"}
+        out_rec["seconds"] = result.get("seconds")
+        return out_rec
 
     def _publish(self, spec: RunnerSpec | None) -> None:
         """Redact raw outputs into results/, check nothing secret is left, append the record."""

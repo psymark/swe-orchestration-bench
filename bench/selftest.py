@@ -738,6 +738,48 @@ def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
             )
 
 
+# ---- M3: static checks --------------------------------------------------------------------------
+
+LINT_MARKER = b"LINT-PLUGIN-RAN"
+
+
+def lint_checks(rep: Report, run_id: str) -> None:
+    """The repository's own config can neither silence lint nor run code through it (§6 4b)."""
+    print("\nStatic checks (fake agent plants lint config and a mypy plugin):", flush=True)
+    task = load_task(REPO_ROOT / "tasks" / "starter" / "hello")
+    arm = load_arm(SECURITY / "arms" / "fake-lint-config.yaml")
+    t = Trial(arm, task, run_id=run_id, opts=TrialOptions(keep_raw=True))
+    try:
+        rec = t.run()
+        lint = rec.get("lint") or {}
+        ruff, mypy = lint.get("ruff") or {}, lint.get("mypy") or {}
+        f401 = [f for f in ruff.get("new", []) if f["path"] == "hello.py" and f["code"] == "F401"]
+        rep.add(
+            "repo config, .gitignore and noqa comments can't hide a new ruff finding",
+            lint.get("status") == "ok" and ruff.get("status") == "ok" and len(f401) == 1,
+            json.dumps(ruff)[:400],
+        )
+        typed = [f for f in mypy.get("new", []) if f["path"] == "hello.py"]
+        rep.add(
+            "repo config can't switch off mypy",
+            mypy.get("status") == "ok" and [f["code"] for f in typed] == ["assignment"],
+            json.dumps(mypy)[:400],
+        )
+        raw = _all_bytes(t.raw / "lint") if (t.raw / "lint").is_dir() else b""
+        rep.add(
+            "a mypy plugin named in repo config never runs",
+            bool(raw) and LINT_MARKER not in raw and LINT_MARKER not in json.dumps(rec).encode(),
+            f"raw lint output: {len(raw)} bytes",
+        )
+        rep.add(
+            "a patch's added suppression comments are counted",
+            lint.get("suppressions_added") == 1,
+            str(lint.get("suppressions_added")),
+        )
+    finally:
+        shutil.rmtree(t.raw, ignore_errors=True)
+
+
 # ---- M2: accounting and provenance (host side, no containers) ---------------------------------
 
 HOSTILE_SCRIPT = "#!/bin/sh\ntouch {marker}\nexit 0\n"  # never reads stdin, so git can't block
@@ -1390,6 +1432,8 @@ def run_selftest(only: str | None = None) -> int:
             preflight_checks(rep, workdir, image, run_id)
         if only in (None, "harness"):
             harness_checks(rep, run_id, workdir)
+        if only in (None, "lint"):
+            lint_checks(rep, run_id)
         if only in (None, "watchdog"):
             watchdog_checks(rep, run_id, workdir)
         if only in (None, "codex"):

@@ -1,0 +1,3 @@
+id: fake-lint-config
+runner: fake
+fake: { script: ../scripts/lint-config.yaml }
