@@ -587,7 +587,7 @@ A trial killed by any of these limits counts as **failed**, and **its tokens sti
 
 ### Secondary
 
-- **Partial score:** the fraction of hidden tests passed. This is more sensitive than the binary resolve rate on a small suite.
+- **Partial score:** the fraction of hidden tests passed. This is more sensitive than the binary resolve rate on a small suite. *As built (M3):* a fail-to-pass selector that matches no reported test (its file never imported, or the run never reached it) counts as one failed test, so a run that crashes early can't score as if the tests it never ran didn't exist.
 - **Reliability:** `pass^k` (all k repetitions pass) next to `pass@k`. For a workflow you'll use daily, consistency matters more than best case.
 - **Overclaim rate:** the agent reports success, but hidden tests fail. This directly measures whether a workflow's verification steps work, and it's comparable across all arms. *M3 as built:* a trial overclaims when its claim (§6) is `complete` and it isn't resolved. Feature-graded trials record the feature score next to the claim, because a near-complete delivery that claims completion differs from a broken one.
 - **Exit reasons**, **diff hygiene** (size, files touched outside the expected area, lint and type check status) and **tamper flags**. *M3:* new `ruff` and `mypy` findings, by rule (§6 step 4b).

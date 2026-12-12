@@ -203,9 +203,11 @@ def score(task: Task, result: dict) -> dict:
         and p2p["passed"] == p2p["total"]
         and not p2p["unmatched_selectors"]
     )
+    graded = f2p["total"] + len(f2p["unmatched_selectors"])
     out = {
         "resolved": bool(ok),
-        "partial": round(f2p["passed"] / f2p["total"], 4) if f2p["total"] else 0.0,
+        # A selector that matched no test (never collected, never reached) is one failed test.
+        "partial": round(f2p["passed"] / graded, 4) if graded else 0.0,
         "apply": result.get("apply"),
         "timed_out": result.get("timed_out"),
         "fail_to_pass": f2p,

@@ -242,6 +242,15 @@ class GradeTests(unittest.TestCase):
             ]
         )  # pass-to-pass missing
 
+    def test_unreached_tests_count_against_partial(self):
+        task = dataclasses.replace(
+            self.task,
+            grade=dataclasses.replace(self.task.grade, fail_to_pass=("t.py::a", "t.py::b", "u.py")),
+        )
+        s = grade.score(task, {"apply": "ok", "tests": {"t.py::a": "pass"}})
+        self.assertEqual(s["partial"], round(1 / 3, 4))
+        self.assertEqual(grade.score(task, {"apply": "ok", "tests": {}})["partial"], 0.0)
+
     def test_feature_score(self):
         task = dataclasses.replace(
             self.task,
