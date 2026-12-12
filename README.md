@@ -67,7 +67,7 @@ bench run --arm my-workflow --task starter/hello --reps 1
 
 ### 4. Compare it with the baselines
 
-The starter suite is a pinned list of tasks from public benchmarks (FeatureBench, Commit0, Terminal-Bench). Each comes with hidden tests and a reference solution, and `bench fetch` downloads and converts them.
+The starter suite is a pinned list of tasks from public benchmarks (FeatureBench, NL2Repo-Pro, RoadmapBench, Terminal-Bench). Each comes with hidden tests and a reference solution, and `bench fetch` downloads and converts them.
 
 ```bash
 bench fetch starter
