@@ -305,6 +305,41 @@ class GradeTests(unittest.TestCase):
         for sel in ["a", "a.", "a.b", "a[", "b", "a/", "a:", "z", "a.bc"]:
             self.assertEqual(index.find(sel), sorted(t for t in ids if grade.matches(sel, t)), sel)
 
+    def test_validation_gates_every_oracle_run_and_every_test(self):
+        from bench import validate
+
+        def out(resolved, f2p=None, p2p=None):
+            def side(failed):
+                failed = failed or {}
+                return {"total": 3, "passed": 3 - len(failed), "unmatched_selectors": [],
+                        "failed": sorted(failed), "failed_statuses": failed}  # fmt: skip
+
+            g = {"resolved": resolved, "partial": 1.0, "apply": "ok", "timed_out": False,
+                 "fail_to_pass": side(f2p), "pass_to_pass": side(p2p)}  # fmt: skip
+            return {"grade": g}
+
+        null = out(False, f2p={"a": "fail", "b": "fail", "c": "fail"})
+        cases = (
+            ([out(True), out(True)], True, True),
+            ([out(True), out(False, f2p={"a": "fail"})], False, False),
+            ([out(False, p2p={"x": "fail"}), out(False, p2p={"y": "error"})], False, False),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            task = mock.Mock(ref="s/t", suite="s", id="t", solution_dir=Path(td))
+            (Path(td) / "solution.patch").write_bytes(b"")
+            for runs, passes, steady in cases:
+                trials = mock.Mock()
+                trials.return_value.grade_only.side_effect = [*runs, null]
+                with (
+                    mock.patch.object(validate, "Trial", trials),
+                    mock.patch.object(validate, "load_arm"),
+                    mock.patch.object(validate, "REPO_ROOT", Path(td)),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    gates = validate.validate(task, reps=2)["gates"]
+                self.assertEqual((gates["oracle_passes"], gates["no_flakes"]), (passes, steady))
+                self.assertTrue(gates["null_fails"])
+
     def test_feature_file_is_validated(self):
         root = Path(tempfile.mkdtemp()) / "hello"
         shutil.copytree(REPO_ROOT / "tasks" / "starter" / "hello", root)
@@ -484,6 +519,31 @@ class ClaudeRunnerTests(unittest.TestCase):
         none = claude_code.summarize(self._stream(init))
         self.assertIsNone(none["rate_limit_first"])
         self.assertIsNone(none["rate_limit"])
+
+    def test_numbers_too_large_for_a_float_are_dropped_or_malformed(self):
+        # The agent can write lines into the CLI's stdout (/proc/1/fd/1), so a forged event
+        # with a huge number must neither crash the parsers nor reach a float conversion.
+        init = {"type": "system", "subtype": "init", "apiKeySource": "none"}
+        huge = 10**400
+
+        def rl(utilization, resets_at):
+            windows = {"five_hour": {"utilization": utilization, "resetsAt": resets_at}}
+            info = {"isUsingOverage": False, "unifiedWindows": windows}
+            return {"type": "rate_limit_event", "rate_limit_info": info}
+
+        def line(ev):
+            return json.dumps(ev).encode()
+
+        reading = claude_code.rate_reading(line(rl(0.5, huge)))
+        self.assertEqual(reading["utilization"], {"five_hour": 0.5})
+        self.assertEqual(reading["resets_at"], {"five_hour": None})
+        self.assertIsNone(claude_code.rate_reading(line(rl(huge, 1700000000))))
+        self.assertIsNone(claude_code.rate_reading(line(rl(float(1 << 53), 1700000000))))
+        tokens = {"type": "result", "modelUsage": {"m": {"inputTokens": huge}}}
+        s = claude_code.summarize(self._stream(init, rl(huge, huge), rl(0.5, huge), tokens))
+        self.assertEqual(s["audit"]["unparseable_lines"], 2)
+        self.assertEqual(s["rate_limit"]["utilization"], {"five_hour": 0.5})
+        self.assertIsNone(s["tokens"])
 
     def test_interrupted_stream_keeps_last_known_usage_or_unknown(self):
         init = {"type": "system", "subtype": "init", "apiKeySource": "none"}
@@ -704,7 +764,10 @@ class DerivedImageTests(unittest.TestCase):
             with self.assertRaises(BenchError):
                 images._derived_dockerfile("reg/img@sha256:" + "a" * 64, ("/opt/../etc",))
         instructions = [ln.split()[0] for ln in text.splitlines() if ln and ln[0] != "#"]
-        self.assertEqual(set(instructions), {"FROM", "COPY", "ENV", "USER", "WORKDIR"})
+        self.assertEqual(
+            set(instructions), {"FROM", "COPY", "ENV", "HEALTHCHECK", "USER", "WORKDIR"}
+        )
+        self.assertIn("\nHEALTHCHECK NONE\n", text)
         self.assertIn('ENV PATH="/opt/claude:/opt/codex/bin:/opt/venv/bin:/usr/bin:/bin"', text)
         self.assertIn("FROM swe-bench-src:", text)
         self.assertIn('ENV PYTHONPATH="/work/repo"', text)

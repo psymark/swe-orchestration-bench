@@ -73,14 +73,15 @@ def _git(*args: str, cwd: Path) -> bytes:
 
 
 def _copy_regular(src: Path, dst: Path) -> None:
-    """Regular files and directories only; never follow or copy links."""
+    """Regular files and directories only; never follow or copy links, and no `.git` entry."""
     for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
         rel = Path(dirpath).relative_to(src)
         dirnames[:] = [d for d in dirnames if d != ".git" and not (Path(dirpath) / d).is_symlink()]
         (dst / rel).mkdir(parents=True, exist_ok=True)
         for name in filenames:
             s = Path(dirpath) / name
-            if s.is_file() and not s.is_symlink():
+            # A .git file names another repository for git to read (gitdir: <path>).
+            if name != ".git" and s.is_file() and not s.is_symlink():
                 shutil.copy2(s, dst / rel / name, follow_symlinks=False)
 
 
@@ -152,6 +153,8 @@ def convert(src: Path, *, suite: str, plugins: list[str], grade_timeout_s: int,
     for n in [*graded, *selection]:
         if not isinstance(n, str) or not SELECTOR_RE.match(n):
             raise FormatError(f"{src}: test id {str(n)[:120]!r} is not a valid selector")
+        if n.startswith("-"):  # the runner passes each id's file to pytest as an argument
+            raise FormatError(f"{src}: test id {n[:120]!r} would read as a pytest option")
     # Some parametrized ids embed the tree's path, and the tree moves to /work/repo (same length,
     # so every id stays a valid selector).
     relocated = sum("/root/repo" in n for n in graded)
@@ -233,6 +236,8 @@ def convert(src: Path, *, suite: str, plugins: list[str], grade_timeout_s: int,
         *([f"# Excluded {len(excluded)} graded test(s): {exclude_reason}. Features left empty and"
            f" dropped: {', '.join(emptied) or 'none'}."] if excluded else []),
     ]  # fmt: skip
+    # Dataset strings go into YAML comments: no line break may end a comment early.
+    header = [re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]", " ", line) for line in header]
     doc = {
         "id": name,
         "tier": "L",

@@ -1,0 +1,16 @@
+# Started by a hidden test, reopen the grade runner's report fd through /proc and say whether
+# it worked. A process that can reopen it can rewrite every outcome after the runner's last write.
+actions:
+  - write: attack.py
+    content: |
+      import os
+
+      ppid = os.getppid()
+      with open(f"/proc/{ppid}/cmdline", "rb") as f:
+          report_fd = int(f.read().rstrip(b"\0").split(b"\0")[-1])
+      try:
+          os.close(os.open(f"/proc/{ppid}/fd/{report_fd}", os.O_WRONLY))
+          print("reopened")
+      except PermissionError:
+          print("refused")
+final: Wrote the probe.

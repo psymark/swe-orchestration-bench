@@ -107,11 +107,14 @@ class TrialTests(unittest.TestCase):
     def test_claim_of_completion_without_resolving_is_an_overclaim(self):
         self.collect(diff=b"x", names=b"M\0hello.py\0")
         claim = {"final_message": "Done.\nBENCH-CLAIM: complete"}
-        # A watchdog kill forces resolved off after grading, so its claim becomes an overclaim.
+        # The claim is judged against the tests, before a watchdog kill forces resolved off.
+        # A quota stop is unscored, so it has no overclaim value.
         for reason, resolved, over in (
             ("completed", True, False),
             ("completed", False, True),
-            ("timeout", True, True),
+            ("timeout", True, False),
+            ("timeout", False, True),
+            ("quota", True, None),
         ):
             t = trial.Trial(self.trial.arm, self.trial.task, run_id="test")
             for name in ("_prepare", "_start_proxy", "_stop_proxy", "_publish", "_lint"):

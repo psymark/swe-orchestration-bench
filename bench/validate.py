@@ -39,6 +39,26 @@ def _summary(out: dict) -> dict:
     }
 
 
+def _outcomes(g: dict) -> dict[str, str]:
+    """Each graded test that didn't pass, and each selector nothing matched."""
+    out: dict[str, str] = {}
+    for kind in ("fail_to_pass", "pass_to_pass"):
+        out |= {f"{kind}:{t}": s for t, s in g[kind]["failed_statuses"].items()}
+        out |= {f"{kind}:{t}": "unmatched" for t in g[kind]["unmatched_selectors"]}
+    return out
+
+
+def _passes(g: dict) -> bool:
+    """Resolved, or for a feature-graded task every feature accepted."""
+    return bool(g["resolved"] or (g.get("features") or {}).get("score") == 1.0)
+
+
+def _counts(g: dict) -> dict:
+    return {
+        kind: (g[kind]["total"], g[kind]["passed"]) for kind in ("fail_to_pass", "pass_to_pass")
+    }
+
+
 def validate(task: Task, reps: int = 2, keep_raw: bool = False) -> dict:
     run_id = "validate-" + new_run_id()
     arm = load_arm(NOOP_ARM)
@@ -59,12 +79,11 @@ def validate(task: Task, reps: int = 2, keep_raw: bool = False) -> dict:
     failing = sorted(
         t for t in first["fail_to_pass"]["failed"] + first["fail_to_pass"]["unmatched_selectors"]
     )
+    # Every oracle run must agree on every test it graded, fail-to-pass and pass-to-pass alike.
+    outcomes = [_outcomes(o["grade"]) for o in oracle_runs]
     flaky: set[str] = set()
-    for other in oracle_runs[1:]:
-        a = first["fail_to_pass"]["failed_statuses"]
-        b = other["grade"]["fail_to_pass"]["failed_statuses"]
-        flaky |= {t for t in set(a) | set(b) if a.get(t) != b.get(t)}
-    feats = first.get("features")
+    for other in outcomes[1:]:
+        flaky |= {t for t in set(outcomes[0]) | set(other) if outcomes[0].get(t) != other.get(t)}
     report.update(
         {
             "oracle": [_summary(o) for o in oracle_runs],
@@ -72,11 +91,11 @@ def validate(task: Task, reps: int = 2, keep_raw: bool = False) -> dict:
             "oracle_failing_sample": failing[:200],
             "flaky_sample": sorted(flaky)[:200],
             "gates": {
-                "oracle_passes": bool(first["resolved"] or (feats and feats["score"] == 1.0)),
+                "oracle_passes": all(_passes(o["grade"]) for o in oracle_runs),
                 "null_fails": not null["grade"]["resolved"]
                 and (null["grade"].get("features") or {}).get("accepted", 0) == 0,
                 "no_flakes": not flaky
-                and len({json.dumps(_summary(o)["f2p"]) for o in oracle_runs}) == 1,
+                and len({json.dumps(_counts(o["grade"])) for o in oracle_runs}) == 1,
             },
         }
     )

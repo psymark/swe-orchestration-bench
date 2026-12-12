@@ -19,7 +19,7 @@ from pathlib import Path
 from bench.arm import ID_RE
 from bench.errors import FormatError
 from bench.importers.nl2repo_pro import solution_patch
-from bench.paths import REPO_ROOT, check_relative, safe_join, tree_sha256
+from bench.paths import REPO_ROOT, check_relative, regular_file, safe_join, tree_sha256
 
 HERE = Path(__file__).resolve().parent
 DOCKERFILE_RE = re.compile(r"^FROM python:3\.13-slim(?:-bookworm)?\nWORKDIR /app\n?$")
@@ -51,11 +51,12 @@ def convert(src: Path, *, suite: str, grade_timeout_s: int, wall_minutes: int,
     if not DOCKERFILE_RE.match(docker):
         raise FormatError(f"{src}: the environment is more than python:3.13-slim with /app")
     tests_dir = safe_join(src, "tests")
-    tests = (tests_dir / "test_outputs.py").read_text()
+    tests = regular_file(tests_dir, "test_outputs.py").read_text()
     names = TEST_FN_RE.findall(tests)
     if not names or "import pytest" in tests or "@pytest" in tests:
         raise FormatError(f"{src}: tests/test_outputs.py is not plain test functions")
     support = sorted(p.name for p in tests_dir.glob("*.py") if p.name != "test_outputs.py")
+    sources = {f: regular_file(tests_dir, f) for f in support}  # no links out of the dataset
     oracle = _oracle_files(safe_join(src, "solution/solve.sh").read_text())
     spec = safe_join(src, "instruction.md").read_text()
     edits = ["/app -> /work/repo in the spec and tests"]
@@ -71,7 +72,7 @@ def convert(src: Path, *, suite: str, grade_timeout_s: int, wall_minutes: int,
     (dest / "spec.md").write_text(spec.replace("/app", "/work/repo"))
     (dest / "hidden" / "test_outputs.py").write_text(tests.replace("/app/", "/work/repo/"))
     for f in support:
-        shutil.copyfile(tests_dir / f, dest / "hidden" / f)
+        shutil.copyfile(sources[f], dest / "hidden" / f)
     shutil.copy2(HERE / "function_run_tests.py", dest / "hidden" / "run_tests.py")
     (dest / "hidden" / "run_tests.json").write_text(
         json.dumps({"module": "test_outputs.py", "copy_to_repo": support}, indent=1)

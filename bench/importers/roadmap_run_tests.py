@@ -3,12 +3,14 @@
 Runs in the grading container as the bench user, from the patched tree (cwd). Like the source's
 tests/test.sh, it runs each target's test file in its own pytest process, so a crash in one
 target can't sink another. Each child gets a pipe of its own and writes one JSON line per test;
-only this parent holds the report fd, in the last argument. pytest runs with an empty config
-from hidden/ and its root there, as the source ran it from /tests, so no config or conftest.py
-in the agent's tree takes part. The agent's tree is imported through PYTHONPATH, ahead of the
+only this parent holds the report fd, in the last argument, and it is not dumpable, so no
+child can reopen the fd through /proc. pytest runs with an empty config from hidden/ and its
+root there, as the source ran it from /tests, so no config or conftest.py in the agent's tree
+takes part. The agent's tree is imported through PYTHONPATH, ahead of the
 copy the image installed at /app; the runner logs which one Python finds.
 """
 
+import ctypes
 import json
 import os
 import subprocess
@@ -16,6 +18,10 @@ import sys
 import threading
 from pathlib import Path
 
+# The tests run the agent's code as this same user. Without this, a process they start could
+# reopen the report fd through /proc/<pid>/fd and rewrite the outcomes (DESIGN §6).
+if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE to 0
+    raise OSError(ctypes.get_errno(), "cannot protect the grade runner")
 fd = int(sys.argv[-1])
 os.set_inheritable(fd, False)
 hidden = Path(os.environ["BENCH_HIDDEN"])

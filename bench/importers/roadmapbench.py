@@ -21,7 +21,7 @@ from pathlib import Path
 from bench import sandbox
 from bench.arm import ID_RE
 from bench.errors import FormatError
-from bench.paths import REPO_ROOT, safe_join, tree_sha256
+from bench.paths import REPO_ROOT, regular_file, safe_join, tree_sha256
 from bench.task import IMAGE_RE
 
 HERE = Path(__file__).resolve().parent
@@ -33,12 +33,12 @@ MAX_BASE_BYTES = 512 << 20
 def _base_tree(image: str, dest: Path) -> None:
     """Copy the image's /app out without starting a container: regular files and directories
     only, no .git (§3.4: a fresh single-commit repo), extraction filtered as data."""
-    cp = sandbox.docker("create", "--network", "none", image, timeout=120)
+    cp = sandbox.docker("create", "--pull", "never", "--network", "none", image, timeout=120)
     ctr = cp.stdout.decode().strip()
     try:
         data = sandbox.docker("cp", f"{ctr}:/app", "-", timeout=600).stdout
     finally:
-        sandbox.docker("rm", ctr, check=False)
+        sandbox.docker("rm", "-v", ctr, check=False)
     if len(data) > MAX_BASE_BYTES:
         raise FormatError(f"{image}: /app is larger than {MAX_BASE_BYTES} bytes")
     with tarfile.open(fileobj=io.BytesIO(data)) as tf:
@@ -77,7 +77,8 @@ def convert(
     if image.split("@")[0].removeprefix("docker.io/") != expected:
         raise FormatError(f"{image} is not the task's image {expected}")
     tests_dir = safe_join(src, "tests")
-    files = sorted(p.name for p in tests_dir.iterdir() if TEST_RE.match(p.name) and p.is_file())
+    files = sorted(p.name for p in tests_dir.iterdir() if TEST_RE.match(p.name))
+    sources = {f: regular_file(tests_dir, f) for f in files}  # no links out of the dataset
     if not files:
         raise FormatError(f"{src}: no test_NN_*.py files under tests/")
 
@@ -89,12 +90,14 @@ def convert(
     _base_tree(image, dest / "repo")
     (dest / "hidden" / "pytest.ini").write_text("[pytest]\n")
     for f in files:
-        shutil.copyfile(tests_dir / f, dest / "hidden" / f)
+        shutil.copyfile(sources[f], dest / "hidden" / f)
     shutil.copy2(HERE / "roadmap_run_tests.py", dest / "hidden" / "run_tests.py")
     (dest / "hidden" / "run_tests.json").write_text(
         json.dumps({"files": files, "package": package, "file_timeout_s": file_timeout_s}, indent=1)
     )
-    features = {f"target-{f[5:7]}": [f] for f in files}
+    features: dict[str, list[str]] = {}
+    for f in files:  # a target with two test files is one feature
+        features.setdefault(f"target-{f[5:7]}", []).append(f)
     (dest / "hidden" / "features.json").write_text(json.dumps({"features": features}, indent=1))
     shutil.copyfile(safe_join(src, "solution/changes.patch"), dest / "solution" / "solution.patch")
     (dest / "spec.md").write_text(safe_join(src, "instruction.md").read_text())

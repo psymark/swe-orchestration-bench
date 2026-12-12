@@ -30,6 +30,15 @@ def safe_join(root: Path, rel: str) -> Path:
     return full
 
 
+def regular_file(root: Path, rel: str) -> Path:
+    """safe_join for dataset content that must be a regular file. The entry itself may not be a
+    link, not even one that stays inside root."""
+    full = safe_join(root, rel)
+    if (root / rel).is_symlink() or not full.is_file():
+        raise UnsafePathError(f"{rel!r} under {root} is not a regular file")
+    return full
+
+
 def check_relative(rel: str) -> str:
     """Validate a relative path used in a container (no root, no `..`); return it normalised."""
     if not isinstance(rel, str) or not rel or "\x00" in rel or "\n" in rel:

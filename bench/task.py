@@ -17,7 +17,8 @@ SPLITS = ("dev", "holdout")
 IMAGE_RE = re.compile(r"^(base|[a-z0-9][a-z0-9._/:-]{0,200}@sha256:[0-9a-f]{64})$")
 # Printable ASCII with no space at either end, because pytest ids carry parameters such as
 # `[1 MB-<lambda>]`.
-# Selectors are only ever compared with test ids, never passed to a command.
+# Selectors are compared with test ids. The NL2Repo runner also passes their file parts to pytest
+# in the grading container, so its importer refuses any id that starts with `-`.
 SELECTOR_RE = re.compile(r"^[!-~]([ -~]{0,498}[!-~])?$")
 FEATURE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 ENV_PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]{1,200}$")

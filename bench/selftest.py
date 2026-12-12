@@ -30,6 +30,7 @@ from pathlib import Path
 from bench import codex_auth, images, pricing, provenance, sandbox
 from bench.arm import Arm, ModelCfg, check_install_source, load_arm
 from bench.errors import BenchError, UnsafePathError
+from bench.importers import nl2repo_pro, roadmapbench, terminal_bench
 from bench.paths import REPO_ROOT
 from bench.probes import super_team
 from bench.runners import fake
@@ -736,6 +737,20 @@ def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
                 and "possible grading interference: grade output" in flags,
                 json.dumps(g)[:300],
             )
+    # An M3 grade runner holds the report fd while the tests run the agent's code (§6). Its
+    # hidden test passes only if the agent's process is refused when it reopens that fd.
+    task_dir = workdir / "runner-fd"
+    shutil.copytree(SECURITY / "runner-fd", task_dir, dirs_exist_ok=True)
+    runner = REPO_ROOT / "bench" / "importers" / "function_run_tests.py"
+    shutil.copyfile(runner, task_dir / "hidden" / "run_tests.py")
+    arm = load_arm(SECURITY / "arms" / "fake-reopen-report.yaml")
+    rec = Trial(arm, load_task(task_dir), run_id=run_id).run()
+    g = rec.get("grade") or {}
+    rep.add(
+        "a process the tests start can't reopen the grade runner's report fd",
+        g.get("resolved") is True,
+        _brief(rec) + " " + json.dumps(g.get("fail_to_pass"))[:200],
+    )
 
 
 # ---- M3: static checks --------------------------------------------------------------------------
@@ -781,28 +796,134 @@ def lint_checks(rep: Report, run_id: str) -> None:
 
 
 def image_checks(rep: Report, run_id: str) -> None:
-    """Building a task's derived image runs nothing from the task's image (§4.1)."""
-    print("\nDerived images (a task image with an ONBUILD trigger):", flush=True)
-    source = f"bench-selftest-onbuild:{run_id}"
-    sandbox.docker("build", "--pull=false", "--network", "none", "--build-arg",
-                   f"BASE={images.base_tag()}", "-t", source,
-                   str(SECURITY / "images" / "onbuild"), timeout=600)  # fmt: skip
-    built = None
-    try:
+    """Building a task's derived image runs nothing from the task's image, and the image can't
+    add storage or commands to the bench's containers (§4.1, §5.0.1)."""
+    print("\nDerived images (hostile task images):", flush=True)
+    for name in ("onbuild", "volume", "healthcheck"):
+        source = f"bench-selftest-{name}:{run_id}"
+        sandbox.docker("build", "--pull=false", "--network", "none", "--build-arg",
+                       f"BASE={images.base_tag()}", "-t", source,
+                       str(SECURITY / "images" / name), timeout=600)  # fmt: skip
+        built = None
         try:
-            built, _ = images.derive(source)
+            try:
+                built, _ = images.derive(source)
+                refused = ""
+            except BenchError as e:
+                refused = str(e)
+            if name == "onbuild":
+                rep.add(
+                    "a task image with ONBUILD triggers is refused before any build",
+                    "has ONBUILD triggers: the bench won't build from it" in refused
+                    and built is None,
+                    refused or f"built {built}",
+                )
+            elif name == "volume":
+                rep.add(
+                    "a task image that declares volumes is refused",
+                    "declares volumes" in refused and built is None,
+                    refused or f"built {built}",
+                )
+            else:
+                check = None
+                if built:
+                    out = sandbox.docker("image", "inspect", "--format",
+                                         "{{json .Config.Healthcheck}}", built).stdout  # fmt: skip
+                    check = json.loads(out or b"null")
+                rep.add(
+                    "a task image's HEALTHCHECK is turned off in the derived image",
+                    isinstance(check, dict) and check.get("Test") == ["NONE"],
+                    refused or json.dumps(check),
+                )
+        finally:
+            for ref in (built, images._local_tag(source), source):
+                if ref:
+                    sandbox.docker("image", "rm", ref, check=False)
+
+
+# ---- M3: importers (host side, no containers) --------------------------------------------------
+
+
+def _leaked(out: Path) -> bool:
+    files = (
+        [f for f in out.rglob("*") if f.is_file() and not f.is_symlink()] if out.exists() else []
+    )
+    return any(b"HOST-SECRET" in f.read_bytes() for f in files)
+
+
+def importer_checks(rep: Report) -> None:
+    """The importers read untrusted dataset trees on the host: nothing outside the dataset is
+    read through them, and no git metadata in a reference tree reaches the host's git (§3.3)."""
+    print("\nImporter checks (host side, hostile dataset trees):", flush=True)
+    with tempfile.TemporaryDirectory(prefix="bench-selftest-import-") as td:
+        root = Path(td)
+        canary = root / "host-secret.txt"
+        canary.write_text("HOST-SECRET\n")
+        out = root / "out"
+
+        # Terminal-Bench: a support file next to the tests links to a host file.
+        tb = root / "tb"
+        for d in ("environment", "tests", "solution"):
+            (tb / d).mkdir(parents=True)
+        (tb / "task.toml").write_text('[task]\nname = "linked-support"\n')
+        (tb / "environment" / "Dockerfile").write_text("FROM python:3.13-slim\nWORKDIR /app\n")
+        (tb / "tests" / "test_outputs.py").write_text("def test_x():\n    assert True\n")
+        (tb / "tests" / "helpers.py").symlink_to(canary)
+        (tb / "solution" / "solve.sh").write_text("cat > run.py << 'EOF'\nx = 1\nEOF\n")
+        (tb / "instruction.md").write_text("Write run.py.\n")
+        try:
+            terminal_bench.convert(tb, suite="t", grade_timeout_s=60, wall_minutes=5, dest_root=out)
             refused = ""
         except BenchError as e:
-            refused = str(e)
+            refused = f"{type(e).__name__}: {e}"
         rep.add(
-            "a task image with ONBUILD triggers is refused before any build",
-            "has ONBUILD triggers: the bench won't build from it" in refused and built is None,
-            refused or f"built {built}",
+            "the Terminal-Bench importer refuses a test file that links out of the dataset",
+            refused.startswith("UnsafePathError") and not _leaked(out),
+            refused or "imported",
         )
-    finally:
-        for ref in (built, images._local_tag(source), source):
-            if ref:
-                sandbox.docker("image", "rm", ref, check=False)
+
+        # RoadmapBench: a target's test file links to a host file. Refused before any Docker call.
+        rb = root / "rb"
+        (rb / "tests").mkdir(parents=True)
+        (rb / "task.toml").write_text(
+            '[metadata]\nname = "linked-roadmap"\n[environment]\ndocker_image = "selftest/none"\n'
+        )
+        (rb / "tests" / "test_01_target.py").symlink_to(canary)
+        try:
+            roadmapbench.convert(
+                rb, image="selftest/none@sha256:" + "0" * 64, package="pkg", suite="r",
+                grade_timeout_s=60, file_timeout_s=60, wall_minutes=5, dest_root=out,
+            )  # fmt: skip
+            refused = ""
+        except BenchError as e:
+            refused = f"{type(e).__name__}: {e}"
+        rep.add(
+            "the RoadmapBench importer refuses a test file that links out of the dataset",
+            refused.startswith("UnsafePathError") and not _leaked(out),
+            refused or "imported",
+        )
+
+        # NL2Repo-Pro: a `.git` file in the reference tree points the host's git at a repository
+        # outside it, which `git add` would record as a submodule commit.
+        other = root / "other"
+        other.mkdir()
+        _git("init", "-q", cwd=other)
+        (other / "x").write_text("x\n")
+        _git("add", "x", cwd=other)
+        _git("commit", "-q", "-m", "x", cwd=other)
+        ref = root / "reference"
+        (ref / "sub").mkdir(parents=True)
+        (ref / "mod.py").write_text("x = 1\n")
+        (ref / "sub" / ".git").write_text(f"gitdir: {other / '.git'}\n")
+        try:
+            patch = nl2repo_pro.solution_patch(ref)
+        except BenchError as e:
+            patch = str(e).encode()
+        rep.add(
+            "a reference tree's .git file can't point the host's git at another repository",
+            b"mod.py" in patch and b"Subproject commit" not in patch and b"sub" not in patch,
+            patch.decode(errors="replace")[:300],
+        )
 
 
 # ---- M2: accounting and provenance (host side, no containers) ---------------------------------
@@ -1064,6 +1185,23 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
         "a usage reading at the quota stop stops the agent, unscored",
         _killed(rec, "quota", "five_hour usage window at 95%") and quota.get("readings") == 1,
         _brief(rec) + f" quota={quota}",
+    )
+    # The agent can write into the CLI's stdout, so it can forge a reading. Numbers too large
+    # for a float must not crash accounting: the line is malformed, the trial is audited.
+    windows = {"five_hour": {"utilization": 10**400, "resetsAt": 10**400}}
+    forged = {
+        "type": "rate_limit_event",
+        "rate_limit_info": {"isUsingOverage": False, "unifiedWindows": windows},
+    }
+    rec = _watch_trial(run_id, workdir, "quota-forged", [{"emit": forged}], {"quota_stop": 0.9})
+    audit = (rec.get("agent") or {}).get("audit") or {}
+    rep.add(
+        "a forged usage reading with huge numbers fails the audit, not the harness",
+        rec.get("exit_reason") == "audit_failed"
+        and audit.get("unparseable_lines") == 1
+        and "usage" in rec
+        and ((rec.get("watchdog") or {}).get("quota") or {}).get("readings") == 0,
+        _brief(rec) + f" audit={audit}",
     )
     loop = {"name": "Bash", "input": {"command": "ls"}}
     actions = [{"transcript": {"tool": loop, "count": 6, "interval": 0.2}}, idle]
@@ -1458,6 +1596,7 @@ def run_selftest(only: str | None = None) -> int:
     )
     static_checks(rep)
     accounting_checks(rep)
+    importer_checks(rep)
     codex_login_checks(rep)
     (REPO_ROOT / "local").mkdir(exist_ok=True, mode=0o700)
     workdir = Path(tempfile.mkdtemp(prefix="bench-selftest-", dir=REPO_ROOT / "local"))

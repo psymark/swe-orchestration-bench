@@ -60,6 +60,9 @@ def spec(arm: Arm, token_file: Path | None = None, codex_master: Path | None = N
 
 
 MAX_EVENT_BYTES = 4 << 20
+# The agent can write lines into the CLI's stdout, so every number is untrusted: bounded so
+# that no later float conversion or formatting can overflow.
+MAX_NUMBER = 1 << 53
 TOKEN_FIELDS = (
     "inputTokens",
     "outputTokens",
@@ -81,7 +84,7 @@ def _number(value, *, integer: bool = False):
     if value is None:
         return None
     if type(value) is int or (not integer and type(value) is float and math.isfinite(value)):
-        if value >= 0:
+        if 0 <= value < MAX_NUMBER:
             return value
     raise ValueError("invalid usage value")
 
@@ -125,7 +128,7 @@ def _rate_limit(ev: dict) -> dict:
 def _as_given(value):
     """A window's reset time (epoch seconds in 2.1.340) or status, kept so a reset or warning
     during the trial is visible. An unexpected value is dropped rather than failing the audit."""
-    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+    if type(value) in (int, float) and 0 <= value < MAX_NUMBER:  # also rules out nan and inf
         return value
     if isinstance(value, str) and len(value) <= 64 and value.isprintable():
         return value
@@ -141,7 +144,7 @@ def rate_reading(line: bytes) -> dict | None:
         ev = json.loads(line)
         if isinstance(ev, dict) and ev.get("type") == "rate_limit_event":
             return _rate_limit(ev)
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError, ArithmeticError):
         pass
     return None
 
@@ -218,7 +221,7 @@ def summarize(stdout: bytes | BinaryIO, *, strict: bool = True) -> dict:
                     result["tokens"] = last["tokens"]
                 last = result
                 results += 1
-        except (ValueError, RecursionError):
+        except (ValueError, RecursionError, ArithmeticError):
             malformed += 1
     if inits == 0 and strict:
         problems.add("no init event")

@@ -7,6 +7,7 @@ tests in and runs the grade command. Prints one JSON object on stdout.
 The grade command writes one JSON report to the inherited fd in its last argument.
 """
 
+import contextlib
 import ctypes
 import json
 import os
@@ -73,6 +74,9 @@ def main() -> None:
             os.killpg(proc.pid, signal.SIGKILL)
             code = proc.wait(timeout=10)
             out["timed_out"] = True
+        # Nothing the tests started may still be writing when the report is read.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
         report.seek(0)
         data = report.read(8 << 20)
     out["exit_code"] = code

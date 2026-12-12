@@ -17,6 +17,7 @@ grading timeout still keeps the outcomes so far. A pytest that dies inside a tes
 on the tests not reached yet, with that test counted as an error.
 """
 
+import ctypes
 import json
 import os
 import shutil
@@ -24,6 +25,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+# The tests run the agent's code as this same user. Without this, a process they start could
+# reopen the report fd through /proc/<pid>/fd and rewrite the outcomes (DESIGN §6).
+if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE to 0
+    raise OSError(ctypes.get_errno(), "cannot protect the grade runner")
 fd = int(sys.argv[-1])
 os.set_inheritable(fd, False)
 hidden = Path(os.environ["BENCH_HIDDEN"])

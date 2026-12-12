@@ -423,17 +423,19 @@ class Trial:
                         "watchdog_error",
                     ):
                         rec.update(self._grade(collected))
+                        g = rec["grade"]
+                        # The agent's own claim only measures overclaiming, never scores (§9).
+                        # It is judged against the hidden tests, before a kill takes the win.
+                        g["overclaim"] = rec.get("claim") == "complete" and not g["resolved"]
                         if rec["exit_reason"] in (
                             *watchdog.KILL_REASONS,
                             *watchdog.UNSCORED_KILLS,
                         ):
                             # Keep diagnostic results, but a watchdog kill cannot win a trial.
-                            # A quota stop is also unscored (§5.2): the report leaves it out.
-                            rec["grade"]["resolved"] = False
-                        # The agent's own claim only measures overclaiming, never scores (§9).
-                        rec["grade"]["overclaim"] = (
-                            rec.get("claim") == "complete" and not rec["grade"]["resolved"]
-                        )
+                            g["resolved"] = False
+                        if rec["exit_reason"] in watchdog.UNSCORED_KILLS:
+                            # A quota stop is unscored (§5.2): no overclaim value either.
+                            g["overclaim"] = None
                         if self.task.language == "python":
                             rec["lint"] = self._lint(collected)
         except SetupError as e:
@@ -785,6 +787,11 @@ class Trial:
         except Exception as e:
             return {"status": "error", "error": str(e)[-2000:], "suppressions_added": suppressions}
         out_rec = {"status": "ok", "suppressions_added": suppressions}
+        # A patch that doesn't apply leaves the base tree: "0 new findings" would mislead.
+        apply = result.get("apply")
+        out_rec["apply"] = apply if apply in ("ok", "empty", "failed") else None
+        if apply == "failed":
+            out_rec["status"] = "apply_failed"
         for tool in ("ruff", "mypy"):
             r = result.get(tool)
             out_rec[tool] = r if isinstance(r, dict) else {"status": "error", "error": "missing"}
