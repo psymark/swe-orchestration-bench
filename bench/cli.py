@@ -107,6 +107,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             keep_raw=args.keep_raw,
             claude_token_file=args.claude_token_file,
             codex_master=args.codex_home / "auth.json" if args.codex_home else None,
+            limits={"quota_stop": args.quota_stop / 100 if args.quota_stop < 100 else None},
         )
         rec = Trial(arm, task, run_id=run_id, rep=rep, opts=opts).run()
         g = rec.get("grade") or {}
@@ -209,6 +210,15 @@ def main(argv: list[str] | None = None) -> int:
         "--keep-raw",
         action="store_true",
         help="keep unredacted outputs in local/trials/ (they may contain secrets)",
+    )
+    run.add_argument(
+        "--quota-stop",
+        type=int,
+        choices=range(1, 101),
+        default=90,
+        metavar="PERCENT",
+        help="stop a trial, unscored, when a Claude usage window reaches this percent "
+        "(default 90; 100 turns the stop off)",
     )
     run.set_defaults(fn=cmd_run)
     st = sub.add_parser("selftest", help="prove the sandbox holds (no credentials, no model calls)")

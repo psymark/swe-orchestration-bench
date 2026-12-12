@@ -1048,6 +1048,23 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
     rep.add(
         "an idle agent is stopped as stalled", _killed(rec, "stall", "no new tokens"), _brief(rec)
     )
+    # The quota stop (§5.2): the CLI's own usage reading reaches the user's reserve.
+    windows = {
+        "five_hour": {"utilization": 0.95, "resetsAt": 1797020400, "status": "allowed"},
+        "seven_day": {"utilization": 0.2},
+    }
+    reading = {
+        "type": "rate_limit_event",
+        "rate_limit_info": {"isUsingOverage": False, "unifiedWindows": windows},
+    }
+    actions = [{"emit": reading}, idle]
+    rec = _watch_trial(run_id, workdir, "quota", actions, {"stall_s": 600, "quota_stop": 0.9})
+    quota = (rec.get("watchdog") or {}).get("quota") or {}
+    rep.add(
+        "a usage reading at the quota stop stops the agent, unscored",
+        _killed(rec, "quota", "five_hour usage window at 95%") and quota.get("readings") == 1,
+        _brief(rec) + f" quota={quota}",
+    )
     loop = {"name": "Bash", "input": {"command": "ls"}}
     actions = [{"transcript": {"tool": loop, "count": 6, "interval": 0.2}}, idle]
     rec = _watch_trial(run_id, workdir, "loop", actions, {"stall_s": 600, "max_repeat": 5})

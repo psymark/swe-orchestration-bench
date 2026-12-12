@@ -478,6 +478,7 @@ class ClaudeRunnerTests(unittest.TestCase):
         )
         self.assertEqual(s["rate_limit"]["utilization"], {"five_hour": 0.57, "seven_day": 0.52})
         self.assertEqual(s["rate_limit"]["resets_at"], {"five_hour": 1700000000, "seven_day": None})
+        self.assertEqual(s["num_rate_events"], 3)
         one = claude_code.summarize(self._stream(init, rl(0.2, 0.3)))
         self.assertEqual(one["rate_limit_first"], one["rate_limit"])
         none = claude_code.summarize(self._stream(init))

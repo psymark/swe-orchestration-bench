@@ -154,6 +154,9 @@ def run_container(
                         break
                 if truncated:
                     break
+                # The watchdog reads the stdout file as it is written (the quota stop, §5.2).
+                out.flush()
+                err.flush()
                 if tick is not None and (killed := tick(out.tell() + err.tell())):
                     break
             # Both pipes closed. The container can still run, so keep the watchdog ticking.

@@ -60,7 +60,8 @@ PREAMBLE = (
 
 @dataclass
 class TrialOptions:
-    """Knobs for `bench selftest` only; real runs use the defaults."""
+    """Per-trial knobs. `bench run` sets the credentials, `keep_raw` and the quota stop; the
+    rest are for `bench selftest`."""
 
     extra_env: dict[str, str] = field(default_factory=dict)
     extra_allow: list[str] = field(default_factory=list)
@@ -71,7 +72,7 @@ class TrialOptions:
     claude_token_file: Path | None = None  # default: local/secrets/claude-oauth-token
     codex_master: Path | None = None  # default: local/secrets/codex-home/auth.json
     allowlist: list[str] | None = None  # self-tests only: replaces the runner's allowlist
-    limits: dict = field(default_factory=dict)  # watchdog.Limits overrides, for self-tests
+    limits: dict = field(default_factory=dict)  # watchdog.Limits overrides
 
 
 def new_run_id() -> str:
@@ -422,8 +423,12 @@ class Trial:
                         "watchdog_error",
                     ):
                         rec.update(self._grade(collected))
-                        if rec["exit_reason"] in watchdog.KILL_REASONS:
+                        if rec["exit_reason"] in (
+                            *watchdog.KILL_REASONS,
+                            *watchdog.UNSCORED_KILLS,
+                        ):
                             # Keep diagnostic results, but a watchdog kill cannot win a trial.
+                            # A quota stop is also unscored (§5.2): the report leaves it out.
                             rec["grade"]["resolved"] = False
                         # The agent's own claim only measures overclaiming, never scores (§9).
                         rec["grade"]["overclaim"] = (
@@ -617,10 +622,13 @@ class Trial:
             name, argv, env_file = self._agent_argv(
                 spec, seccomp, "agent", ["python3", "-I", "/bench/agent_entry.py", self.arm.runner]
             )
+            dog.watch_stream(self.raw / "agent" / "stdout")
             try:
                 res, out, _ = self._run("agent", name, argv, limits.wall_s, tick=dog.tick)
             finally:
                 env_file.unlink(missing_ok=True)
+                if dog.quota is not None:
+                    dog.quota.close()
             dog.poll()
         finally:
             monitor.stop()
@@ -636,7 +644,7 @@ class Trial:
             reason = "crash"
         with out.open("rb") as stream:
             summary = summarize(self.arm, stream)
-        if reason in (*watchdog.KILL_REASONS, "watchdog_error"):
+        if reason in (*watchdog.KILL_REASONS, *watchdog.UNSCORED_KILLS, "watchdog_error"):
             summary["tokens_complete"] = False
         if not summary["audit"]["ok"]:
             reason = "audit_failed"
