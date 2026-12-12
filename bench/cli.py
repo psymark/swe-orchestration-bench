@@ -55,6 +55,20 @@ def cmd_import_nl2repo(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_import_terminal_bench(args: argparse.Namespace) -> int:
+    from bench.importers import terminal_bench
+
+    dest = terminal_bench.convert(
+        Path(args.src),
+        suite=args.suite,
+        grade_timeout_s=args.grade_timeout,
+        wall_minutes=args.wall_minutes,
+    )
+    t = load_task(dest)
+    print(f"converted {t.ref} into {dest}: {len(t.grade.fail_to_pass)} tests")
+    return 0
+
+
 def cmd_import_roadmap(args: argparse.Namespace) -> int:
     from bench.importers import roadmapbench
 
@@ -164,6 +178,14 @@ def main(argv: list[str] | None = None) -> int:
     tr.add_argument("--file-timeout", type=int, default=600)
     tr.add_argument("--wall-minutes", type=int, default=240)
     tr.set_defaults(fn=cmd_import_roadmap)
+    tt = task_sub.add_parser(
+        "import-terminal-bench", help="hand-convert one small Terminal-Bench 2.1 Python task"
+    )
+    tt.add_argument("src", help="the task directory (holds task.toml)")
+    tt.add_argument("--suite", default="terminal-bench")
+    tt.add_argument("--grade-timeout", type=int, default=300)
+    tt.add_argument("--wall-minutes", type=int, default=30)
+    tt.set_defaults(fn=cmd_import_terminal_bench)
     run = sub.add_parser("run", help="run trials of one arm on one task")
     run.add_argument("--arm", required=True, help="arm id or path")
     run.add_argument("--task", required=True, help="<suite>/<id> or a task directory")
