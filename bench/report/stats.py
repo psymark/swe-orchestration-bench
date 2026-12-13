@@ -108,6 +108,30 @@ def paired_bootstrap(
     }
 
 
+def task_mean(
+    per_task: dict[str, Sequence[float]], draws: int, seed: int
+) -> tuple[float, float | None, float | None] | None:
+    """One arm's mean over tasks (each task's mean weighs the same) with the same two-stage
+    percentile bootstrap as paired_bootstrap: tasks with replacement, then trials within each.
+    Returns (point, low, high), or None without values."""
+    tasks = sorted(t for t, v in per_task.items() if v)
+    if not tasks:
+        return None
+    point = sum(sum(per_task[t]) / len(per_task[t]) for t in tasks) / len(tasks)
+    rng = random.Random(seed)  # noqa: S311 - a reproducible resample, not a secret
+    values = []
+    for _ in range(draws):
+        total = 0.0
+        for _ in tasks:
+            v = per_task[tasks[rng.randrange(len(tasks))]]
+            total += sum(v[rng.randrange(len(v))] for _ in v) / len(v)
+        values.append(total / len(tasks))
+    values.sort()
+    if not values:
+        return point, None, None
+    return point, percentile(values, 0.025), percentile(values, 0.975)
+
+
 def difference(a: float, b: float) -> float:
     return b - a
 

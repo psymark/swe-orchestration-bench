@@ -235,6 +235,9 @@ class TrialRow:
 
 def _lint(rec: dict) -> tuple[dict[str, dict], int | None]:
     out = {}
+    # When the patch didn't apply, the tools ran on the unpatched tree and report 0 new
+    # findings; the run as a whole carries the real status (§6 step 4b).
+    overall = text(dig(rec, "lint", "status"), 20)
     for tool in LINT_TOOLS:
         doc = dig(rec, "lint", tool)
         if not isinstance(doc, dict):
@@ -245,8 +248,9 @@ def _lint(rec: dict) -> tuple[dict[str, dict], int | None]:
             for k, v in list(by_code.items())[:200]:
                 if isinstance(k, str) and count(v) is not None:
                     codes[clean(k, 40)] = v
+        status = text(doc.get("status"), 20) or "unknown"
         out[tool] = {
-            "status": text(doc.get("status"), 20) or "unknown",
+            "status": overall if overall not in (None, "ok") else status,
             "new": count(doc.get("new_total")),
             "by_code": codes,
             "findings": [
@@ -387,6 +391,24 @@ def _real_dir(p: Path) -> bool:
         return False
 
 
+def real_path(base: Path, *parts: str, final: str = "dir") -> Path | None:
+    """base/parts when no component below base is a link and the last one is a real directory
+    (final="dir") or regular file (final="file"); else None. Trial directories hold agent-written
+    files, so nothing under them is followed (DESIGN §13.5)."""
+    p = base
+    for i, part in enumerate(parts):
+        p = p / part
+        try:
+            mode = p.lstat().st_mode
+        except OSError:
+            return None
+        last = i == len(parts) - 1
+        want_file = last and final == "file"
+        if not (stat.S_ISREG(mode) if want_file else stat.S_ISDIR(mode)):
+            return None
+    return p
+
+
 def find_runs(root: Path, names: list[str]) -> list[Path]:
     """Run directories under root: the ones named, or every run but self-tests and validations."""
     if not _real_dir(root):
@@ -435,7 +457,17 @@ def load_trials(root: Path, runs: list[Path]) -> tuple[list[TrialRow], list[str]
             if not isinstance(rec, dict):
                 problems.append(f"{run.name}/{clean(name, 120)}: no readable record.json")
                 continue
+            missing = [k for k in ("arm", "task", "exit_reason") if text(rec.get(k)) is None]
+            if missing:
+                problems.append(f"{run.name}/{clean(name, 120)}: no {', '.join(missing)}")
+                continue
             row = parse_record(rec, d, f"{run.name}/{name}")
+            if row.scored and not row.graded:
+                # Every scored exit is graded (§6); only a run without grading lacks one.
+                problems.append(
+                    f"{run.name}/{clean(name, 120)}: exit {row.exit_reason} but no grade"
+                )
+                continue
             if row.key in trials:
                 problems.append(f"{run.name}/{clean(name, 120)}: trial {row.trial_id} seen before")
                 continue

@@ -16,12 +16,13 @@ timestamp outside the trial's own start and end (from the harness's record) is d
 from __future__ import annotations
 
 import os
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from bench.probes import super_team
-from bench.report.records import TrialRow, clean, dig, epoch, read_json
+from bench.report.records import TrialRow, clean, dig, epoch, read_json, real_path
 from bench.usage import _jsonl
 
 MAX_FILES = 2_000
@@ -30,6 +31,9 @@ MAX_BARS = 200
 SLACK_S = 300.0  # timestamps this far outside the trial's own start and end are dropped
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 REPO = "/work/repo/"
+# Product code: the repo and codex-delegate's worktrees beside it (§6), not the super team's own
+# checkpoint directory.
+PRODUCT = re.compile(r"/work/(repo|wt-[^/]+)/(?!\.super-team(/|$))")
 
 
 @dataclass
@@ -50,6 +54,7 @@ class Timeline:
     worker_s: float = 0.0
     steps: list[tuple[float, int]] = field(default_factory=list)
     subagent_types: Counter = field(default_factory=Counter)
+    workers: int = 0  # every worker found, also when the chart shows fewer (MAX_BARS)
     codex_turns: int = 0
     takeovers: int = 0
     dropped_timestamps: int = 0
@@ -60,13 +65,10 @@ class Timeline:
         return max(0.0, self.end - self.start)
 
     @property
-    def workers(self) -> int:
-        return sum(1 for b in self.bars if b.kind != "main")
-
-    @property
     def mean_concurrency(self) -> float | None:
-        """Time-weighted mean of running workers over the agent's whole span."""
-        return self.worker_s / self.span_s if self.span_s > 0 else None
+        """Time-weighted mean of running workers over the agent's whole span; None without
+        workers."""
+        return self.worker_s / self.span_s if self.span_s > 0 and self.workers else None
 
 
 class _Reader:
@@ -112,11 +114,18 @@ def _rel(results_root: Path, path: str) -> str:
 
 def _attempt_labels(collected: Path) -> dict[str, str]:
     """agent_id → "role lane" from each collected super team checkpoint."""
-    root = collected / "probes" / "super-team"
     out: dict[str, str] = {}
-    if not root.is_dir() or root.is_symlink():
+    root = real_path(collected, "probes", "super-team")
+    if root is None:
         return out
-    for path in sorted(root.glob("*/state.yaml"))[: super_team.MAX_FILES]:
+    try:
+        runs = sorted(os.listdir(root))[: super_team.MAX_FILES]
+    except OSError:
+        return out
+    for run in runs:
+        path = real_path(root, run, "state.yaml", final="file")
+        if path is None:
+            continue
         doc = super_team.load(path)
         if doc is None:
             continue
@@ -159,26 +168,26 @@ def _takeovers(ev: dict, seen: set[str]) -> int:
             continue
         if not path.startswith("/"):
             path = REPO + path
-        path = os.path.normpath(path)
-        if path.startswith(REPO) and not path.startswith(REPO + ".super-team"):
+        if PRODUCT.match(os.path.normpath(path)):
             n += 1
     return n
 
 
 def build(trial: TrialRow, results_root: Path) -> Timeline | None:
     """The trial's timeline, or None when it left no timestamped transcript or rollout."""
-    collected = trial.dir / "collected"
-    if not collected.is_dir() or collected.is_symlink():
+    collected = real_path(trial.dir, "collected")
+    if collected is None:
         return None
     reader = _Reader(trial)
     tl = Timeline()
     labels = _attempt_labels(collected)
     seen_tools: set[str] = set()
-    projects = collected / "claude" / "projects"
-    files, over = _jsonl.jsonl_files(str(projects), MAX_FILES)
+    projects = real_path(collected, "claude", "projects")
+    files, over = _jsonl.jsonl_files(str(projects), MAX_FILES) if projects else ([], False)
     tl.truncated |= over
     for path in files:
-        is_sub = f"{os.sep}subagents{os.sep}" in path
+        # <project>/<session>/subagents/agent-<id>.jsonl, by its place below projects/ only.
+        is_sub = "subagents" in Path(os.path.relpath(path, projects)).parts[:-1]
         first = last = None
         for ev, t in reader.events(path):
             if not is_sub:
@@ -200,7 +209,8 @@ def build(trial: TrialRow, results_root: Path) -> Timeline | None:
             )
         else:
             tl.bars.append(Bar("main", "main session", first, last, _rel(results_root, path)))
-    rollouts, over = _jsonl.jsonl_files(str(collected / "codex" / "sessions"), MAX_FILES)
+    sessions = real_path(collected, "codex", "sessions")
+    rollouts, over = _jsonl.jsonl_files(str(sessions), MAX_FILES) if sessions else ([], False)
     tl.truncated |= over
     codex_kind = "main" if trial.runner == "codex" else "codex"
     for path in rollouts:
@@ -228,11 +238,11 @@ def build(trial: TrialRow, results_root: Path) -> Timeline | None:
     if not tl.bars:
         return None
     tl.bars.sort(key=lambda b: (b.kind != "main", b.start, b.label))
-    if len(tl.bars) > MAX_BARS:
-        tl.bars, tl.truncated = tl.bars[:MAX_BARS], True
     tl.start = min(b.start for b in tl.bars)
     tl.end = max(b.end for b in tl.bars)
-    _concurrency(tl)
+    _concurrency(tl)  # over every bar; only the chart is cut
+    if len(tl.bars) > MAX_BARS:
+        tl.bars, tl.truncated = tl.bars[:MAX_BARS], True
     return tl
 
 
@@ -241,6 +251,7 @@ def _concurrency(tl: Timeline) -> None:
     for b in tl.bars:
         if b.kind == "main":
             continue
+        tl.workers += 1
         tl.worker_s += b.end - b.start
         edges += [(b.start, 1), (b.end, -1)]
     edges.sort()  # at one instant, ends come first: back-to-back workers don't overlap

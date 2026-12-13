@@ -14,8 +14,11 @@ from dataclasses import dataclass
 from itertools import combinations
 
 from bench.report import stats
-from bench.report.records import LINT_TOOLS, UNSCORED, TrialRow
+from bench.report.records import LINT_TOOLS, TrialRow
 from bench.report.timeline import Timeline
+
+# The built-in baselines (§2), in the order the report prefers one as the default baseline.
+BASELINES = ("solo-claude", "claude-autonomous", "solo-codex")
 
 
 @dataclass(frozen=True)
@@ -29,19 +32,30 @@ def _sum(values) -> float:
     return sum(v for v in values if v is not None)
 
 
-def pass_k(scored: list[TrialRow]) -> dict | None:
-    """pass@k and pass^k (§9), averaged over tasks, at the largest k every task reaches."""
+def common_k(trials: list[TrialRow]) -> int | None:
+    """One k for every arm, so pass@k compares: the median number of scored trials per task and
+    arm (the lower one of two). Cells with fewer are left out of pass@k and counted."""
+    cells = Counter((t.arm, t.task) for t in trials if t.scored)
+    if not cells:
+        return None
+    counts = sorted(cells.values())
+    return max(1, counts[(len(counts) - 1) // 2])
+
+
+def pass_k(scored: list[TrialRow], k: int | None) -> dict | None:
+    """pass@k and pass^k (§9) at k, averaged over the tasks with at least k scored trials."""
     per_task: dict[str, list[bool]] = defaultdict(list)
     for t in scored:
         per_task[t.task].append(t.resolved)
-    if not per_task:
+    if not per_task or k is None:
         return None
-    k = min(len(v) for v in per_task.values())
-    at = [stats.pass_at_k(len(v), sum(v), k) for v in per_task.values()]
-    hat = [stats.pass_hat_k(len(v), sum(v), k) for v in per_task.values()]
+    kept = [v for v in per_task.values() if len(v) >= k]
+    at = [stats.pass_at_k(len(v), sum(v), k) for v in kept]
+    hat = [stats.pass_hat_k(len(v), sum(v), k) for v in kept]
     return {
         "k": k,
-        "tasks": len(per_task),
+        "tasks": len(kept),
+        "dropped": len(per_task) - len(kept),
         "pass_at_k": stats.mean([x for x in at if x is not None]),
         "pass_hat_k": stats.mean([x for x in hat if x is not None]),
     }
@@ -75,8 +89,21 @@ def lint_summary(scored: list[TrialRow], bars: dict[str, dict[str, int]]) -> dic
     return out
 
 
-def arm_summary(arm: str, trials: list[TrialRow], bars: dict[str, dict[str, int]]) -> dict:
+def arm_summary(
+    arm: str,
+    trials: list[TrialRow],
+    bars: dict[str, dict[str, int]],
+    k: int | None = None,
+    opts: Options | None = None,
+    index: int = 0,
+) -> dict:
+    opts = opts or Options()
     scored = [t for t in trials if t.scored]
+    per_task: dict[str, list[float]] = defaultdict(list)
+    for t in scored:
+        per_task[t.task].append(t.success)
+    # Primary success weighs each task the same (§10), with a two-stage bootstrap interval.
+    success = stats.task_mean(per_task, opts.draws, opts.seed - 1 - index)
     resolved = sum(t.resolved for t in scored)
     feat = [t for t in scored if t.feature_graded]
     feat_scores = [t.feature_score or 0.0 for t in feat]
@@ -103,12 +130,13 @@ def arm_summary(arm: str, trials: list[TrialRow], bars: dict[str, dict[str, int]
         "resolved": resolved,
         "resolve_rate": resolved / len(scored) if scored else None,
         "resolve_ci": stats.wilson(resolved, len(scored)),
-        "success": stats.mean([t.success for t in scored]),
+        "success": success[0] if success else None,
+        "success_ci": (success[1], success[2]) if success and success[1] is not None else None,
         "feature_trials": len(feat),
         "feature_score": stats.mean(feat_scores),
         "feature_range": (min(feat_scores), max(feat_scores)) if feat_scores else None,
         "partial": stats.mean([t.partial for t in scored if t.partial is not None]),
-        "pass_k": pass_k(scored),
+        "pass_k": pass_k(scored, k),
         "cost_mean": stats.mean(costs),
         "cost_median": stats.median(costs),
         "spend": spend,
@@ -156,11 +184,14 @@ def grid(trials: list[TrialRow], tasks: list[str], arms: list[str]) -> dict:
 
 
 def pareto(arms: list[dict]) -> set[str]:
-    """Arms no other arm beats: at least as successful for no more cost, better on one."""
+    """Arms no other arm beats: at least as successful for no more cost, better on one. An arm
+    with no success at all is never on the frontier, however cheap."""
     pts = [(a["arm"], a["cost_mean"], a["success"]) for a in arms]
     pts = [(n, c, s) for n, c, s in pts if c is not None and s is not None]
     front = set()
     for name, c, s in pts:
+        if s <= 0:
+            continue
         if not any(
             (c2 <= c and s2 >= s) and (c2 < c or s2 > s) for n2, c2, s2 in pts if n2 != name
         ):
@@ -178,17 +209,47 @@ METRICS = (
 )
 
 
-def comparisons(by_arm: dict[str, list[TrialRow]], opts: Options) -> list[dict]:
-    """Paired comparisons over shared tasks with a bootstrap over tasks (§10)."""
-    arms = sorted(by_arm)
-    if opts.baseline is not None and opts.baseline in by_arm:
-        pairs = [(opts.baseline, b) for b in arms if b != opts.baseline]
-    else:
-        pairs = list(combinations(arms, 2))
+def pick_baseline(
+    arms: list[dict], requested: str | None, front: set[str] | None = None
+) -> tuple[str | None, str]:
+    """(the arm the others are compared with, why it was picked): --baseline, else a built-in
+    baseline that ran, else the cheapest arm on the frontier (one with some success)."""
+    names = [a["arm"] for a in arms]
+    if requested is not None and requested in names:
+        return requested, "chosen with --baseline"
+    scored = {a["arm"] for a in arms if a["scored"]}
+    for b in BASELINES:
+        if b in scored:  # a baseline with only unscored trials compares with nothing
+            return b, "a built-in baseline (§2); pick another with --baseline"
+    for pool, why in (
+        ([a for a in arms if a["arm"] in (front or set())], "the cheapest arm on the frontier"),
+        (arms, "the cheapest arm"),
+    ):
+        costed = [a for a in pool if a["cost_mean"] is not None and a["scored"]]
+        if costed:
+            cheapest = min(costed, key=lambda a: (a["cost_mean"], a["arm"]))["arm"]
+            return cheapest, why + "; pick another with --baseline"
+    return (names[0], "the first arm") if names else (None, "")
+
+
+def comparisons(
+    by_arm: dict[str, list[TrialRow]],
+    opts: Options,
+    baseline: str | None = None,
+    cost: dict[str, float | None] | None = None,
+) -> list[dict]:
+    """Paired comparisons over shared tasks with a bootstrap over tasks (§10), for every pair.
+    A is the baseline in its pairs and the cheaper arm in the others, so a difference reads as
+    what B gains over A and a ratio as what it costs."""
+    cost = cost or {}
     out = []
-    for i, (a, b) in enumerate(pairs):
+    for i, pair in enumerate(combinations(sorted(by_arm), 2)):
+        if baseline in pair:
+            a, b = (baseline, pair[1] if pair[0] == baseline else pair[0])
+        else:
+            a, b = sorted(pair, key=lambda n: (cost.get(n) is None, cost.get(n) or 0.0, n))
         uses_codex = any("openai" in t.usd_vendor for t in by_arm[a] + by_arm[b])
-        row: dict = {"a": a, "b": b, "metrics": {}}
+        row: dict = {"a": a, "b": b, "baseline": baseline in pair, "metrics": {}}
         for j, (key, label, read, kind) in enumerate(METRICS):
             if key == "claude_usd" and not uses_codex:
                 continue
@@ -265,7 +326,9 @@ def process_by_arm(rows: list[dict]) -> dict[str, dict]:
             "mean_concurrency": m("mean_concurrency"),
             "overhead": m("overhead"),
             "takeovers": m("takeovers"),
-            "findings": m("findings") if any(r["probe"] for r in rs) else None,
+            "findings": stats.mean([r["findings"] for r in rs if r["probe"]])
+            if any(r["probe"] for r in rs)
+            else None,
         }
     return out
 
@@ -281,7 +344,11 @@ def summarize(
         by_arm[t.arm].append(t)
     arms = sorted(by_arm)
     tasks = sorted({t.task for t in trials})
-    summaries = [arm_summary(a, by_arm[a], bars) for a in arms]
+    k = common_k(trials)
+    summaries = [arm_summary(a, by_arm[a], bars, k, opts, i) for i, a in enumerate(arms)]
+    front = pareto(summaries)
+    baseline, why = pick_baseline(summaries, opts.baseline, front)
+    cost = {a["arm"]: a["cost_mean"] for a in summaries}
     proc = [process_row(t, timelines.get(t.key)) for t in trials]
     return {
         "arms": summaries,
@@ -289,13 +356,14 @@ def summarize(
         "tasks": tasks,
         "feature_tasks": sorted({t.task for t in trials if t.feature_graded}),
         "grid": grid(trials, tasks, arms),
-        "pareto": pareto(summaries),
-        "comparisons": comparisons(by_arm, opts),
+        "pareto": front,
+        "baseline": baseline,
+        "baseline_why": why,
+        "k": k,
+        "comparisons": comparisons(by_arm, opts, baseline, cost),
         "process": proc,
         "process_by_arm": process_by_arm(proc),
         "to_read": [t for t in trials if t.failed or t.overclaim is True or not t.scored],
-        "unscored_reasons": sorted({t.exit_reason for t in trials if not t.scored}),
-        "known_unscored": UNSCORED,
         "bars": bars,
         "exit_reasons": sorted({t.exit_reason for t in trials}),
         "draws": opts.draws,

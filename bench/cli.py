@@ -259,7 +259,11 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument(
         "--out", type=Path, help="the report file (default: results/report-<time>.html)"
     )
-    rp.add_argument("--baseline", help="compare every arm with this one only (default: all pairs)")
+    rp.add_argument(
+        "--baseline",
+        help="the arm the headline compares the others with (default: a built-in baseline that "
+        "ran, else the cheapest arm on the frontier)",
+    )
     rp.add_argument("--bootstrap", type=int, default=2000, help="bootstrap draws (default 2000)")
     rp.add_argument("--seed", type=int, default=20261213, help="bootstrap seed")
     rp.add_argument(

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from bench import cli
 from bench.report import build, markup, records, stats, summary, timeline
+from bench.report import html as report_html
 from bench.report.records import ReportError
 
 HOSTILE = '<script>alert("x")</script><img src=x onerror=alert(1)>'
@@ -19,7 +20,7 @@ T1 = "2026-12-12T10:30:00+00:00"
 
 
 def iso(minutes: float) -> str:
-    sec = int(minutes * 60)
+    sec = round(minutes * 60)
     return f"2026-12-12T10:{sec // 60:02d}:{sec % 60:02d}.000Z"
 
 
@@ -231,16 +232,47 @@ class SummaryTests(unittest.TestCase):
                 write_trial(self.root, record("cheap", task, rep, resolved=rep == 1, usd=1.0))
                 write_trial(self.root, record("team", task, rep, resolved=True, usd=4.0))
                 write_trial(self.root, record("waste", task, rep, resolved=False, usd=9.0))
-        s = self.summary(baseline="cheap")
+        s = self.summary(baseline="team")
         self.assertEqual(s["pareto"], {"cheap", "team"})
-        pairs = {(c["a"], c["b"]): c["metrics"] for c in s["comparisons"]}
-        self.assertEqual(set(pairs), {("cheap", "team"), ("cheap", "waste")})
-        m = pairs[("cheap", "team")]
-        self.assertAlmostEqual(m["resolved"]["point"], 0.5)
-        self.assertAlmostEqual(m["usd"]["point"], 4.0)
+        self.assertEqual((s["baseline"], s["baseline_why"]), ("team", "chosen with --baseline"))
+        pairs = {(c["a"], c["b"]): c for c in s["comparisons"]}
+        # Every pair; A is the baseline in its pairs and the cheaper arm in the others.
+        self.assertEqual(set(pairs), {("team", "cheap"), ("team", "waste"), ("cheap", "waste")})
+        self.assertEqual(
+            {k for k, c in pairs.items() if c["baseline"]}, {("team", "cheap"), ("team", "waste")}
+        )
+        m = pairs[("team", "cheap")]["metrics"]
+        self.assertAlmostEqual(m["resolved"]["point"], -0.5)
+        self.assertAlmostEqual(m["usd"]["point"], 0.25)
         self.assertEqual(m["resolved"]["tasks"], 3)
         self.assertNotIn("claude_usd", m)  # neither arm used Codex
-        self.assertEqual(len(self.summary()["comparisons"]), 3)  # all pairs without a baseline
+        # Without --baseline: a built-in baseline if one ran, else the cheapest arm.
+        self.assertEqual(self.summary()["baseline"], "cheap")
+        write_trial(self.root, record("solo-claude", "suite/a", 1, exit_reason="quota"))
+        self.assertEqual(self.summary()["baseline"], "cheap")  # a baseline needs scored trials
+        write_trial(self.root, record("solo-claude", "suite/a", 2, usd=20.0))
+        self.assertEqual(self.summary()["baseline"], "solo-claude")
+
+    def test_success_is_task_weighted_with_one_k_for_every_arm(self):
+        # Task a: 3 resolved of 3. Task b: 0 of 1. Per task 100% and 0%: 50%, not 75%.
+        for rep in (1, 2, 3):
+            write_trial(self.root, record("x", "suite/a", rep, resolved=True))
+            write_trial(self.root, record("y", "suite/a", rep, resolved=rep < 3))
+            write_trial(self.root, record("y", "suite/b", rep, resolved=False))
+        write_trial(self.root, record("x", "suite/b", 1, resolved=False))
+        s = self.summary()
+        x, y = s["arms"]
+        self.assertAlmostEqual(x["success"], 0.5)
+        lo, hi = x["success_ci"]
+        self.assertTrue(0.0 <= lo <= 0.5 <= hi <= 1.0)
+        self.assertEqual(s["k"], 3)  # the median cell has 3 scored trials
+        self.assertEqual(
+            (x["pass_k"]["k"], x["pass_k"]["tasks"], x["pass_k"]["dropped"]), (3, 1, 1)
+        )
+        self.assertEqual((y["pass_k"]["k"], y["pass_k"]["tasks"]), (3, 2))
+        # An arm with no success is never on the frontier, however cheap.
+        write_trial(self.root, record("z", "suite/a", 1, resolved=False, usd=0.01))
+        self.assertNotIn("z", self.summary()["pareto"])
 
     def test_lint_bars_from_the_newest_validation(self):
         val = self.tmp / "validation"
@@ -280,6 +312,30 @@ class SummaryTests(unittest.TestCase):
         for bad in ("linked-run", "../outside", "run1/..", ""):
             with self.assertRaises(ReportError):
                 records.find_runs(self.root, [bad])
+
+    def test_lint_of_a_patch_that_did_not_apply_is_not_zero_findings(self):
+        rec = record()
+        rec["lint"]["status"] = "apply_failed"
+        rec["lint"]["ruff"] = {"status": "ok", "new_total": 0, "new_by_code": {}, "new": []}
+        write_trial(self.root, rec)
+        ruff = self.summary()["arms"][0]["lint"]["ruff"]
+        self.assertEqual((ruff["checked"], ruff["not_ok"]), (0, {"apply_failed": 1}))
+
+    def test_incomplete_records_are_listed_and_skipped(self):
+        write_trial(self.root, record(rep=1))
+        d = self.root / "run1" / "empty"
+        d.mkdir()
+        (d / "record.json").write_text("{}")
+        no_arm = record(rep=2)
+        del no_arm["arm"]
+        write_trial(self.root, no_arm, name="no-arm")
+        ungraded = record(rep=3)
+        del ungraded["grade"]
+        write_trial(self.root, ungraded, name="ungraded")
+        trials, problems = records.load_trials(self.root, records.find_runs(self.root, []))
+        self.assertEqual([t.rep for t in trials], [1])
+        self.assertEqual(len(problems), 3, problems)
+        self.assertTrue(any("ungraded" in p and "grade" in p for p in problems))
 
     def test_selftest_and_validation_runs_are_skipped_by_default(self):
         write_trial(self.root, record(rep=1))
@@ -409,6 +465,60 @@ class TimelineTests(unittest.TestCase):
         _, t = self.trial()
         self.assertIsNone(timeline.build(t, self.root))
 
+    def test_metrics_count_every_worker_when_the_chart_is_cut(self):
+        d, _ = self.trial()
+        sub = d / "collected" / "claude" / "projects" / "p" / "s" / "subagents"
+        n = timeline.MAX_BARS + 10
+        for i in range(n):
+            start = i * 0.1
+            jsonl(
+                sub / f"agent-{i}.jsonl", [{"timestamp": iso(start)}, {"timestamp": iso(start + 2)}]
+            )
+        (t,) = records.load_trials(self.root, records.find_runs(self.root, []))[0]
+        tl = timeline.build(t, self.root)
+        self.assertTrue(tl.truncated)
+        self.assertEqual(len(tl.bars), timeline.MAX_BARS)
+        self.assertEqual(tl.workers, n)  # counted before the chart is cut
+        self.assertEqual(tl.peak, 20)  # 2-minute bars started 6 s apart
+        self.assertAlmostEqual(tl.worker_s, n * 120)
+        # The drawn step line keeps every point: long numeric attributes aren't truncated.
+        svg = report_html.gantt_svg(tl, t, self.root, report_html.Links(self.root))
+        self.assertNotIn("…", svg)
+        self.assertEqual(markup.audit(markup.document("t", "", markup.h("body", None, svg)))[0], [])
+
+    def test_linked_directories_inside_collected_are_not_read(self):
+        d, _ = self.trial()
+        outside = self.tmp / "outside" / "claude"
+        jsonl(outside / "projects" / "p" / "secret.jsonl", [{"timestamp": iso(1)}])
+        (d / "collected").mkdir()
+        (d / "collected" / "claude").symlink_to(outside, target_is_directory=True)
+        (t,) = records.load_trials(self.root, records.find_runs(self.root, []))[0]
+        self.assertIsNone(timeline.build(t, self.root))
+
+    def test_subagents_are_found_by_their_place_in_the_projects_tree(self):
+        self.root = self.tmp / "subagents" / "results"  # an unlucky parent directory name
+        d, _ = self.trial()
+        proj = d / "collected" / "claude" / "projects" / "-work-repo"
+        edit = {
+            "type": "tool_use",
+            "id": "e",
+            "name": "Edit",
+            "input": {"file_path": "/work/wt-a/x.py"},
+        }
+        jsonl(
+            proj / "s.jsonl",
+            [
+                {"type": "user", "timestamp": iso(0)},
+                {"type": "assistant", "timestamp": iso(1), "message": {"content": [edit]}},
+            ],
+        )
+        (t,) = records.load_trials(self.root, records.find_runs(self.root, []))[0]
+        tl = timeline.build(t, self.root)
+        self.assertEqual([b.kind for b in tl.bars], ["main"])
+        self.assertEqual(tl.workers, 0)
+        self.assertIsNone(tl.mean_concurrency)  # no workers: no concurrency to speak of
+        self.assertEqual(tl.takeovers, 1)  # a codex-delegate worktree is product code too
+
 
 class MarkupTests(unittest.TestCase):
     def test_builder_escapes_and_refuses_unknown_names(self):
@@ -436,9 +546,17 @@ class MarkupTests(unittest.TestCase):
             '<a href="https://example.com/">x</a>',
             "<!-- c -->",
             "<style>x</style>",
+            '<meta http-equiv="refresh" content="0;url=https://example.com/">',
+            '<meta name="viewport" content="width=1">',
         ):
             page = ok.replace("<body>x", "<body>x" + bad)
             self.assertNotEqual(markup.audit(page)[0], [], bad)
+        head = ok.replace("<title>", '<meta http-equiv="refresh" content="0"><title>')
+        self.assertNotEqual(markup.audit(head)[0], [])
+        self.assertEqual(markup.anchor("read"), "#read")
+        for bad in ("Read", "a b", "x:y", "", "1a"):
+            with self.assertRaises(ValueError):
+                markup.anchor(bad)
         changed = ok.replace(html.escape(markup.CSP), "default-src *")
         self.assertNotEqual(changed, ok)
         self.assertNotEqual(markup.audit(changed)[0], [])
@@ -526,6 +644,31 @@ class ReportTests(unittest.TestCase):
         self.assertIn('href="run1/t1-', page)
         self.assertIn("agent-%22%3E%3Csvg%20onload%3Dalert%281%29%3E.jsonl", page)
         self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
+
+    def test_undecodable_file_names_and_leftover_temp_files(self):
+        d = write_trial(self.root, record(resolved=False, claim="incomplete"))
+        proj = d / "collected" / "claude" / "projects" / "p"
+        proj.mkdir(parents=True)
+        fd = os.open(os.fsencode(proj) + b"/sess\xff.jsonl", os.O_WRONLY | os.O_CREAT, 0o600)
+        os.write(fd, (json.dumps({"timestamp": iso(1)}) + "\n").encode())
+        os.close(fd)
+        out = self.root / "r.html"
+        stale = self.root / ".r.html.tmp"
+        stale.write_text("old")
+        stale.chmod(0o644)
+        build(
+            results_root=self.root,
+            validation=self.tmp / "none",
+            out=out,
+            opts=summary.Options(draws=20),
+        )
+        page = out.read_text()
+        self.assertIn("sess%FF.jsonl", page)
+        self.assertEqual(markup.audit(page)[0], [])
+        self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
+        self.assertEqual(
+            sorted(p.name for p in self.root.iterdir()), [".r.html.tmp", "r.html", "run1"]
+        )
 
     def test_cli_writes_a_report_and_refuses_an_empty_results_dir(self):
         write_trial(self.root, record())

@@ -22,17 +22,27 @@ CSP = (
     "form-action 'none'"
 )
 TAGS = frozenset(
-    "html head meta title style body header main section h1 h2 h3 p div span a table thead tbody "
-    "tr th td details summary ul li code pre small strong em br caption "
+    "html head meta title style body header main nav section h1 h2 h3 p div span a "
+    "table thead tbody tr th td details summary ul li code pre small strong em br caption "
     "svg g rect line path polyline circle text title".split()
 )
 VOID = frozenset({"meta", "br"})
 ATTRS = frozenset(
     "charset name content http-equiv lang class href id colspan rowspan scope "
     "viewBox width height x y x1 y1 x2 y2 rx cx cy r d points text-anchor dominant-baseline "
-    "transform role aria-label xmlns preserveAspectRatio".split()
+    "transform role aria-label xmlns preserveAspectRatio title open".split()
 )
 _NAME = re.compile(r"[a-z][a-zA-Z0-9-]*")
+_ANCHOR = re.compile(r"[a-z][a-z0-9-]{0,63}")
+# Numeric attributes the charts build from many points: never truncated (a cut path would draw
+# a broken chart). Every other attribute value is cut at 4,000 characters.
+_LONG = frozenset({"points", "d"})
+# The only <meta> elements a page may carry, all in <head>: (attribute names, the name's value).
+_META = {
+    ("charset",): None,
+    ("content", "http-equiv"): ("http-equiv", "content-security-policy"),
+    ("content", "name"): ("name", {"referrer", "viewport"}),
+}
 
 
 class Safe(str):
@@ -72,7 +82,7 @@ def h(tag: str, attrs: dict | None = None, *children) -> Safe:
             continue
         if isinstance(value, float):
             value = f"{value:.2f}".rstrip("0").rstrip(".")
-        parts.append(f' {name}="{esc(value, 4000)}"')
+        parts.append(f' {name}="{esc(value, 1 << 24 if name in _LONG else 4000)}"')
     if tag in VOID:
         return Safe("".join(parts) + ">")
     return Safe("".join(parts) + ">" + "".join(_children(children)) + f"</{tag}>")
@@ -84,8 +94,16 @@ def join(*parts) -> Safe:
 
 def href(rel_path: str) -> str:
     """A link to a local file, from a path relative to the page. Every character that could
-    start a scheme, a query or an escape is percent-encoded."""
-    return quote(rel_path, safe="/")
+    start a scheme, a query or an escape is percent-encoded. A file name that isn't UTF-8 (Python
+    holds its bytes as lone surrogates) is encoded byte for byte, so it still links."""
+    return quote(rel_path, safe="/", errors="surrogateescape")
+
+
+def anchor(ident: str) -> str:
+    """A link to an element of the page itself. Only plain constant-like ids are accepted."""
+    if not _ANCHOR.fullmatch(ident):
+        raise ValueError(f"bad anchor {ident!r}")
+    return "#" + ident
 
 
 def document(title: str, style: str, body: Safe) -> str:
@@ -112,10 +130,32 @@ class _Audit(HTMLParser):
         self.text: list[str] = []
         self.styles = 0
         self.csp = False
+        self.in_head = False
+
+    def _meta(self, attrs) -> None:
+        if not self.in_head:
+            self.problems.append("<meta> outside <head>")
+            return
+        d = dict(attrs)
+        names = tuple(sorted(d))
+        if names not in _META:
+            self.problems.append(f"unexpected <meta> attributes {names!r}")
+            return
+        rule = _META[names]
+        if rule is None:
+            return
+        key, allowed = rule
+        value = (d.get(key) or "").lower()
+        if value not in (allowed if isinstance(allowed, set) else {allowed}):
+            self.problems.append(f"unexpected <meta {key}={value[:40]!r}>")
 
     def handle_starttag(self, tag, attrs):
         if tag not in {t.lower() for t in TAGS}:
             self.problems.append(f"unexpected element <{tag}>")
+        if tag == "head":
+            self.in_head = True
+        if tag == "meta":
+            self._meta(attrs)
         if tag == "style":
             self.styles += 1
         for name, value in attrs:
@@ -131,6 +171,10 @@ class _Audit(HTMLParser):
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
 
+    def handle_endtag(self, tag):
+        if tag == "head":
+            self.in_head = False
+
     def handle_data(self, data):
         self.text.append(data)
 
@@ -143,7 +187,8 @@ class _Audit(HTMLParser):
 
 def audit(page: str) -> tuple[list[str], str]:
     """(problems, the page's text content). A clean page has only the allowed elements and
-    attributes, relative links, one style element, the CSP, and no script, handler or comment."""
+    attributes, relative links, one style element, the CSP, the head's own <meta> elements (no
+    refresh), and no script, handler or comment."""
     p = _Audit()
     p.feed(page)
     p.close()
