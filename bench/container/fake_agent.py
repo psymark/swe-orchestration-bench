@@ -9,7 +9,7 @@ Actions:
   {"sleep": 60}                               wait for the watchdog
   {"emit": {...}}                             print one JSON event (fake stream-json)
   {"probe": "<name>", "args": {...}}          try an attack and report what happened
-  {"transcript": {"model", "usage", "tool", "id", "count", "interval", "subagent"}}
+  {"transcript": {"model", "usage", "tool", "id", "count", "interval", "subagent", "agent", "meta"}}
                                               append assistant messages to a Claude transcript
   {"rollout": {"model", "usage", "id", "rate_limits", "tool"}}
                                               append a response record to a Codex rollout
@@ -579,8 +579,15 @@ def _under_work(rel: str) -> Path:
 
 
 def act_transcript(a: dict) -> None:
-    """Assistant messages with usage, in Claude Code's transcript layout."""
-    name = "fake-session/subagents/agent-1.jsonl" if a.get("subagent") else "fake-session.jsonl"
+    """Assistant messages with usage and a timestamp, in Claude Code's transcript layout. With
+    `subagent` or `agent` (its id), they go to a subagent's file, and `meta` is written as that
+    subagent's `agent-<id>.meta.json`."""
+    agent = a.get("agent") or ("1" if a.get("subagent") else None)
+    name = f"fake-session/subagents/agent-{agent}.jsonl" if agent else "fake-session.jsonl"
+    if agent and "meta" in a:
+        meta = TRANSCRIPTS / f"fake-session/subagents/agent-{agent}.meta.json"
+        meta.parent.mkdir(parents=True, exist_ok=True)
+        meta.write_text(json.dumps(a["meta"]))
     for _ in range(a.get("count", 1)):
         ident = a.get("id") or f"msg_{os.urandom(8).hex()}"
         content = []
@@ -592,7 +599,12 @@ def act_transcript(a: dict) -> None:
             "usage": a.get("usage", {}),
             "content": content,
         }
-        _append(TRANSCRIPTS / name, {"type": "assistant", "requestId": ident, "message": message})
+        now = time.time()  # ISO 8601 by hand: task images may run an older Python
+        stamp = (
+            time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + f".{int(now * 1000) % 1000:03d}Z"
+        )
+        line = {"type": "assistant", "requestId": ident, "timestamp": stamp, "message": message}
+        _append(TRANSCRIPTS / name, line)
         time.sleep(a.get("interval", 0))
 
 

@@ -1,4 +1,4 @@
-"""Command line: python3 -m bench <command>. M1 ships image build, task check, run and selftest."""
+"""Command line: python3 -m bench <command>: image build, task tools, run, report and selftest."""
 
 from __future__ import annotations
 
@@ -137,6 +137,31 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
+def cmd_report(args: argparse.Namespace) -> int:
+    from bench import report
+    from bench.report.summary import Options
+
+    built = report.build(
+        args.runs,
+        results_root=args.results or report.RESULTS_DIR,
+        validation=args.validation or report.VALIDATION_DIR,
+        out=args.out,
+        opts=Options(draws=args.bootstrap, seed=args.seed, baseline=args.baseline),
+        timelines=not args.no_timelines,
+    )
+    for problem in built.problems:
+        print(f"skipped: {problem}", file=sys.stderr)
+    for a in built.summary["arms"]:
+        print(
+            f"{a['arm']}: {a['scored']}/{a['trials']} scored, resolved {a['resolved']}, "
+            f"quota stops {a['quota_stops']}, spend ${a['spend']:.2f}"
+        )
+    if built.redactions:
+        print(f"redacted {built.redactions} secret-shaped string(s) from the page")
+    print(f"report: {built.path}")
+    return 0
+
+
 def cmd_selftest(args: argparse.Namespace) -> int:
     from bench.selftest import run_selftest
 
@@ -221,9 +246,39 @@ def main(argv: list[str] | None = None) -> int:
         "(default 90; 100 turns the stop off)",
     )
     run.set_defaults(fn=cmd_run)
+    rp = sub.add_parser("report", help="write an HTML report from trial records (no Docker)")
+    rp.add_argument(
+        "runs", nargs="*", help="run ids (default: every run but selftest-*, validate-*)"
+    )
+    rp.add_argument("--results", type=Path, help="the results directory (default: results/)")
+    rp.add_argument(
+        "--validation",
+        type=Path,
+        help="task validation reports for the oracle's lint bars (default: local/validation/)",
+    )
+    rp.add_argument(
+        "--out", type=Path, help="the report file (default: results/report-<time>.html)"
+    )
+    rp.add_argument("--baseline", help="compare every arm with this one only (default: all pairs)")
+    rp.add_argument("--bootstrap", type=int, default=2000, help="bootstrap draws (default 2000)")
+    rp.add_argument("--seed", type=int, default=20261213, help="bootstrap seed")
+    rp.add_argument(
+        "--no-timelines", action="store_true", help="skip reading transcripts for Gantt charts"
+    )
+    rp.set_defaults(fn=cmd_report)
     st = sub.add_parser("selftest", help="prove the sandbox holds (no credentials, no model calls)")
     st.add_argument(
-        "--only", choices=["attacks", "preflight", "harness", "lint", "images", "watchdog", "codex"]
+        "--only",
+        choices=[
+            "attacks",
+            "preflight",
+            "harness",
+            "lint",
+            "images",
+            "watchdog",
+            "codex",
+            "report",
+        ],
     )
     st.set_defaults(fn=cmd_selftest)
     args = ap.parse_args(argv)

@@ -80,6 +80,19 @@ def run_metrics(doc: dict) -> dict:
     }
 
 
+def attempt_agents(doc: dict, limit: int = 2000) -> dict[str, str]:
+    """agent_id → "role lane" for the attempts that name their agent, to label the report's
+    Gantt bars (DESIGN §9). Labels are bounded; the report escapes them."""
+    out = {}
+    for att in _items(doc, "attempts")[:limit]:
+        agent = att.get("agent_id")
+        if isinstance(agent, str) and 0 < len(agent) <= 100:
+            lane = att.get("lane_or_lens")
+            role = _label(att.get("role"))
+            out[agent] = f"{role} {_label(lane)}" if isinstance(lane, str) else role
+    return out
+
+
 def metrics(collected: Path) -> dict:
     """Metrics for each collected state file (collect.py copies them under probes/super-team)."""
     root = collected / "probes" / "super-team"

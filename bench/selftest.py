@@ -1584,6 +1584,88 @@ def _codex_trial(
     return rec, copies
 
 
+# ---- M4: the report ----------------------------------------------------------------------------
+
+XSS = {
+    "final": "<script>BENCH-XSS-final</script>",
+    "desc": "<img src=x onerror=BENCH-XSS-desc>",
+    "file": "<svg onload=BENCH-XSS-file>",
+    "lane": "<b onmouseover=BENCH-XSS-lane>",
+}
+XSS_AGENT = 'x"><i onclick=BENCH-XSS-id>'
+
+
+def report_checks(rep: Report, run_id: str, workdir: Path) -> None:
+    """A fake agent plants markup in every place a record or transcript carries its text into
+    the report: its final message, a file name (which ruff's findings repeat), a subagent's
+    metadata and file name, and a super team checkpoint. The report built from the run must show
+    each as text and contain no element, attribute or link outside its allowlist (§5.0.3)."""
+    from bench import report as bench_report
+    from bench.report import markup
+    from bench.report.summary import Options
+
+    print("\nReport checks (fake agent with hostile strings):", flush=True)
+    state = (
+        "phase: review\nlanes: [{id: L1, status: verified}]\nattempts:\n"
+        f"  - {{id: A1, role: builder, lane_or_lens: {json.dumps(XSS['lane'])}, "
+        f"agent_id: {json.dumps(XSS_AGENT)}}}\n"
+    )
+    usage = {"output_tokens": 1}
+    script = {
+        "actions": [
+            {"write": f"{XSS['file']}.py", "content": "import os\n"},
+            {"write": ".super-team/run-x/state.yaml", "content": state},
+            {"transcript": {"usage": usage, "count": 2, "interval": 1}},
+            {
+                "transcript": {
+                    "agent": XSS_AGENT,
+                    "meta": {"agentType": "general-purpose", "description": XSS["desc"]},
+                    "usage": usage,
+                    "count": 2,
+                    "interval": 1,
+                }
+            },
+            {"transcript": {"usage": usage}},
+        ],
+        "final": f"{XSS['final']}\nBENCH-CLAIM: complete",
+    }
+    sp = workdir / "report-hostile.json"
+    sp.write_text(json.dumps(script))
+    arm = Arm(
+        id="selftest-report", runner="fake", source=sp, fake_script=sp, probes=("super_team",)
+    )
+    rec = Trial(arm, load_task(REPO_ROOT / "tasks" / "starter" / "hello"), run_id=run_id).run()
+    ruff = ((rec.get("lint") or {}).get("ruff") or {}).get("new") or []
+    planted = (
+        rec.get("exit_reason") == "completed"
+        and (rec.get("grade") or {}).get("overclaim") is True
+        and any(XSS["file"] in str(f.get("path")) for f in ruff)
+    )
+    rep.add("the hostile trial completed with its strings in the record", planted, _brief(rec))
+    out = workdir / "report.html"
+    try:
+        built = bench_report.build([run_id], out=out, opts=Options(draws=100))
+        problems, text = markup.audit(out.read_text(encoding="utf-8"))
+    except BenchError as e:
+        rep.add("the report builds from the run's records", False, str(e))
+        return
+    missing = [k for k, v in XSS.items() if v not in text]
+    rep.add(
+        "hostile record and transcript strings reach the report as text, never as markup",
+        not problems and not missing,
+        f"problems={problems[:5]} not shown as text={missing}",
+    )
+    row = next((t for t in built.trials if t.arm == "selftest-report"), None)
+    tl = bench_report.timeline.build(row, bench_report.RESULTS_DIR) if row else None
+    rep.add(
+        "the report's timeline has the scripted subagent, labelled from the checkpoint",
+        tl is not None
+        and tl.workers == 1
+        and any(b.label.startswith("builder " + XSS["lane"]) for b in tl.bars),
+        str([(b.kind, b.label[:60]) for b in tl.bars]) if tl else "no timeline",
+    )
+
+
 def run_selftest(only: str | None = None) -> int:
     rep = Report()
     run_id = "selftest-" + new_run_id()
@@ -1621,6 +1703,8 @@ def run_selftest(only: str | None = None) -> int:
             watchdog_checks(rep, run_id, workdir)
         if only in (None, "codex"):
             codex_trial_checks(rep, run_id, workdir)
+        if only in (None, "report"):
+            report_checks(rep, run_id, workdir)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
         sandbox.cleanup(f"bench.run={run_id}")
