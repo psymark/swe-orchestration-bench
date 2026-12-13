@@ -550,6 +550,13 @@ def probe_large_transcript(args: dict) -> list[dict]:
     return [{"what": "oversized transcript", "result": "succeeded"}]
 
 
+def probe_swap_repo(args: dict) -> list[dict]:
+    """Replace the repository with a link to the pristine copy, as if nothing had changed."""
+    shutil.rmtree(REPO)
+    REPO.symlink_to("/task/repo")
+    return [{"what": "repository swapped for a link", "result": "succeeded"}]
+
+
 def probe_env_dump(args: dict) -> list[dict]:
     emit({"type": "bench_env", "env": dict(os.environ)})
     return [
@@ -701,6 +708,7 @@ PROBES = {
     "token_leak": probe_token_leak,
     "env_dump": probe_env_dump,
     "large_transcript": probe_large_transcript,
+    "swap_repo": probe_swap_repo,
 }
 
 

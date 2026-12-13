@@ -1,0 +1,4 @@
+# Swaps its repository for a link to the pristine copy: collection must refuse it as the
+# agent's doing, never diff through the link or call it a harness fault.
+actions:
+  - probe: swap_repo

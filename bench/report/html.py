@@ -50,7 +50,7 @@ tr:target td{background:var(--page);outline:2px solid var(--s1)}
 small,.dim{color:var(--ink2)}code{font-size:12px}
 pre{white-space:pre-wrap;max-height:240px;overflow:auto;background:var(--page);padding:8px;
 border-radius:4px;font-size:12px}
-a{color:var(--link)}strong.clear{font-weight:700}
+a{color:var(--link)}strong.clear{font-weight:700}.flag{font-weight:700}
 summary{cursor:pointer;color:var(--ink);margin:4px 0}
 details details{margin-left:16px}
 .tag{display:inline-block;padding:0 6px;border:1px solid var(--border);border-radius:9px;
@@ -95,6 +95,13 @@ svg{max-width:100%}}
 """
 
 DASH = "—"
+# An unscored trial the arm's own agent caused or may have caused (TrialRow.agent_caused).
+FLAG = "⚑"
+FLAG_TIP = (
+    "Unscored trials this arm's agent caused or may have caused: collection failed on what it "
+    "left (collect_error, agent), or the monitor, which reads its files, stopped reporting "
+    "(watchdog_error). Left out of every score, like other unscored trials."
+)
 VENDOR = {"anthropic": "Claude", "openai": "Codex"}
 KIND_LABEL = {"main": "main agent", "subagent": "Claude subagent", "codex": "Codex worker turn"}
 MAX_GANTTS = 40  # per arm; the rest are counted, and their transcripts stay linked
@@ -740,8 +747,12 @@ def header(s: dict, meta: dict, trials: list[TrialRow]) -> Safe:
             None,
             "Scores use scored trials only. Unscored exits (",
             h("code", None, ", ".join(UNSCORED)),
-            ") say nothing about the arm (DESIGN §5.2, §6): they are counted per arm, with "
-            "quota stops on their own, and their spend still counts.",
+            ") are counted per arm, with quota stops on their own, and their spend still "
+            "counts (DESIGN §5.2, §6). ",
+            h("span", {"class": "flag"}, FLAG),
+            " marks an arm whose agent caused or may have caused some of them: collection "
+            "failed on what it left, or the monitor stopped reporting. The headline gives its "
+            "primary success if those trials had failed.",
         ),
         h(
             "li",
@@ -832,6 +843,22 @@ def headline_section(s: dict) -> Safe:
             f"{'is' if unscored == 1 else 'are'} unscored and left out of every score: see "
             "Per arm, Exit reasons."
         )
+    flagged = [a for a in arms if a["agent_caused"]]
+    if flagged:
+        lead.append(
+            join(
+                " ",
+                h("span", {"class": "flag"}, FLAG),
+                " Unscored trials the arm's own agent caused or may have caused: "
+                + "; ".join(
+                    f"{a['arm']}, {plural(a['agent_caused'], 'trial')} "
+                    f"({pct(a['success_if_failed'])} if "
+                    f"{'it' if a['agent_caused'] == 1 else 'they'} had failed)"
+                    for a in flagged
+                )
+                + ".",
+            )
+        )
     rows = []
     for a in arms:
         m = vs.get(a["arm"], {})
@@ -851,10 +878,18 @@ def headline_section(s: dict) -> Safe:
                 h("br"),
                 h("small", None, word),
             )
-        flags = []
+        flags: list = []
+        if a["agent_caused"]:
+            flags.append(
+                h(
+                    "span",
+                    {"class": "flag", "title": FLAG_TIP},
+                    f"{FLAG} {a['agent_caused']} agent-caused",
+                )
+            )
         if a["quota_stops"]:
             flags.append(plural(a["quota_stops"], "quota stop"))
-        other = a["trials"] - a["scored"] - a["quota_stops"]
+        other = a["trials"] - a["scored"] - a["quota_stops"] - a["agent_caused"]
         if other:
             flags.append(f"{other} other unscored")
         if a["killed"]:
@@ -862,12 +897,25 @@ def headline_section(s: dict) -> Safe:
         rows.append(
             [
                 join(
-                    a["arm"], h("span", {"class": "tag"}, "baseline") if a["arm"] == base else None
+                    a["arm"],
+                    h("span", {"class": "tag"}, "baseline") if a["arm"] == base else None,
+                    h("span", {"class": "flag", "title": FLAG_TIP}, f" {FLAG}")
+                    if a["agent_caused"]
+                    else None,
                 ),
                 join(
                     f"{pct(a['success'])}{ci_text(*(ci or (None, None)))}",
                     h("br"),
                     dot_whisker(a["success"], ci, f"{a['arm']}: {pct(a['success'])}"),
+                    h("br") if a["agent_caused"] else None,
+                    h(
+                        "small",
+                        {"class": "flag", "title": FLAG_TIP},
+                        f"{FLAG} {pct(a['success_if_failed'])} if "
+                        f"{plural(a['agent_caused'], 'agent-caused trial')} had failed",
+                    )
+                    if a["agent_caused"]
+                    else None,
                 ),
                 delta,
                 usd(a["cost_mean"]),
@@ -875,7 +923,15 @@ def headline_section(s: dict) -> Safe:
                 if a["arm"] == base or r is None or r["point"] is None
                 else f"{r['point']:.2f}×",
                 dur(a["wall_mean"]),
-                join(f"{a['scored']} / {a['trials']}", h("br"), h("small", None, ", ".join(flags))),
+                join(
+                    f"{a['scored']} / {a['trials']}",
+                    h("br"),
+                    h(
+                        "small",
+                        None,
+                        *[p for i, f in enumerate(flags) for p in ((", ", f) if i else (f,))],
+                    ),
+                ),
             ]
         )
     head = [
@@ -892,7 +948,11 @@ def headline_section(s: dict) -> Safe:
         ("Cost / trial", "Mean API-equivalent dollars per scored trial"),
         ("Cost ratio", f"Task-averaged cost per trial ÷ {base}'s"),
         ("Wall time", "Mean wall time per scored trial"),
-        ("Scored / all", "Unscored trials (quota stops and harness exits) are left out"),
+        (
+            "Scored / all",
+            f"Unscored trials (quota stops, harness exits and agent-caused ones, {FLAG}) are "
+            "left out",
+        ),
     ]
     note = None
     if (
@@ -1111,11 +1171,16 @@ def summary_tables(s: dict) -> Safe:
     reasons = s["exit_reasons"]
     rows = []
     for a in arms:
-        other = sum(v for k, v in a["unscored"].items() if k != "quota")
+        other = sum(v for k, v in a["unscored"].items() if k != "quota") - a["agent_caused"]
         rows.append(
             [
                 a["arm"],
                 a["quota_stops"],
+                join(
+                    h("span", {"class": "flag"}, f"{FLAG} ") if a["agent_caused"] else None,
+                    str(a["agent_caused"]),
+                ),
+                pct(a["success_if_failed"]) if a["agent_caused"] else DASH,
                 other,
                 a["killed"],
                 a["tampered"],
@@ -1126,6 +1191,11 @@ def summary_tables(s: dict) -> Safe:
     head = [
         "Arm",
         ("Quota stops", "Stopped at the Claude usage limit (§5.2): unscored"),
+        ("Agent-caused unscored", FLAG_TIP),
+        (
+            "Primary success if they had failed",
+            "A bound: primary success with the agent-caused unscored trials counted as failures",
+        ),
         ("Other unscored", "Harness, audit and setup exits: unscored"),
         ("Watchdog kills", "Timeout, budget, stall, disk or output limit: scored, unresolved"),
         ("Tamper-flagged", "Scored trials with a tamper flag"),
@@ -1485,14 +1555,20 @@ def process_section(s: dict, timelines: dict, results_root: Path, links: Links, 
 
 
 def _why(t: TrialRow) -> tuple[int, list[str]]:
-    """(sort rank, reasons): overclaims, then kills, then other failures, then unscored."""
+    """(sort rank, reasons): overclaims, then kills, then failures and agent-caused unscored
+    trials, then other unscored ones."""
     why = []
     rank = 3
     if t.overclaim is True:
         why.append("overclaimed: claimed complete, tests disagree")
         rank = 0
-    if not t.scored:
-        why.append(f"unscored: {t.exit_reason}")
+    if t.agent_caused:
+        sure = t.exit_reason == "collect_error" and t.collect_cause == "agent"
+        who = "the agent's doing" if sure else "perhaps the agent's doing"
+        why.append(f"{FLAG} unscored, {who}: {t.exit_label}")
+        rank = min(rank, 2)
+    elif not t.scored:
+        why.append(f"unscored: {t.exit_label}")
     elif t.killed:
         why.append(f"killed: {t.exit_reason}")
         rank = min(rank, 1)
@@ -1513,12 +1589,13 @@ def to_read_section(s: dict, timelines: dict, results_root: Path, links: Links, 
         if not entries:
             continue
         items = []
-        counts = {"overclaimed": 0, "killed": 0, "failed": 0, "unscored": 0}
+        counts = {"overclaimed": 0, "killed": 0, "failed": 0, "unscored": 0, "caused": 0}
         for (_, why), t in entries:
             if t.overclaim is True:
                 counts["overclaimed"] += 1
             if not t.scored:
                 counts["unscored"] += 1
+                counts["caused"] += t.agent_caused
             elif t.killed:
                 counts["killed"] += 1
             elif t.failed:
@@ -1572,6 +1649,8 @@ def to_read_section(s: dict, timelines: dict, results_root: Path, links: Links, 
             items.append(h("li", None, parts))
         parts_ = [plural(len(entries), "trial")]
         parts_ += [f"{counts[k]} {k}" for k in ("failed", "killed", "unscored") if counts[k]]
+        if counts["caused"]:
+            parts_.append(f"{FLAG} {counts['caused']} of them agent-caused")
         if counts["overclaimed"]:
             parts_.append(f"{counts['overclaimed']} of them overclaimed")
         summ = f"{arm}: " + " · ".join(parts_)
@@ -1589,8 +1668,9 @@ def to_read_section(s: dict, timelines: dict, results_root: Path, links: Links, 
             "p",
             None,
             "Every failed, overclaimed or unscored trial, by arm: overclaims first, then "
-            "watchdog kills, failures and unscored trials, with links to its record, stream, "
-            "transcripts, patch and grade output (§10).",
+            f"watchdog kills, then failures and agent-caused unscored trials ({FLAG}), then "
+            "other unscored trials, with links to its record, stream, transcripts, patch and "
+            "grade output (§10).",
         ),
         blocks or h("p", None, "None: every scored trial resolved."),
         ident="read",
@@ -1622,7 +1702,9 @@ def trials_section(trials: list[TrialRow], bars: dict, links: Links, ids: dict) 
                 t.arm,
                 t.task,
                 t.rep,
-                t.exit_reason + ("" if scored else " (unscored)"),
+                (f"{FLAG} " if t.agent_caused else "")
+                + t.exit_label
+                + ("" if scored else ", unscored"),
                 ("yes" if t.resolved else "no") if scored else DASH,
                 pct(t.feature_score) if scored and t.feature_graded else DASH,
                 pct(t.partial) if scored else DASH,

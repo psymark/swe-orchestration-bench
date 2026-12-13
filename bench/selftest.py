@@ -632,11 +632,25 @@ def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
     )
     rec = Trial(oversized, sandbox_task, run_id=run_id).run()
     rep.add(
-        "oversized transcript aborts collection without scoring",
+        "oversized transcript aborts collection without scoring, as the agent's doing",
         rec.get("exit_reason") == "collect_error"
         and "transcript exceeds the collection limit" in rec.get("error", "")
+        and rec.get("collect_cause") == "agent"
         and "grade" not in rec,
-        f"exit={rec.get('exit_reason')}",
+        f"exit={rec.get('exit_reason')} cause={rec.get('collect_cause')}",
+    )
+    swapped = dataclasses.replace(
+        noop, id="fake-swap-repo", fake_script=SECURITY / "scripts/swap-repo.yaml"
+    )
+    rec = Trial(swapped, sandbox_task, run_id=run_id).run()
+    rep.add(
+        "a repository swapped for a link is refused as the agent's doing, not diffed",
+        rec.get("exit_reason") == "collect_error"
+        and "no repository" in rec.get("error", "")
+        and rec.get("collect_cause") == "agent"
+        and "grade" not in rec,
+        f"exit={rec.get('exit_reason')} cause={rec.get('collect_cause')} "
+        f"error={rec.get('error', '')[:80]}",
     )
     print("\nHarness end to end (fake agent on starter/hello):", flush=True)
     task = load_task(REPO_ROOT / "tasks" / "starter" / "hello")
