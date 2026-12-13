@@ -1,10 +1,12 @@
 """The report's numbers (DESIGN §9, §10), as plain data: rendering is bench/report/html.py.
 
 Scores use scored trials only. A trial that ended `quota`, `rate_limited`, `audit_failed`,
-`watchdog_error`, `harness_error`, `setup_error` or `collect_error` says nothing about the arm
-(§5.2, §6): it is counted per arm by exit reason, with quota stops on their own, and its spend
-counts. A watchdog kill (`timeout`, `budget`, `stall`, `disk`, `output_limit`) is scored: it
-cannot resolve (§7), and its feature and partial scores keep what the tests accepted.
+`watchdog_error`, `harness_error`, `setup_error` or `collect_error` is left out (§5.2, §6): it is
+counted per arm by exit reason, with quota stops on their own, and its spend counts. The ones the
+arm's agent caused or may have caused (`TrialRow.agent_caused`) are counted apart, with the arm's
+primary success if they had failed, and flag the arm in the headline. A watchdog kill
+(`timeout`, `budget`, `stall`, `disk`, `output_limit`) is scored: it cannot resolve (§7), and its
+feature and partial scores keep what the tests accepted.
 """
 
 from __future__ import annotations
@@ -122,6 +124,13 @@ def arm_summary(
                 slot["usd"] += t.usd_model.get((vendor, model), 0.0)
     exits = Counter(t.exit_reason for t in trials)
     unscored = Counter(t.exit_reason for t in trials if not t.scored)
+    caused = [t for t in trials if t.agent_caused]
+    if_failed = None
+    if caused:
+        with_failures = {task: list(v) for task, v in per_task.items()}
+        for t in caused:
+            with_failures.setdefault(t.task, []).append(0.0)
+        if_failed = stats.task_mean(with_failures, 0, 0)[0]
     return {
         "arm": arm,
         "trials": len(trials),
@@ -159,6 +168,9 @@ def arm_summary(
         "exits": dict(exits),
         "unscored": dict(unscored),
         "quota_stops": unscored.get("quota", 0),
+        "agent_caused": len(caused),
+        # Primary success if those trials had failed: a bound, not a score.
+        "success_if_failed": if_failed,
         # If every unscored trial had counted as a failure: a bound, not a score.
         "resolve_rate_all": resolved / len(trials) if trials else None,
         "lint": lint_summary(scored, bars),

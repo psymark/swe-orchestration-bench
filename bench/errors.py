@@ -15,3 +15,8 @@ class UnsafePathError(BenchError):
 
 class SetupError(BenchError):
     """The trial couldn't start safely (preflight failed, sandbox broken). Not scored."""
+
+
+class CollectRefused(BenchError):
+    """Collection failed on what the agent left behind: the trial is unscored, but the agent
+    caused it (DESIGN §6). Every other collection failure is the harness's."""

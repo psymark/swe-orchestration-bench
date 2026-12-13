@@ -203,6 +203,41 @@ class SummaryTests(unittest.TestCase):
         # A quota stop has no overclaim value, even in a record written before that rule.
         self.assertEqual((a["overclaims"], a["overclaim_judged"]), (0, 2))
 
+    def test_agent_caused_unscored_trials_are_counted_with_a_bound(self):
+        write_trial(self.root, record(rep=1))
+        write_trial(self.root, record(rep=2))
+        write_trial(self.root, record(task="suite/b", rep=1))
+        for rep, reason, cause in (
+            (3, "collect_error", "agent"),
+            (4, "collect_error", "harness"),
+            (5, "collect_error", None),  # written before causes were recorded
+            (6, "collect_error", "<b>"),  # not a cause: as good as none
+            (7, "watchdog_error", None),  # the monitor reads the agent's files
+            (8, "harness_error", None),
+        ):
+            rec = record(rep=rep, exit_reason=reason)
+            del rec["grade"]
+            if cause is not None:
+                rec["collect_cause"] = cause
+            write_trial(self.root, rec)
+        write_trial(self.root, record(arm="other", rep=1))
+        mine, other = sorted(self.summary()["arms"], key=lambda a: a["arm"] != "solo")
+        self.assertEqual((mine["scored"], mine["agent_caused"]), (3, 4))
+        self.assertEqual(mine["success"], 1.0)
+        # Task a: 2 successes and 4 failures; task b: 1 success. Each task weighs the same.
+        self.assertAlmostEqual(mine["success_if_failed"], (2 / 6 + 1) / 2)
+        self.assertEqual((other["agent_caused"], other["success_if_failed"]), (0, None))
+        rows = {t.rep: t for t in self.load() if t.arm == "solo" and t.task == "suite/a"}
+        self.assertEqual(
+            [rows[r].exit_label for r in (3, 4, 5, 6)],
+            [
+                "collect_error (agent)",
+                "collect_error (harness)",
+                "collect_error (cause not recorded)",
+                "collect_error (cause not recorded)",
+            ],
+        )
+
     def test_watchdog_kill_is_scored_and_keeps_its_feature_score(self):
         write_trial(self.root, record(exit_reason="budget", resolved=False, features=(30, 40)))
         write_trial(self.root, record(rep=2, resolved=False, features=(10, 40)))
@@ -573,6 +608,31 @@ class ReportTests(unittest.TestCase):
         import shutil
 
         shutil.rmtree(self.tmp)
+
+    def test_headline_flags_an_arm_whose_agent_caused_unscored_trials(self):
+        for arm in ("team", "solo"):
+            for rep in (1, 2):
+                write_trial(self.root, record(arm=arm, rep=rep))
+            rec = record(arm=arm, rep=3, exit_reason="collect_error", error=HOSTILE)
+            del rec["grade"]
+            rec["collect_cause"] = "agent" if arm == "team" else "harness"
+            write_trial(self.root, rec)
+        out = self.root / "r.html"
+        build(results_root=self.root, validation=self.tmp / "none", out=out)
+        page = out.read_text()
+        self.assertEqual(markup.audit(page)[0], [])
+        head = page[page.index('<section id="headline">') : page.index('<section id="pareto">')]
+        text = html.unescape(head)
+        self.assertIn("67% if 1 agent-caused trial had failed", text)
+        self.assertIn("caused or may have caused: team, 1 trial (67% if it had failed).", text)
+        self.assertNotIn("&lt;", head)  # every flag is an element, none escaped markup
+        self.assertNotIn("solo, 1 trial", text)  # a harness fault never flags an arm
+        self.assertIn("1 other unscored", text)
+        rest = html.unescape(page[page.index('<section id="read">') :])
+        self.assertIn("⚑ unscored, the agent's doing: collect_error (agent)", rest)
+        self.assertIn("team: 1 trial · 1 unscored · ⚑ 1 of them agent-caused", rest)
+        self.assertIn("⚑ collect_error (agent), unscored", rest)  # the trial table
+        self.assertIn("unscored: collect_error (harness)", rest)
 
     def test_hostile_strings_render_as_text(self):
         lint = {

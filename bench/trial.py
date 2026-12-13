@@ -32,7 +32,7 @@ from typing import BinaryIO
 
 from bench import codex_auth, grade, images, pricing, provenance, sandbox, watchdog
 from bench.arm import INSTALL_SKIP, Arm
-from bench.errors import BenchError, SetupError
+from bench.errors import BenchError, CollectRefused, SetupError, UnsafePathError
 from bench.paths import REPO_ROOT, tree_files
 from bench.probes import super_team
 from bench.runners import claude_code, codex, command, fake
@@ -48,6 +48,8 @@ CONTAINER_DIR = REPO_ROOT / "bench" / "container"
 PROXY_SCRIPT = REPO_ROOT / "bench" / "egress" / "proxy.py"
 USAGE_DIR = REPO_ROOT / "bench" / "usage"
 TRIALS_DIR = REPO_ROOT / "local" / "trials"
+# `docker run`'s own failures: the daemon refused, or the command couldn't start or be found.
+DOCKER_ERRORS = (125, 126, 127)
 RESULTS_DIR = REPO_ROOT / "results"
 
 PREAMBLE = (
@@ -399,6 +401,8 @@ class Trial:
                 except Exception as e:
                     rec["exit_reason"] = "collect_error"
                     rec["error"] = str(e)
+                    # Unscored either way; the report flags the arm when its agent caused it.
+                    rec["collect_cause"] = "agent" if isinstance(e, CollectRefused) else "harness"
                 rec["usage"] = usage_record(
                     collected,
                     ((rec.get("agent") or {}).get("tokens") or {}).get("by_model"),
@@ -693,35 +697,45 @@ class Trial:
         ]
         name, argv = self._offline("collect", mounts, ["python3", "-I", "/bench/collect.py"])
         (self.raw / "collect").mkdir(mode=0o700)
+        # Who caused a failure (DESIGN §6): the collector reads only the trial volume, which the
+        # agent wrote, so a collector that fails, overruns or breaks a limit is the agent's doing.
+        # Only Docker failing to start it, or output that breaks no limit yet doesn't add up, is
+        # the harness's. In doubt it is the agent's, so no agent can pass its failure off.
         try:
             res = sandbox.run_to_tar(
                 argv, name, dest, timeout_s=600, stderr_path=self.raw / "collect" / "stderr"
             )
+        except UnsafePathError as e:  # the archive's names, depth and count are the agent's
+            raise CollectRefused(f"collector output refused: {e}") from e
         finally:
             self.login_state = _take_login_state(dest)
         if res.exit_code != 0 or res.timed_out or res.truncated:
             detail = _tail(self.raw / "collect" / "stderr")
-            raise BenchError(f"collect failed ({res}): {detail}")
-        meta = _json_or_none(dest / "meta.json")
-        patch, files = dest / "patch.diff", dest / "files.txt"
-        if (
-            not meta
-            or meta.get("repo_missing")
-            or meta.get("patch_truncated")
-            or not patch.is_file()
-            or not files.is_file()
-            or patch.stat().st_size != meta.get("patch_bytes")
-            or files.stat().st_size > 8 << 20
-        ):
-            raise BenchError("incomplete or truncated collection")
+            if res.exit_code in DOCKER_ERRORS and not (res.timed_out or res.truncated):
+                raise BenchError(f"Docker couldn't run the collector ({res}): {detail}")
+            raise CollectRefused(f"collect failed ({res}): {detail}")
+        meta_path, patch, files = dest / "meta.json", dest / "patch.diff", dest / "files.txt"
+        if not (meta_path.is_file() and patch.is_file() and files.is_file()):
+            raise BenchError("incomplete collection")
+        meta = _json_or_none(meta_path)
+        if not meta:
+            raise BenchError("incomplete collection")
+        if meta.get("repo_missing"):
+            raise CollectRefused("the agent left no repository at /work/repo")
+        if meta.get("patch_truncated"):
+            raise CollectRefused("the patch exceeds the collection limit")
+        if patch.stat().st_size != meta.get("patch_bytes"):
+            raise BenchError("the patch's size doesn't match the collector's count")
+        if files.stat().st_size > 8 << 20:
+            raise CollectRefused("the list of changed files exceeds the collection limit")
         # A genuine no-op has a zero-length diff AND a complete, empty status list.
         with files.open(errors="replace", newline="") as f:
             self.files = f.read()
         if self.files.count("\0") > 3 * sandbox.MAX_FILES:
-            raise BenchError("too many git status fields")
+            raise CollectRefused("too many git status fields")
         changes = grade.parse_name_status(self.files)
         if bool(changes) != bool(meta["patch_bytes"]):
-            raise BenchError("inconsistent patch and name-status output")
+            raise CollectRefused("inconsistent patch and name-status output")
         # Renames and copies each have two paths but only one status field.
         meta["files_changed"] = self.files.count("\0") - len(changes)
         self.record["collect"] = meta

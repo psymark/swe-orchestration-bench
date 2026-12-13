@@ -26,8 +26,9 @@ MAX_TRIALS = 20_000
 SKIP_PREFIXES = ("selftest-", "validate-")
 
 KILLED = watchdog.KILL_REASONS
-# A trial that ended in one of these says nothing about the arm, so it is left out of scores
-# (DESIGN §5.2, §6). Its spend still counts. `collect_error` has no grade to score (§6).
+# A trial that ended in one of these is left out of scores (DESIGN §5.2, §6). Its spend still
+# counts. `collect_error` has no grade to score (§6). Most say nothing about the arm; the ones
+# its agent caused or may have caused (`agent_caused` below) flag the arm in the headline.
 UNSCORED = (
     "quota",
     "rate_limited",
@@ -202,6 +203,7 @@ class TrialRow:
     final_message: str = ""
     error: str = ""
     kill_detail: str = ""
+    collect_cause: str = ""  # "agent" or "harness" for a collect_error; "" before it was recorded
 
     @property
     def key(self) -> tuple[str, str]:
@@ -210,6 +212,21 @@ class TrialRow:
     @property
     def scored(self) -> bool:
         return self.exit_reason in SCORED
+
+    @property
+    def agent_caused(self) -> bool:
+        """Unscored by the agent's doing, or perhaps: collection failed on what it left (a
+        collect_error the harness didn't own, so also one from before causes were recorded), or
+        the monitor, which reads the agent's files, stopped reporting (DESIGN §6, §9)."""
+        if self.exit_reason == "collect_error":
+            return self.collect_cause != "harness"
+        return self.exit_reason == "watchdog_error"
+
+    @property
+    def exit_label(self) -> str:
+        if self.exit_reason != "collect_error":
+            return self.exit_reason
+        return f"collect_error ({self.collect_cause or 'cause not recorded'})"
 
     @property
     def killed(self) -> bool:
@@ -335,6 +352,8 @@ def parse_record(rec: dict, trial_dir: Path, rel: str) -> TrialRow:
         oc = g.get("overclaim")
         # Unscored trials have no overclaim value (§9); records before M3's review wrote false.
         row.overclaim = oc if isinstance(oc, bool) and row.scored else None
+    cause = rec.get("collect_cause")
+    row.collect_cause = cause if cause in ("agent", "harness") else ""
     claim = rec.get("claim")
     row.claim = claim if claim in ("complete", "incomplete", "missing") else "missing"
     usage = rec.get("usage") if isinstance(rec.get("usage"), dict) else {}

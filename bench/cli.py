@@ -122,6 +122,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "usd_equiv": (rec.get("usage") or {}).get("usd_equiv"),
                     "watchdog": (rec.get("watchdog") or {}).get("kill_detail") or None,
                     "error": rec.get("error"),
+                    "collect_cause": rec.get("collect_cause"),
                     "results": rec.get("results_dir"),
                 }
             ),

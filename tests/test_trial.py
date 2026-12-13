@@ -11,7 +11,7 @@ from unittest import mock
 
 from bench import sandbox, selftest, trial
 from bench.arm import load_arm
-from bench.errors import BenchError
+from bench.errors import BenchError, UnsafePathError
 from bench.paths import REPO_ROOT
 from bench.task import load_task
 
@@ -77,6 +77,63 @@ class TrialTests(unittest.TestCase):
         self.tar.return_value = sandbox.RunResult(0, False, 1.0, 100, True)
         self.assert_unscored("collect_error")
         self.trial._grade.assert_not_called()
+
+    def test_collect_failures_name_their_cause(self):
+        # The agent's: anything the collector does with the trial volume, which the agent wrote.
+        # The harness's: Docker failing to start the collector, or output that breaks no limit
+        # yet doesn't add up.
+        cases = [
+            ("agent", lambda: self.collect(patch_truncated=True, patch_bytes=999)),
+            ("agent", lambda: self.collect(repo_missing=True)),
+            ("agent", lambda: self.collect(diff=b"x", names=b"")),
+            ("agent", lambda: self.collector_returns(sandbox.RunResult(1, False, 1.0, 0, False))),
+            (
+                "agent",
+                lambda: self.collector_returns(sandbox.RunResult(137, True, 600.0, 0, False)),
+            ),
+            ("agent", lambda: self.collector_returns(sandbox.RunResult(125, False, 1.0, 9, True))),
+            (
+                "agent",
+                lambda: self.collector_raises(
+                    UnsafePathError("too many members in container output")
+                ),
+            ),
+            (
+                "harness",
+                lambda: self.collector_returns(sandbox.RunResult(125, False, 1.0, 0, False)),
+            ),
+            (
+                "harness",
+                lambda: self.collector_returns(sandbox.RunResult(127, False, 1.0, 0, False)),
+            ),
+            ("harness", lambda: self.collector_raises(tarfile.ReadError("bad archive"))),
+            ("harness", lambda: self.collector_raises(FileNotFoundError("docker"))),
+            (
+                "harness",
+                lambda: self.collector_returns(self.tar.return_value),
+            ),  # clean exit, no files
+            ("harness", lambda: self.collect(diff=b"x", names=b"M\0a\0", patch_bytes=5)),
+        ]
+        for i, (cause, setup) in enumerate(cases):
+            with self.subTest(i=i, cause=cause):
+                self.setUp()
+                setup()
+                rec = self.assert_unscored("collect_error")
+                self.assertEqual(rec["collect_cause"], cause, rec["error"])
+                self.assertNotIn("Errno", rec["error"])  # failed where it meant to, not later
+                self.trial._grade.assert_not_called()
+
+    def collector_returns(self, res):
+        def run(argv, name, dest, *, timeout_s, stderr_path):
+            stderr_path.write_bytes(b"collector diagnostics")  # as run_container always does
+            if res.exit_code == 0 and not (res.timed_out or res.truncated):
+                dest.mkdir()  # as safe_extract does, here from an empty archive
+            return res
+
+        self.tar.side_effect = run
+
+    def collector_raises(self, exc):
+        self.tar.side_effect = exc
 
     def test_grade_exception_overrides_completed(self):
         self.collect()
