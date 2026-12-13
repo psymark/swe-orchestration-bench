@@ -4,13 +4,14 @@ Adopt an agent orchestration workflow because the numbers say so, not because it
 
 Point the bench at your own skill, prompt or orchestration CLI. It runs your workflow and a set of baselines on the same coding tasks, each trial starting from an identical sandboxed state. It then grades the results with hidden acceptance tests and reports how often each workflow succeeds, how many tokens it burned (Claude and Codex) and how long it took.
 
-> **Status: M2 in progress (watchdog and accounting).** What runs today, from the repo root:
+> **Status: M4 (the report).** What runs today, from the repo root:
 > ```bash
 > python3 -m bench image build                      # the pinned base image
 > python3 -m bench selftest                         # no credentials, no model calls
 > python3 -m bench run --arm solo-claude --task starter/hello
+> python3 -m bench report                           # an HTML report of every run in results/
 > ```
-> Each trial runs under a watchdog (time, a combined Claude + Codex budget in API-equivalent dollars, stalls, disk) and records its tokens and price. Arms can use the `claude-code` runner, the `codex` runner (`solo-codex`, on a dedicated ChatGPT login: [DESIGN §5.1](docs/DESIGN.md#51-running-on-subscriptions-never-on-api-billing)) or the `command` runner for any other CLI. Codex arms need a Docker host without AppArmor, such as Docker Desktop, and a bench login made with `CODEX_HOME=local/secrets/codex-home codex login --device-auth` (then `chmod 600 local/secrets/codex-home/auth.json`). A trial can't refresh that login, so renew it the same way when `bench run` says its token expires before the trial could end (about every 10 days). The rest of this page (`bench doctor`, `arm new`, `fetch`, `report`) is the interface we're building toward. The full design is in [docs/DESIGN.md](docs/DESIGN.md).
+> Each trial runs under a watchdog (time, a combined Claude + Codex budget in API-equivalent dollars, stalls, disk) and records its tokens and price. Arms can use the `claude-code` runner, the `codex` runner (`solo-codex`, on a dedicated ChatGPT login: [DESIGN §5.1](docs/DESIGN.md#51-running-on-subscriptions-never-on-api-billing)) or the `command` runner for any other CLI. Codex arms need a Docker host without AppArmor, such as Docker Desktop, and a bench login made with `CODEX_HOME=local/secrets/codex-home codex login --device-auth` (then `chmod 600 local/secrets/codex-home/auth.json`). A trial can't refresh that login, so renew it the same way when `bench run` says its token expires before the trial could end (about every 10 days). `bench report` writes one self-contained HTML page under `results/`. It leads with a headline: each arm's success, with its interval, against a baseline, and what it costs. Below that come a Pareto plot, paired comparisons, a task × arm grid and a Gantt chart of each trial's workers. The rest of this page (`bench doctor`, `arm new`, `fetch`, multi-arm `run`) is the interface we're building toward. The full design is in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Benchmark your own workflow
 
