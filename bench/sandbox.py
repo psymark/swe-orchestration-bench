@@ -154,6 +154,9 @@ def run_container(
                         break
                 if truncated:
                     break
+                # The watchdog reads the stdout file as it is written (the quota stop, §5.2).
+                out.flush()
+                err.flush()
                 if tick is not None and (killed := tick(out.tell() + err.tell())):
                     break
             # Both pipes closed. The container can still run, so keep the watchdog ticking.
@@ -457,8 +460,11 @@ def image_id(ref: str) -> str | None:
     return cp.stdout.decode().strip() if cp.returncode == 0 else None
 
 
-def image_build(context: Path, tag: str, *, timeout: float = 1800) -> str:
-    docker("build", "--pull=false", "-t", tag, str(context), timeout=timeout)
+def image_build(
+    context: Path, tag: str, *, timeout: float = 1800, network: str | None = None
+) -> str:
+    net = ("--network", network) if network else ()
+    docker("build", "--pull=false", *net, "-t", tag, str(context), timeout=timeout)
     iid = image_id(tag)
     if not iid:
         raise BenchError(f"built {tag} but cannot inspect it")

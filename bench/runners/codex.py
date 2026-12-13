@@ -76,7 +76,7 @@ def summarize(stdout: bytes | BinaryIO) -> dict:
             usage = {
                 k: v
                 for k, v in ev["usage"].items()
-                if isinstance(k, str) and type(v) is int and v >= 0
+                if isinstance(k, str) and type(v) is int and 0 <= v < 1 << 53
             }
         elif kind in ("turn.failed", "error"):
             errors += 1

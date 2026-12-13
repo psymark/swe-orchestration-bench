@@ -81,6 +81,42 @@ def copy_tree(src: Path, dst: Path, skip_git: bool = True) -> None:
                 shutil.copy2(s, dst / rel / name, follow_symlinks=False)
 
 
+def patched_tree(repo: Path, protected_paths: list[str]) -> dict:
+    """Build the tree that grading and lint judge (DESIGN §6 step 4): a clean copy of the base
+    from /task/repo, the agent's /task/patch.diff applied, then every protected path put back to
+    its base version. Returns {"apply": "ok" | "empty" | "failed", ...}."""
+    out: dict = {"apply": None}
+    copy_tree(Path("/task/repo"), repo)
+    commit_base(repo)
+    patch = Path("/task/patch.diff")
+    if patch.stat().st_size == 0:
+        out["apply"] = "empty"
+    else:
+        cp = git("apply", "--binary", "--whitespace=nowarn", str(patch), cwd=repo, check=False)
+        out["apply"] = "ok" if cp.returncode == 0 else "failed"
+        if cp.returncode:
+            out["apply_error"] = cp.stderr.decode(errors="replace")[-2000:]
+    # Protected paths go back to their base versions, whatever the patch did (DESIGN §6).
+    for rel in protected_paths:
+        dst = repo / rel
+        src = Path("/task/repo") / rel
+        # A patch can replace a parent of a protected file with a link to a sibling.
+        # Walk from the clean root, never stat or remove a path through that link.
+        parent = repo
+        for part in Path(rel).parts[:-1]:
+            parent /= part
+            if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+                rm_rf(parent)
+        if dst.is_symlink() or dst.exists():
+            rm_rf(dst)
+        if src.is_dir():
+            copy_tree(src, dst)
+        elif src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst, follow_symlinks=False)
+    return out
+
+
 def tar_add_tree(tf: tarfile.TarFile, src: Path, arc: str, max_file: int = 200 << 20) -> None:
     """Add regular files under src to the tar under arc/. Symlinks and special files are skipped."""
     if not src.is_dir() or src.is_symlink():

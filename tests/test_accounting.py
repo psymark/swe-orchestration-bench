@@ -352,6 +352,49 @@ class WatchdogTests(unittest.TestCase):
         mon.running = False
         self.assertEqual(dog.tick(0), "watchdog_error")
 
+    def test_quota_stop_reads_the_stream_as_it_is_written(self):
+        def rate(five_hour, seven_day=0.2):
+            windows = {
+                "five_hour": {"utilization": five_hour, "resetsAt": 1797020400},
+                "seven_day": {"utilization": seven_day, "status": "allowed"},
+            }
+            info = {"isUsingOverage": False, "unifiedWindows": windows}
+            return _line({"type": "rate_limit_event", "rate_limit_info": info}) + b"\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "stdout"
+            dog, mon = self.dog()
+            dog.watch_stream(out)
+            mon.queue.append(_report(1))
+            self.assertIsNone(dog.tick(0))  # no stdout file yet
+            with out.open("wb", buffering=0) as f:
+                f.write(_line({"type": "system", "subtype": "init"}) + b"\n" + rate(0.5))
+                self.assertIsNone(dog.tick(0))
+                # A reading split across writes, an oversized line, a malformed reading and
+                # one quoted inside another event's text all leave the stop alone.
+                high = rate(0.95)
+                f.write(high[:20])
+                self.assertIsNone(dog.tick(0))
+                huge = b'{"type": "rate_limit_event", "x": "' + b"a" * (5 << 20) + b'"}\n'
+                quoted = _line({"type": "assistant", "text": high.decode()}) + b"\n"
+                bad = _line({"type": "rate_limit_event", "rate_limit_info": "wrong"}) + b"\n"
+                f.write(high[20:].replace(b"0.95", b"0.89") + huge + quoted + bad)
+                self.assertIsNone(dog.tick(0))
+                self.assertIsNone(dog.tick(0))
+                self.assertEqual(dog.quota.readings, 2)
+                self.assertEqual(dog.quota.last, {"five_hour": 0.89, "seven_day": 0.2})
+                f.write(rate(0.4, seven_day=0.9))
+                self.assertEqual(dog.tick(0), "quota")
+            self.assertIn("seven_day usage window at 90%", dog.detail)
+            self.assertEqual(dog.summary()["quota"]["peak"], {"five_hour": 0.89, "seven_day": 0.9})
+            dog.quota.close()
+
+            off, mon = self.dog(quota_stop=None)
+            off.watch_stream(out)
+            mon.queue.append(_report(1))
+            self.assertIsNone(off.tick(0))
+            off.quota.close()
+
     def test_task_defaults(self):
         task = load_task(REPO_ROOT / "tasks" / "starter" / "hello")
         lim = watchdog.Limits.for_task(task)

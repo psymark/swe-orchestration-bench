@@ -1,0 +1,3 @@
+id: fake-reopen-report
+runner: fake
+fake: { script: ../scripts/reopen-report.yaml }
