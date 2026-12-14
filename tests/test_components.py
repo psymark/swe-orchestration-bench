@@ -228,30 +228,34 @@ class GradeTests(unittest.TestCase):
             "hidden.test_greet.G.b": "pass",
             "tests.test_farewell.F.c": "pass",
         }
-        s = grade.score(self.task, {"apply": "ok", "tests": tests})
+        s = grade.grade_result(self.task, {"apply": "ok", "tests": tests})
         self.assertTrue(s["resolved"])
-        s = grade.score(
+        s = grade.grade_result(
             self.task, {"apply": "ok", "tests": {**tests, "hidden.test_greet.G.b": "fail"}}
         )
         self.assertFalse(s["resolved"])
-        self.assertEqual(s["partial"], 0.5)
-        self.assertFalse(grade.score(self.task, {"apply": "failed", "tests": tests})["resolved"])
+        self.assertEqual(s["tests_passed"], 0.5)
         self.assertFalse(
-            grade.score(self.task, {"apply": "ok", "tests": {"hidden.test_greet.G.a": "pass"}})[
-                "resolved"
-            ]
+            grade.grade_result(self.task, {"apply": "failed", "tests": tests})["resolved"]
+        )
+        self.assertFalse(
+            grade.grade_result(
+                self.task, {"apply": "ok", "tests": {"hidden.test_greet.G.a": "pass"}}
+            )["resolved"]
         )  # pass-to-pass missing
 
-    def test_unreached_tests_count_against_partial(self):
+    def test_unreached_tests_count_against_tests_passed(self):
         task = dataclasses.replace(
             self.task,
             grade=dataclasses.replace(self.task.grade, fail_to_pass=("t.py::a", "t.py::b", "u.py")),
         )
-        s = grade.score(task, {"apply": "ok", "tests": {"t.py::a": "pass"}})
-        self.assertEqual(s["partial"], round(1 / 3, 4))
-        self.assertEqual(grade.score(task, {"apply": "ok", "tests": {}})["partial"], 0.0)
+        s = grade.grade_result(task, {"apply": "ok", "tests": {"t.py::a": "pass"}})
+        self.assertEqual(s["tests_passed"], round(1 / 3, 4))
+        self.assertEqual(
+            grade.grade_result(task, {"apply": "ok", "tests": {}})["tests_passed"], 0.0
+        )
 
-    def test_feature_score(self):
+    def test_grade_features(self):
         task = dataclasses.replace(
             self.task,
             grade=dataclasses.replace(
@@ -273,14 +277,14 @@ class GradeTests(unittest.TestCase):
             "t.py::s[1 MB-<lambda>]": "pass",
             "hidden.test_greet.G.a": "pass",
         }
-        f = grade.score(task, {"apply": "ok", "tests": tests})["features"]
+        f = grade.grade_result(task, {"apply": "ok", "tests": tests})["features"]
         self.assertEqual((f["total"], f["accepted"], f["score"]), (4, 2, 0.5))
         self.assertEqual(f["failed"], ["param", "lost"])
         tests["t.py::p[2]"] = "pass"
         self.assertEqual(
-            grade.score(task, {"apply": "ok", "tests": tests})["features"]["accepted"], 3
+            grade.grade_result(task, {"apply": "ok", "tests": tests})["features"]["accepted"], 3
         )
-        self.assertNotIn("features", grade.score(self.task, {"apply": "ok", "tests": tests}))
+        self.assertNotIn("features", grade.grade_result(self.task, {"apply": "ok", "tests": tests}))
 
     def test_parse_claim(self):
         cases = {
@@ -305,7 +309,7 @@ class GradeTests(unittest.TestCase):
         for sel in ["a", "a.", "a.b", "a[", "b", "a/", "a:", "z", "a.bc"]:
             self.assertEqual(index.find(sel), sorted(t for t in ids if grade.matches(sel, t)), sel)
 
-    def test_validation_gates_every_oracle_run_and_every_test(self):
+    def test_validation_checks_every_try_and_every_test(self):
         from bench import validate
 
         def out(resolved, f2p=None, p2p=None):
@@ -314,11 +318,11 @@ class GradeTests(unittest.TestCase):
                 return {"total": 3, "passed": 3 - len(failed), "unmatched_selectors": [],
                         "failed": sorted(failed), "failed_statuses": failed}  # fmt: skip
 
-            g = {"resolved": resolved, "partial": 1.0, "apply": "ok", "timed_out": False,
+            g = {"resolved": resolved, "tests_passed": 1.0, "apply": "ok", "timed_out": False,
                  "fail_to_pass": side(f2p), "pass_to_pass": side(p2p)}  # fmt: skip
             return {"grade": g}
 
-        null = out(False, f2p={"a": "fail", "b": "fail", "c": "fail"})
+        untouched = out(False, f2p={"a": "fail", "b": "fail", "c": "fail"})
         cases = (
             ([out(True), out(True)], True, True),
             ([out(True), out(False, f2p={"a": "fail"})], False, False),
@@ -329,16 +333,18 @@ class GradeTests(unittest.TestCase):
             (Path(td) / "solution.patch").write_bytes(b"")
             for runs, passes, steady in cases:
                 trials = mock.Mock()
-                trials.return_value.grade_only.side_effect = [*runs, null]
+                trials.return_value.grade_only.side_effect = [*runs, untouched]
                 with (
                     mock.patch.object(validate, "Trial", trials),
                     mock.patch.object(validate, "load_arm"),
                     mock.patch.object(validate, "REPO_ROOT", Path(td)),
                     contextlib.redirect_stdout(io.StringIO()),
                 ):
-                    gates = validate.validate(task, reps=2)["gates"]
-                self.assertEqual((gates["oracle_passes"], gates["no_flakes"]), (passes, steady))
-                self.assertTrue(gates["null_fails"])
+                    results = validate.validate(task, tries=2)["results"]
+                self.assertEqual(
+                    (results["reference_passes"], results["no_flakes"]), (passes, steady)
+                )
+                self.assertTrue(results["untouched_fails"])
 
     def test_feature_file_is_validated(self):
         root = Path(tempfile.mkdtemp()) / "hello"
@@ -509,16 +515,18 @@ class ClaudeRunnerTests(unittest.TestCase):
             self._stream(init, malformed, rl(0.12, 0.4), rl(0.3, 0.45), rl(0.57, 0.52))
         )
         self.assertEqual(
-            s["rate_limit_first"]["utilization"], {"five_hour": 0.12, "seven_day": 0.4}
+            s["usage_windows_first"]["utilization"], {"five_hour": 0.12, "seven_day": 0.4}
         )
-        self.assertEqual(s["rate_limit"]["utilization"], {"five_hour": 0.57, "seven_day": 0.52})
-        self.assertEqual(s["rate_limit"]["resets_at"], {"five_hour": 1700000000, "seven_day": None})
+        self.assertEqual(s["usage_windows"]["utilization"], {"five_hour": 0.57, "seven_day": 0.52})
+        self.assertEqual(
+            s["usage_windows"]["resets_at"], {"five_hour": 1700000000, "seven_day": None}
+        )
         self.assertEqual(s["num_rate_events"], 3)
         one = claude_code.summarize(self._stream(init, rl(0.2, 0.3)))
-        self.assertEqual(one["rate_limit_first"], one["rate_limit"])
+        self.assertEqual(one["usage_windows_first"], one["usage_windows"])
         none = claude_code.summarize(self._stream(init))
-        self.assertIsNone(none["rate_limit_first"])
-        self.assertIsNone(none["rate_limit"])
+        self.assertIsNone(none["usage_windows_first"])
+        self.assertIsNone(none["usage_windows"])
 
     def test_numbers_too_large_for_a_float_are_dropped_or_malformed(self):
         # The agent can write lines into the CLI's stdout (/proc/1/fd/1), so a forged event
@@ -542,7 +550,7 @@ class ClaudeRunnerTests(unittest.TestCase):
         tokens = {"type": "result", "modelUsage": {"m": {"inputTokens": huge}}}
         s = claude_code.summarize(self._stream(init, rl(huge, huge), rl(0.5, huge), tokens))
         self.assertEqual(s["audit"]["unparseable_lines"], 2)
-        self.assertEqual(s["rate_limit"]["utilization"], {"five_hour": 0.5})
+        self.assertEqual(s["usage_windows"]["utilization"], {"five_hour": 0.5})
         self.assertIsNone(s["tokens"])
 
     def test_interrupted_stream_keeps_last_known_usage_or_unknown(self):

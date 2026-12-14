@@ -283,12 +283,12 @@ class WatchdogTests(unittest.TestCase):
         lim = watchdog.Limits(wall_s=600, usd=1.0, stall_s=60, **limits)
         return watchdog.Watchdog(lim, mon, pricing.current()), mon
 
-    def test_budget(self):
+    def test_dollar_limit(self):
         dog, mon = self.dog()
         mon.queue.append(_report(1, {HAIKU: {"base": {"output": 1_000_000}}}))
         self.assertIsNone(dog.tick(0))  # $0.50
         mon.queue.append(_report(2, {HAIKU: {"base": {"output": 3_000_000}}}))
-        self.assertEqual(dog.tick(0), "budget")
+        self.assertEqual(dog.tick(0), "dollar_limit")
 
     def test_disk_limits(self):
         for kwargs, report in (
@@ -381,19 +381,21 @@ class WatchdogTests(unittest.TestCase):
                 f.write(high[20:].replace(b"0.95", b"0.89") + huge + quoted + bad)
                 self.assertIsNone(dog.tick(0))
                 self.assertIsNone(dog.tick(0))
-                self.assertEqual(dog.quota.readings, 2)
-                self.assertEqual(dog.quota.last, {"five_hour": 0.89, "seven_day": 0.2})
+                self.assertEqual(dog.usage_windows.readings, 2)
+                self.assertEqual(dog.usage_windows.last, {"five_hour": 0.89, "seven_day": 0.2})
                 f.write(rate(0.4, seven_day=0.9))
-                self.assertEqual(dog.tick(0), "quota")
+                self.assertEqual(dog.tick(0), "quota_stop")
             self.assertIn("seven_day usage window at 90%", dog.detail)
-            self.assertEqual(dog.summary()["quota"]["peak"], {"five_hour": 0.89, "seven_day": 0.9})
-            dog.quota.close()
+            self.assertEqual(
+                dog.summary()["usage_windows"]["peak"], {"five_hour": 0.89, "seven_day": 0.9}
+            )
+            dog.usage_windows.close()
 
             off, mon = self.dog(quota_stop=None)
             off.watch_stream(out)
             mon.queue.append(_report(1))
             self.assertIsNone(off.tick(0))
-            off.quota.close()
+            off.usage_windows.close()
 
     def test_task_defaults(self):
         task = load_task(REPO_ROOT / "tasks" / "starter" / "hello")
@@ -506,19 +508,26 @@ class ArmAndTaskFieldTests(unittest.TestCase):
             with self.subTest(text=text[:60]), self.assertRaises(FormatError):
                 self.arm(text)
 
-    def test_task_budgets(self):
+    def test_task_limits(self):
         root = self.td / "suite" / "hello"
         shutil.copytree(REPO_ROOT / "tasks" / "starter" / "hello", root)
         y = root / "task.yaml"
         base = y.read_text()
         y.write_text(
             base.replace(
-                "budgets: { wall_minutes: 15 }",
-                "budgets: { wall_minutes: 15, usd_equiv: 2.5, stall_minutes: 5, disk_gb: 1 }",
+                "limits: { wall_minutes: 15 }",
+                "limits: { wall_minutes: 15, usd_equiv: 2.5, stall_minutes: 5, disk_gb: 1 }",
             )
         )
         lim = watchdog.Limits.for_task(load_task(root))
         self.assertEqual((lim.usd, lim.stall_s, lim.disk_bytes), (2.5, 300, 1 << 30))
+        # Task files from before the glossary call the limits `budgets`; they still load.
+        y.write_text(base.replace("limits: { wall_minutes: 15 }", "budgets: { wall_minutes: 9 }"))
+        self.assertEqual(load_task(root).wall_minutes, 9)
+        both = base.replace("limits:", "budgets: { wall_minutes: 9 }\nlimits:")
+        y.write_text(both)
+        with self.assertRaises(FormatError):
+            load_task(root)
         for bad in ("usd_equiv: 0", "stall_minutes: 0", "disk_gb: 5000", "usd_equiv: -1"):
             y.write_text(base.replace("wall_minutes: 15 }", f"wall_minutes: 15, {bad} }}"))
             with self.subTest(bad=bad), self.assertRaises(FormatError):

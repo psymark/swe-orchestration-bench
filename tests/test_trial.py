@@ -149,10 +149,10 @@ class TrialTests(unittest.TestCase):
     def check_watchdog_failure(self, reason):
         self.collect(diff=b"solution", names=b"M\0hello.py\0")
         self.trial._agent.return_value = {"exit_reason": reason, "agent": {"tokens": {"input": 7}}}
-        self.trial._grade.return_value = {"grade": {"resolved": True, "partial": 1.0}}
+        self.trial._grade.return_value = {"grade": {"resolved": True, "tests_passed": 1.0}}
         rec = self.trial.run()
         self.assertEqual(rec["exit_reason"], reason)
-        self.assertEqual(rec["grade"], {"resolved": False, "partial": 1.0, "overclaim": False})
+        self.assertEqual(rec["grade"], {"resolved": False, "tests_passed": 1.0, "overclaim": False})
         self.assertEqual(rec["agent"]["tokens"], {"input": 7})
 
     def test_timeout_cannot_resolve(self):
@@ -171,7 +171,7 @@ class TrialTests(unittest.TestCase):
             ("completed", False, True),
             ("timeout", True, False),
             ("timeout", False, True),
-            ("quota", True, None),
+            ("quota_stop", True, None),
         ):
             t = trial.Trial(self.trial.arm, self.trial.task, run_id="test")
             for name in ("_prepare", "_start_proxy", "_stop_proxy", "_publish", "_lint"):
@@ -228,7 +228,7 @@ class SandboxTests(unittest.TestCase):
             for active in (True, False):
                 output.reset_mock()
                 options.return_value = ["name=apparmor"] if active else []
-                report = selftest.Report()
+                report = selftest.SelftestLog()
                 selftest.attacker_trial(report, ctx, codex=True, workdir=workdir)
                 self.assertEqual(report.ok, active)
                 self.assertEqual(report.unsupported, ["Codex-arm attacks"] if active else [])

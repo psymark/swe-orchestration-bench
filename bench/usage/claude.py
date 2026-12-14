@@ -75,7 +75,7 @@ class Transcripts:
     # -- reading -------------------------------------------------------------------------------
 
     def scan(self, projects: str, to_eof: bool = False) -> None:
-        """Read whatever is new under a `projects/` directory: up to a budget per file per pass
+        """Read whatever is new under a `projects/` directory: up to a byte limit per file per pass
         (the live monitor), or every byte (the host's final accounting, `to_eof`)."""
         paths, over = _jsonl.jsonl_files(projects, MAX_FILES)
         self.files_over_limit |= over

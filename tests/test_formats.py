@@ -165,13 +165,13 @@ class ArmTests(unittest.TestCase):
 
 
 class TaskTests(unittest.TestCase):
-    def test_null_required_budget_has_clean_cli_error(self):
+    def test_null_required_limit_has_clean_cli_error(self):
         root = self.copy_hello()
         task = root / "task.yaml"
         task.write_text(task.read_text().replace("wall_minutes: 15", "wall_minutes: null"))
         with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
             self.assertEqual(cli.main(["task", "check", str(root)]), 2)
-        self.assertIn("budgets.wall_minutes", err.getvalue())
+        self.assertIn("limits.wall_minutes", err.getvalue())
 
     def copy_hello(self) -> Path:
         import shutil

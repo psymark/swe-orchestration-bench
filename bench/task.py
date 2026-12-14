@@ -42,10 +42,10 @@ class GradeCfg:
 
 
 @dataclass(frozen=True)
-class Budgets:
+class TaskLimits:
     """Per-trial limits (DESIGN §7). Unset values take the watchdog's defaults."""
 
-    usd_equiv: float | None = None  # Claude + Codex together, API-equivalent dollars
+    usd_equiv: float | None = None  # the dollar limit: Claude + Codex, API-equivalent dollars
     stall_minutes: int | None = None
     disk_gb: float | None = None
 
@@ -66,7 +66,7 @@ class Task:
     protected_paths: tuple[str, ...]
     tags: tuple[str, ...]
     spec: str
-    budgets: Budgets = Budgets()
+    limits: TaskLimits = TaskLimits()
     # Directories put on PATH in the image derived from a task's own image (DESIGN §4.1).
     env_path: tuple[str, ...] = ()
 
@@ -117,22 +117,23 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
     base_sha256 = f.str("base_sha256")
     if not re.fullmatch(r"[0-9a-f]{64}", base_sha256):
         raise FormatError(f"{f.where}: base_sha256 must be 64 hex digits")
-    b = f.sub("budgets")
+    # `limits` was called `budgets` before the glossary; older task files still load.
+    b = f.sub("budgets" if "budgets" in f.doc and "limits" not in f.doc else "limits")
     wall = b.int("wall_minutes")
-    budgets = Budgets(
+    limits = TaskLimits(
         b.num("usd_equiv", required=False),
         b.int("stall_minutes", required=False),
         b.num("disk_gb", required=False),
     )
     b.done()
     if not 1 <= wall <= 24 * 60:
-        raise FormatError(f"{f.where}: budgets.wall_minutes out of range")
-    if budgets.usd_equiv is not None and not 0 < budgets.usd_equiv <= 10_000:
-        raise FormatError(f"{f.where}: budgets.usd_equiv out of range")
-    if budgets.stall_minutes is not None and not 1 <= budgets.stall_minutes <= 24 * 60:
-        raise FormatError(f"{f.where}: budgets.stall_minutes out of range")
-    if budgets.disk_gb is not None and not 0 < budgets.disk_gb <= 1000:
-        raise FormatError(f"{f.where}: budgets.disk_gb out of range")
+        raise FormatError(f"{f.where}: limits.wall_minutes out of range")
+    if limits.usd_equiv is not None and not 0 < limits.usd_equiv <= 10_000:
+        raise FormatError(f"{f.where}: limits.usd_equiv out of range")
+    if limits.stall_minutes is not None and not 1 <= limits.stall_minutes <= 24 * 60:
+        raise FormatError(f"{f.where}: limits.stall_minutes out of range")
+    if limits.disk_gb is not None and not 0 < limits.disk_gb <= 1000:
+        raise FormatError(f"{f.where}: limits.disk_gb out of range")
 
     g = f.sub("grade")
     command = g.str_list("command")
@@ -192,7 +193,7 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
         protected,
         tags,
         spec,
-        budgets,
+        limits,
         env_path,
     )
 

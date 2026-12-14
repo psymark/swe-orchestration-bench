@@ -77,17 +77,17 @@ class _Reader:
         lo = trial.started - SLACK_S if trial.started is not None else None
         hi = trial.ended + SLACK_S if trial.ended is not None else None
         self.window = (lo, hi)
-        self.budget = MAX_BYTES
+        self.remaining = MAX_BYTES
         self.dropped = 0
         self.truncated = False
 
     def events(self, path: str):
         """Parsed JSON objects of one file, with their epoch timestamp or None."""
         tail = _jsonl.Tail()
-        while self.budget > 0:
+        while self.remaining > 0:
             before = tail.offset
             lines, _ = tail.lines(path)
-            self.budget -= tail.offset - before
+            self.remaining -= tail.offset - before
             for line in lines:
                 ev = _jsonl.parse(line)
                 if ev is None:

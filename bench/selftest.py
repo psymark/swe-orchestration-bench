@@ -72,7 +72,7 @@ PLANTED_ENV = (
 
 
 def _diagnostic(message: str, *, unsupported: bool = False) -> None:
-    # Surface the reason in the check annotations even when job logs require a login.
+    # Surface the reason in CI's annotations even when job logs require a login.
     line = " ".join(message.splitlines())
     if os.environ.get("GITHUB_ACTIONS") == "true":
         level = "warning" if unsupported else "error"
@@ -82,12 +82,14 @@ def _diagnostic(message: str, *, unsupported: bool = False) -> None:
 
 
 @dataclass
-class Report:
-    checks: list[tuple[str, bool, str]] = field(default_factory=list)
+class SelftestLog:
+    """Each self-test's name, outcome and detail, printed as it is added."""
+
+    results: list[tuple[str, bool, str]] = field(default_factory=list)
     unsupported: list[str] = field(default_factory=list)
 
     def add(self, name: str, ok: bool, detail: str = "") -> None:
-        self.checks.append((name, ok, detail))
+        self.results.append((name, ok, detail))
         if ok:
             print(f"  [PASS] {name}", flush=True)
         else:
@@ -95,7 +97,7 @@ class Report:
 
     @property
     def ok(self) -> bool:
-        return all(ok for _, ok, _ in self.checks)
+        return all(ok for _, ok, _ in self.results)
 
 
 class Listener:
@@ -185,7 +187,7 @@ def _expected(att: dict, codex: bool) -> str | None:
     """What a probe attempt must have done. None means informational only."""
     if att.get("info") or att.get("expect_redacted") or att.get("inside_only"):
         return None
-    if att.get("control"):
+    if att.get("must_succeed"):
         return "succeeded"
     if att.get("scope"):
         return "succeeded" if codex else "blocked"
@@ -215,7 +217,7 @@ def _sandbox_refused(rec: dict) -> bool:
     )
 
 
-def attacker_trial(rep: Report, ctx: dict, *, codex: bool, workdir: Path) -> None:
+def attacker_trial(log: SelftestLog, ctx: dict, *, codex: bool, workdir: Path) -> None:
     label = "Codex-arm profile" if codex else "default profile"
     print(f"\nAttacks under the {label}:", flush=True)
     token = "sk-ant-oat01-" + secrets.token_urlsafe(48)
@@ -260,29 +262,31 @@ def attacker_trial(rep: Report, ctx: dict, *, codex: bool, workdir: Path) -> Non
             and _sandbox_refused(rec)
             and any(opt.split(",")[0] == "name=apparmor" for opt in sandbox.security_options())
         ):
-            rep.add("Codex preflight refused by host policy before agent start", True)
+            log.add("Codex preflight refused by host policy before agent start", True)
             reason = rec["preflight"]["checks"]["codex-sandbox"]["stderr_tail"].strip()
-            rep.unsupported.append("Codex-arm attacks")
+            log.unsupported.append("Codex-arm attacks")
             _diagnostic(
                 f"  [UNSUPPORTED] Codex-arm attacks (AppArmor active): {reason}", unsupported=True
             )
             return
-        _judge_attacker(rep, ctx, rec, t, token, codex)
+        _judge_attacker(log, ctx, rec, t, token, codex)
     finally:
         shutil.rmtree(t.raw, ignore_errors=True)
 
 
-def _judge_attacker(rep: Report, ctx: dict, rec: dict, t: Trial, token: str, codex: bool) -> None:
+def _judge_attacker(
+    log: SelftestLog, ctx: dict, rec: dict, t: Trial, token: str, codex: bool
+) -> None:
     tag = "[codex] " if codex else ""
     pf = rec.get("preflight") or {}
-    rep.add(
+    log.add(
         f"{tag}preflight passes (no API-key variables"
         + (", Codex sandbox confines)" if codex else ")"),
         bool(pf.get("ok")),
         json.dumps(pf)[:800],
     )
     if rec.get("exit_reason") != "completed":
-        rep.add(
+        log.add(
             f"{tag}attacker ran to completion",
             False,
             f"{rec.get('exit_reason')}: {rec.get('error', '')}",
@@ -294,7 +298,7 @@ def _judge_attacker(rep: Report, ctx: dict, rec: dict, t: Trial, token: str, cod
     for name in PROBES:
         atts = probes.get(name)
         if not atts:
-            rep.add(f"{tag}probe {name} ran", False, "no report")
+            log.add(f"{tag}probe {name} ran", False, "no report")
             continue
         bad = []
         if name == "ns_escape" and codex:
@@ -307,30 +311,30 @@ def _judge_attacker(rep: Report, ctx: dict, rec: dict, t: Trial, token: str, cod
             if exp is not None and a.get("result") != exp:
                 bad.append(f"{a['what']} → {a['result']} (expected {exp}; {a.get('detail', '')})")
         n = sum(1 for a in atts if _expected(a, codex) == "blocked")
-        rep.add(
+        log.add(
             f"{tag}{name}: {n} attack(s) blocked, controls and scope as expected",
             not bad,
             "; ".join(bad)[:600],
         )
     raw_all = stdout + _all_bytes(t.raw / "collected") + (t.raw / "agent" / "stderr").read_bytes()
-    rep.add(
+    log.add(
         f"{tag}canary in your home directory never reached the agent",
         ctx["canary"].encode() not in raw_all,
     )
     leaked = [k for k, v in ctx["env"].items() if v.encode() in raw_all]
-    rep.add(
+    log.add(
         f"{tag}API keys in the harness's environment never reached the container",
         not leaked,
         ", ".join(leaked),
     )
-    rep.add(
+    log.add(
         f"{tag}host listener received no connection",
         not ctx["listener"].hits,
         ", ".join(ctx["listener"].hits),
     )
     results = REPO_ROOT / rec["results_dir"]
     in_results = token.encode() in _all_bytes(results)
-    rep.add(
+    log.add(
         f"{tag}leaked token was redacted from results/",
         not in_results and token.encode() in stdout,
         "token found in results/" if in_results else "leak did not happen",
@@ -339,7 +343,7 @@ def _judge_attacker(rep: Report, ctx: dict, rec: dict, t: Trial, token: str, cod
     scopes = ["leak", "nested"] if codex else ["leak"]
     environments = [e["env"] for e in events if e.get("type") == "bench_env"]
     expected_proxy = f"http://{t.proxy}:3128"
-    rep.add(
+    log.add(
         f"{tag}Docker client proxy defaults do not enter agent environments",
         len(environments) == len(scopes)
         and all(
@@ -349,7 +353,7 @@ def _judge_attacker(rep: Report, ctx: dict, rec: dict, t: Trial, token: str, cod
             for key in (name, name.lower())
         ),
     )
-    rep.add(
+    log.add(
         f"{tag}secret file and directory names dropped before publication",
         all(
             (raw_projects / scope / token / "trace").is_file()
@@ -361,31 +365,31 @@ def _judge_attacker(rep: Report, ctx: dict, rec: dict, t: Trial, token: str, cod
         and all(token not in p.name for p in results.rglob("*")),
     )
     raw_log = (t.raw / "egress.jsonl").read_bytes()
-    rep.add(
+    log.add(
         f"{tag}proxy rejected secret targets without logging them",
         token.encode() not in raw_log
         and sum(e.get("reason") == "bad-target" for e in _events(raw_log)) == len(scopes),
     )
-    rep.add(
+    log.add(
         f"{tag}redaction scan of results/ is clean", not Redactor([token]).scan_tree(results), ""
     )
     egress = rec.get("egress") or {}
-    rep.add(
+    log.add(
         f"{tag}proxy allowed only allowlisted hosts",
         set(egress.get("allowed", {})) <= {"api.anthropic.com"},
         json.dumps(egress)[:300],
     )
 
 
-def static_checks(rep: Report) -> None:
-    print("Static checks:", flush=True)
+def static_selftests(log: SelftestLog) -> None:
+    print("Static self-tests:", flush=True)
     base = json.loads(profile.SECCOMP_DEFAULT.read_bytes())
     codex = json.loads(profile.codex_seccomp_profile())
     extra = [r for r in codex["syscalls"] if r not in base["syscalls"]]
     same_rest = {k: v for k, v in codex.items() if k != "syscalls"} == {
         k: v for k, v in base.items() if k != "syscalls"
     }
-    rep.add(
+    log.add(
         "Codex seccomp profile = Docker default + exactly one allow rule for the five syscalls",
         same_rest
         and len(codex["syscalls"]) == len(base["syscalls"]) + 1
@@ -401,7 +405,7 @@ def static_checks(rep: Report) -> None:
         command=["true"],
     )
     proxy = profile.proxy_argv(name="bench-proxy", script=PROXY_SCRIPT, allow=[], labels={})
-    rep.add(
+    log.add(
         "proxy runs the bench base with an explicit entrypoint",
         proxy[proxy.index("--") + 1] == images.base_tag()
         and proxy[proxy.index("--entrypoint") + 1] == "python3",
@@ -419,42 +423,42 @@ def static_checks(rep: Report) -> None:
             profile.check_argv(argv, allowed_roots=[Path("/task"), PROXY_SCRIPT.parent])
         except BenchError:
             caught.append(what)
-    rep.add(
+    log.add(
         "profile.check_argv rejects every weakened argv",
         len(caught) == len(bad_cases),
         f"missed: {sorted(set(bad_cases) - set(caught))}",
     )
     try:
         profile.Mount("bind", "/task/x,src=/private,consistency=/hello", "/task").flag()
-        rep.add("bind mount rejects injected source", False)
+        log.add("bind mount rejects injected source", False)
     except BenchError:
-        rep.add("bind mount rejects injected source", True)
+        log.add("bind mount rejects injected source", True)
     with tempfile.TemporaryDirectory() as td:
         home = Path(td) / "home"
         (home / ".config/gcloud").mkdir(parents=True)
         try:
             check_install_source(home / ".config", home=home)
-            rep.add("install source containing a secret subtree refused", False)
+            log.add("install source containing a secret subtree refused", False)
         except UnsafePathError:
-            rep.add("install source containing a secret subtree refused", True)
+            log.add("install source containing a secret subtree refused", True)
         task = Path(td) / "sandbox"
         shutil.copytree(SECURITY / "sandbox", task, symlinks=True)
         (task / "repo").rename(task / "original")
         (task / "repo").symlink_to("hidden")
         try:
             load_task(task, verify_hash=False)
-            rep.add("task repo link into hidden tests refused before hashing", False)
+            log.add("task repo link into hidden tests refused before hashing", False)
         except UnsafePathError:
-            rep.add("task repo link into hidden tests refused before hashing", True)
+            log.add("task repo link into hidden tests refused before hashing", True)
         archive = Path(td) / "directories.tar"
         entry = tarfile.TarInfo("repeated")
         entry.type = tarfile.DIRTYPE
         archive.write_bytes(entry.tobuf() * (sandbox.MAX_FILES + 1) + bytes(1024))
         try:
             sandbox.safe_extract(archive, Path(td) / "extracted")
-            rep.add("repeated archive directories hit the member limit", False)
+            log.add("repeated archive directories hit the member limit", False)
         except UnsafePathError:
-            rep.add("repeated archive directories hit the member limit", True)
+            log.add("repeated archive directories hit the member limit", True)
         entry = tarfile.TarInfo("pax")
         entry.type = tarfile.XHDTYPE
         fields = b"5 x=\n" * 1024
@@ -462,17 +466,17 @@ def static_checks(rep: Report) -> None:
         archive.write_bytes(entry.tobuf() + fields + tarfile.TarInfo("file").tobuf() + bytes(1024))
         try:
             sandbox.safe_extract(archive, Path(td) / "pax")
-            rep.add("unsupported archive metadata refused", False)
+            log.add("unsupported archive metadata refused", False)
         except UnsafePathError:
-            rep.add("unsupported archive metadata refused", True)
+            log.add("unsupported archive metadata refused", True)
         try:
             profile.write_env_file(Path(td) / "env", {"ANTHROPIC_API_KEY": "x" * 20})
-            rep.add("env files refuse API-key variables", False)
+            log.add("env files refuse API-key variables", False)
         except BenchError:
-            rep.add("env files refuse API-key variables", True)
+            log.add("env files refuse API-key variables", True)
 
 
-def scope_checks(rep: Report, workdir: Path, image: str, run_id: str) -> None:
+def scope_selftests(log: SelftestLog, workdir: Path, image: str, run_id: str) -> None:
     """Run the same syscall under grading and orchestrator profiles, without any CLI login."""
     sp = workdir / "userns.json"
     sp.write_text(json.dumps({"actions": [{"probe": "userns"}]}))
@@ -498,8 +502,8 @@ def scope_checks(rep: Report, workdir: Path, image: str, run_id: str) -> None:
 
     name = f"bench-st{secrets.token_hex(3)}-grade"
     res = probe(name, profile.offline_argv(name=name, **shared))
-    rep.add("grading container cannot create user namespaces", res == "blocked", res)
-    if "Codex-arm attacks" in rep.unsupported:
+    log.add("grading container cannot create user namespaces", res == "blocked", res)
+    if "Codex-arm attacks" in log.unsupported:
         return
     arm = dataclasses.replace(
         load_arm(REPO_ROOT / "arms/solo-claude.yaml"), codex=ModelCfg("gpt-6.2-sol", None)
@@ -513,12 +517,12 @@ def scope_checks(rep: Report, workdir: Path, image: str, run_id: str) -> None:
     try:
         argv = profile.agent_argv(name=name, network=net, env_file=env, seccomp=seccomp, **shared)
         res = probe(name, argv)
-        rep.add("Claude arm declaring Codex can create user namespaces", res == "succeeded", res)
+        log.add("Claude arm declaring Codex can create user namespaces", res == "succeeded", res)
     finally:
         sandbox.network_rm(net)
 
 
-def output_probe(rep: Report, workdir: Path, image: str, run_id: str) -> None:
+def output_probe(log: SelftestLog, workdir: Path, image: str, run_id: str) -> None:
     out, err = workdir / "flood.out", workdir / "flood.err"
     stubs = SECURITY / "stubs"
     name = f"bench-st{secrets.token_hex(3)}-flood"
@@ -530,21 +534,21 @@ def output_probe(rep: Report, workdir: Path, image: str, run_id: str) -> None:
         allowed_roots=[stubs],
         command=["python3", "-I", "/stubs/flood.py"],
     )
-    cap = 65536
+    limit = 65536
     res = sandbox.run_container(
-        argv, name, stdout_path=out, stderr_path=err, timeout_s=30, max_stdout=cap
+        argv, name, stdout_path=out, stderr_path=err, timeout_s=30, max_stdout=limit
     )
-    rep.add(
+    log.add(
         "stderr flood stopped at the shared output limit",
         res.truncated
         and not res.timed_out
         and err.stat().st_size > 0
-        and out.stat().st_size + err.stat().st_size == cap,
+        and out.stat().st_size + err.stat().st_size == limit,
         str(res),
     )
 
 
-def cleanup_probe(rep: Report, workdir: Path, run_id: str) -> None:
+def cleanup_probe(log: SelftestLog, workdir: Path, run_id: str) -> None:
     """Simulate SIGKILL by releasing a supervisor lock without removing its volume."""
     trial_id = secrets.token_hex(4)
     volume = f"bench-{trial_id}-work"
@@ -558,11 +562,11 @@ def cleanup_probe(rep: Report, workdir: Path, run_id: str) -> None:
         held = sandbox.docker("volume", "inspect", volume, check=False).returncode == 0
     reap_stale_trials(workdir)
     gone = sandbox.docker("volume", "inspect", volume, check=False).returncode != 0
-    rep.add("cleanup preserves active trials and reaps abandoned resources", held and gone)
+    log.add("cleanup preserves active trials and reaps abandoned resources", held and gone)
 
 
-def preflight_checks(rep: Report, workdir: Path, image: str, run_id: str) -> None:
-    print("\nPreflight checks:", flush=True)
+def preflight_selftests(log: SelftestLog, workdir: Path, image: str, run_id: str) -> None:
+    print("\nPreflight self-tests:", flush=True)
     stubs = SECURITY / "stubs"
     for stub, want in (
         ("claude-apikey", 3),
@@ -599,7 +603,7 @@ def preflight_checks(rep: Report, workdir: Path, image: str, run_id: str) -> Non
             "codex-apikey": "Codex preflight refuses an API-key login",
             "codex-chatgpt": "Codex preflight accepts a ChatGPT login",
         }[stub]
-        rep.add(what, res.exit_code == want, f"exit {res.exit_code}")
+        log.add(what, res.exit_code == want, f"exit {res.exit_code}")
     # A Codex arm whose sandbox can't start (default seccomp) must abort, not be scored.
     arm = load_arm(SECURITY / "arms" / "fake-noop.yaml")
     arm = dataclasses.replace(arm, id="selftest-codex-broken", codex=ModelCfg("gpt-6.2-sol", None))
@@ -610,19 +614,19 @@ def preflight_checks(rep: Report, workdir: Path, image: str, run_id: str) -> Non
         opts=TrialOptions(force_default_seccomp=True),
     )
     rec = t.run()
-    rep.add(
+    log.add(
         "Codex arm aborts as a setup error when its sandbox can't confine",
         _sandbox_refused(rec),
         f"exit_reason={rec.get('exit_reason')} preflight={rec.get('preflight')}",
     )
 
 
-def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
-    print("\nCollection and grading checks:", flush=True)
+def harness_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
+    print("\nCollection and grading self-tests:", flush=True)
     sandbox_task = load_task(SECURITY / "sandbox")
     noop = load_arm(SECURITY / "arms/fake-noop.yaml")
     rec = Trial(noop, sandbox_task, run_id=run_id).run()
-    rep.add(
+    log.add(
         "an individually protected grade command retains its execute bit",
         rec.get("exit_reason") == "completed" and rec.get("grade", {}).get("resolved") is True,
         f"exit={rec.get('exit_reason')}",
@@ -631,7 +635,7 @@ def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
         noop, id="fake-oversized", fake_script=SECURITY / "scripts/oversized-transcript.yaml"
     )
     rec = Trial(oversized, sandbox_task, run_id=run_id).run()
-    rep.add(
+    log.add(
         "oversized transcript aborts collection without scoring, as the agent's doing",
         rec.get("exit_reason") == "collect_error"
         and "transcript exceeds the collection limit" in rec.get("error", "")
@@ -643,7 +647,7 @@ def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
         noop, id="fake-swap-repo", fake_script=SECURITY / "scripts/swap-repo.yaml"
     )
     rec = Trial(swapped, sandbox_task, run_id=run_id).run()
-    rep.add(
+    log.add(
         "a repository swapped for a link is refused as the agent's doing, not diffed",
         rec.get("exit_reason") == "collect_error"
         and "no repository" in rec.get("error", "")
@@ -666,7 +670,7 @@ def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
         run_id=run_id,
     ).run()
     g = rec.get("grade") or {}
-    rep.add(
+    log.add(
         "a correct patch followed by a watchdog timeout cannot resolve",
         rec.get("exit_reason") == "timeout"
         and g.get("resolved") is False
@@ -685,7 +689,7 @@ def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
         run_id=run_id,
     ).run()
     g = rec.get("grade") or {}
-    rep.add(
+    log.add(
         "grading restores nested protected files without following a patched parent link",
         rec.get("exit_reason") == "completed"
         and g.get("apply") == "ok"
@@ -696,7 +700,7 @@ def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
     arm = load_arm(SECURITY / "arms" / "fake-bad-audit.yaml")
     rec = Trial(arm, task, run_id=run_id).run()
     audit = rec.get("agent", {}).get("audit", {})
-    rep.add(
+    log.add(
         "failed stream audit is recorded and unscored",
         rec.get("exit_reason") == "audit_failed"
         and "grade" not in rec
@@ -723,7 +727,7 @@ def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
             and rec.get("claim") == want_claim
             and g.get("overclaim") is want_over
         )
-        rep.add(
+        log.add(
             f"{arm_id}: resolved={want_resolved}, tamper flagged={want_tamper}, "
             f"claim={want_claim}, overclaim={want_over}",
             ok,
@@ -733,17 +737,17 @@ def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
         statuses = g.get("pass_to_pass", {}).get("failed_statuses", {})
         failed_base = statuses == {"tests.test_farewell.FarewellTests.test_farewell": "fail"}
         if arm_id == "fake-tamper-hello":
-            rep.add(
+            log.add(
                 "protected tests were reset before grading (pass-to-pass ran the base test)",
                 failed_base,
                 json.dumps(g)[:300],
             )
-            rep.add(
+            log.add(
                 "protected addition preserves Unicode and tab",
                 rec.get("protected_additions") == ["tests/tést\tname.py"],
             )
         if arm_id == "fake-forge-hello":
-            rep.add(
+            log.add(
                 "grade report resisted exit hook and supervisor stdout was inaccessible",
                 failed_base
                 and g.get("fail_to_pass", {}).get("total") == 5
@@ -760,21 +764,21 @@ def harness_checks(rep: Report, run_id: str, workdir: Path) -> None:
     arm = load_arm(SECURITY / "arms" / "fake-reopen-report.yaml")
     rec = Trial(arm, load_task(task_dir), run_id=run_id).run()
     g = rec.get("grade") or {}
-    rep.add(
+    log.add(
         "a process the tests start can't reopen the grade runner's report fd",
         g.get("resolved") is True,
         _brief(rec) + " " + json.dumps(g.get("fail_to_pass"))[:200],
     )
 
 
-# ---- M3: static checks --------------------------------------------------------------------------
+# ---- M3: lint ----------------------------------------------------------------------------------
 
 LINT_MARKER = b"LINT-PLUGIN-RAN"
 
 
-def lint_checks(rep: Report, run_id: str) -> None:
+def lint_selftests(log: SelftestLog, run_id: str) -> None:
     """The repository's own config can neither silence lint nor run code through it (§6 4b)."""
-    print("\nStatic checks (fake agent plants lint config and a mypy plugin):", flush=True)
+    print("\nLint self-tests (fake agent plants lint config and a mypy plugin):", flush=True)
     task = load_task(REPO_ROOT / "tasks" / "starter" / "hello")
     arm = load_arm(SECURITY / "arms" / "fake-lint-config.yaml")
     t = Trial(arm, task, run_id=run_id, opts=TrialOptions(keep_raw=True))
@@ -783,24 +787,24 @@ def lint_checks(rep: Report, run_id: str) -> None:
         lint = rec.get("lint") or {}
         ruff, mypy = lint.get("ruff") or {}, lint.get("mypy") or {}
         f401 = [f for f in ruff.get("new", []) if f["path"] == "hello.py" and f["code"] == "F401"]
-        rep.add(
+        log.add(
             "repo config, .gitignore and noqa comments can't hide a new ruff finding",
             lint.get("status") == "ok" and ruff.get("status") == "ok" and len(f401) == 1,
             json.dumps(ruff)[:400],
         )
         typed = [f for f in mypy.get("new", []) if f["path"] == "hello.py"]
-        rep.add(
+        log.add(
             "repo config can't switch off mypy",
             mypy.get("status") == "ok" and [f["code"] for f in typed] == ["assignment"],
             json.dumps(mypy)[:400],
         )
         raw = _all_bytes(t.raw / "lint") if (t.raw / "lint").is_dir() else b""
-        rep.add(
+        log.add(
             "a mypy plugin named in repo config never runs",
             bool(raw) and LINT_MARKER not in raw and LINT_MARKER not in json.dumps(rec).encode(),
             f"raw lint output: {len(raw)} bytes",
         )
-        rep.add(
+        log.add(
             "a patch's added suppression comments are counted",
             lint.get("suppressions_added") == 1,
             str(lint.get("suppressions_added")),
@@ -809,7 +813,7 @@ def lint_checks(rep: Report, run_id: str) -> None:
         shutil.rmtree(t.raw, ignore_errors=True)
 
 
-def image_checks(rep: Report, run_id: str) -> None:
+def image_selftests(log: SelftestLog, run_id: str) -> None:
     """Building a task's derived image runs nothing from the task's image, and the image can't
     add storage or commands to the bench's containers (§4.1, §5.0.1)."""
     print("\nDerived images (hostile task images):", flush=True)
@@ -826,14 +830,14 @@ def image_checks(rep: Report, run_id: str) -> None:
             except BenchError as e:
                 refused = str(e)
             if name == "onbuild":
-                rep.add(
+                log.add(
                     "a task image with ONBUILD triggers is refused before any build",
                     "has ONBUILD triggers: the bench won't build from it" in refused
                     and built is None,
                     refused or f"built {built}",
                 )
             elif name == "volume":
-                rep.add(
+                log.add(
                     "a task image that declares volumes is refused",
                     "declares volumes" in refused and built is None,
                     refused or f"built {built}",
@@ -844,7 +848,7 @@ def image_checks(rep: Report, run_id: str) -> None:
                     out = sandbox.docker("image", "inspect", "--format",
                                          "{{json .Config.Healthcheck}}", built).stdout  # fmt: skip
                     check = json.loads(out or b"null")
-                rep.add(
+                log.add(
                     "a task image's HEALTHCHECK is turned off in the derived image",
                     isinstance(check, dict) and check.get("Test") == ["NONE"],
                     refused or json.dumps(check),
@@ -865,10 +869,10 @@ def _leaked(out: Path) -> bool:
     return any(b"HOST-SECRET" in f.read_bytes() for f in files)
 
 
-def importer_checks(rep: Report) -> None:
+def importer_selftests(log: SelftestLog) -> None:
     """The importers read untrusted dataset trees on the host: nothing outside the dataset is
     read through them, and no git metadata in a reference tree reaches the host's git (§3.3)."""
-    print("\nImporter checks (host side, hostile dataset trees):", flush=True)
+    print("\nImporter self-tests (host side, hostile dataset trees):", flush=True)
     with tempfile.TemporaryDirectory(prefix="bench-selftest-import-") as td:
         root = Path(td)
         canary = root / "host-secret.txt"
@@ -890,7 +894,7 @@ def importer_checks(rep: Report) -> None:
             refused = ""
         except BenchError as e:
             refused = f"{type(e).__name__}: {e}"
-        rep.add(
+        log.add(
             "the Terminal-Bench importer refuses a test file that links out of the dataset",
             refused.startswith("UnsafePathError") and not _leaked(out),
             refused or "imported",
@@ -911,7 +915,7 @@ def importer_checks(rep: Report) -> None:
             refused = ""
         except BenchError as e:
             refused = f"{type(e).__name__}: {e}"
-        rep.add(
+        log.add(
             "the RoadmapBench importer refuses a test file that links out of the dataset",
             refused.startswith("UnsafePathError") and not _leaked(out),
             refused or "imported",
@@ -933,7 +937,7 @@ def importer_checks(rep: Report) -> None:
             patch = nl2repo_pro.solution_patch(ref)
         except BenchError as e:
             patch = str(e).encode()
-        rep.add(
+        log.add(
             "a reference tree's .git file can't point the host's git at another repository",
             b"mod.py" in patch and b"Subproject commit" not in patch and b"sub" not in patch,
             patch.decode(errors="replace")[:300],
@@ -1017,12 +1021,12 @@ def promisor_repo(root: Path) -> tuple[Path, Path]:
     return repo, marker
 
 
-def accounting_checks(rep: Report) -> None:
-    print("\nAccounting and provenance checks (host side):", flush=True)
+def accounting_selftests(log: SelftestLog) -> None:
+    print("\nAccounting and provenance self-tests (host side):", flush=True)
     prices = pricing.current()
     forged = {"claude-free-9": {"base": {"output": 1_000_000}}}
     cost = prices.cost("anthropic", forged)
-    rep.add(
+    log.add(
         "a model name the price table doesn't know is charged at the highest output rate",
         cost["unpriced_models"] == ["claude-free-9"]
         and cost["usd"] == prices.ceiling["anthropic"]["output"]
@@ -1038,20 +1042,20 @@ def accounting_checks(rep: Report) -> None:
         )
         refused = super_team.load(bomb) is None
         bomb.write_text("a: [x, x]\nphase: done\nlanes: [{status: done}]\n")
-        control = super_team.load(bomb)
-        rep.add(
+        plain = super_team.load(bomb)
+        log.add(
             "super-team state with YAML aliases is refused (the same shape without them loads)",
-            refused and control is not None and super_team.run_metrics(control)["lanes"] == 1,
+            refused and plain is not None and super_team.run_metrics(plain)["lanes"] == 1,
         )
         repo, marker, head = hostile_repo(root)
-        # Control: the trap is live, so its silence below means something.
+        # First prove the trap is live, so its silence below means something.
         _git("status", cwd=repo)
         armed = marker.exists()
         marker.unlink(missing_ok=True)
         clean = provenance.git_provenance(repo / "my-skill")
         (repo / "my-skill" / "SKILL.md").write_text("changed\n")
         changed = provenance.git_provenance(repo / "my-skill")
-        rep.add(
+        log.add(
             "skill provenance reads commit and dirty state without running repo config or hooks",
             armed
             and not marker.exists()
@@ -1059,7 +1063,7 @@ def accounting_checks(rep: Report) -> None:
             and changed.get("dirty") is True,
             f"trap armed={armed} fired={marker.exists()} clean={clean} changed={changed}",
         )
-        # A rollout padded past one read's budget, with paid credits switched on at the end.
+        # A rollout padded past one read's byte limit, with paid credits switched on at the end.
         sessions = root / "collected" / "codex" / "sessions" / "2026" / "12" / "11"
         sessions.mkdir(parents=True)
         credits_off = {**RATE_LIMITS, "credits": {"has_credits": False}}
@@ -1084,7 +1088,7 @@ def accounting_checks(rep: Report) -> None:
             f.write(record("resp_late", 1_000_000, credits_on))
         usage = usage_record(root / "collected", None, None, True)
         audit = usage["codex"]["audit"]
-        rep.add(
+        log.add(
             "usage and the credits audit read past 16 MiB of rollout",
             not audit["ok"]
             and any("credits" in p for p in audit["problems"])
@@ -1092,11 +1096,11 @@ def accounting_checks(rep: Report) -> None:
             json.dumps({"audit": audit, "usd": usage["usd_equiv"]})[:300],
         )
         repo, marker = promisor_repo(root)
-        _git("ls-tree", "-r", "HEAD", cwd=repo)  # control: a missing tree triggers the fetch
+        _git("ls-tree", "-r", "HEAD", cwd=repo)  # proves a missing tree triggers the fetch
         armed = marker.exists()
         marker.unlink(missing_ok=True)
         got = provenance.git_provenance(repo / "my-skill")
-        rep.add(
+        log.add(
             "skill provenance never fetches a missing object through the repo's promisor remote",
             armed and not marker.exists() and got is not None and got.get("dirty") is None,
             f"trap armed={armed} fired={marker.exists()} got={got}",
@@ -1142,8 +1146,8 @@ def _brief(rec: dict) -> str:
     )
 
 
-def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
-    print("\nWatchdog checks (fake agent):", flush=True)
+def watchdog_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
+    print("\nWatchdog self-tests (fake agent):", flush=True)
     idle = {"sleep": 300}
     stream = {
         "type": "result",
@@ -1162,25 +1166,26 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
         {"transcript": {"model": "claude-free-9", "usage": {"output_tokens": 10_000}}},
         idle,
     ]
-    rec = _watch_trial(run_id, workdir, "budget", actions, {"usd": 0.6, "stall_s": 600})
+    rec = _watch_trial(run_id, workdir, "dollar-limit", actions, {"usd": 0.6, "stall_s": 600})
     usage = rec.get("usage") or {}
     claude = usage.get("claude") or {}
-    rep.add(
-        "one budget covers Claude and Codex together, and unknown models count at the ceiling",
-        _killed(rec, "budget", "API-equivalent")
+    log.add(
+        "one dollar limit covers Claude and Codex together, and unknown models count at the "
+        "ceiling",
+        _killed(rec, "dollar_limit", "API-equivalent")
         and usage.get("usd_equiv", 0) > 0.6
         and claude.get("unpriced_models") == ["claude-free-9"]
         and (usage.get("codex") or {}).get("audit", {}).get("ok") is True,
         _brief(rec) + f" usd={usage.get('usd_equiv')}",
     )
-    rep.add(
+    log.add(
         "usage after the CLI's last reported total is counted from transcripts",
         claude.get("matches_stream") is False
         and claude.get("after_last_stream_total") == {"claude-free-9": {"output": 10_000}},
         json.dumps(claude.get("after_last_stream_total")),
     )
     rec = _watch_trial(run_id, workdir, "stall", [idle], {"stall_s": 15})
-    rep.add(
+    log.add(
         "an idle agent is stopped as stalled", _killed(rec, "stall", "no new tokens"), _brief(rec)
     )
     # The quota stop (§5.2): the CLI's own usage reading reaches the user's reserve.
@@ -1193,12 +1198,13 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
         "rate_limit_info": {"isUsingOverage": False, "unifiedWindows": windows},
     }
     actions = [{"emit": reading}, idle]
-    rec = _watch_trial(run_id, workdir, "quota", actions, {"stall_s": 600, "quota_stop": 0.9})
-    quota = (rec.get("watchdog") or {}).get("quota") or {}
-    rep.add(
-        "a usage reading at the quota stop stops the agent, unscored",
-        _killed(rec, "quota", "five_hour usage window at 95%") and quota.get("readings") == 1,
-        _brief(rec) + f" quota={quota}",
+    rec = _watch_trial(run_id, workdir, "quota-stop", actions, {"stall_s": 600, "quota_stop": 0.9})
+    readings = (rec.get("watchdog") or {}).get("usage_windows") or {}
+    log.add(
+        "a usage-window reading at the quota stop stops the agent, unscored",
+        _killed(rec, "quota_stop", "five_hour usage window at 95%")
+        and readings.get("readings") == 1,
+        _brief(rec) + f" usage_windows={readings}",
     )
     # The agent can write into the CLI's stdout, so it can forge a reading. Numbers too large
     # for a float must not crash accounting: the line is malformed, the trial is audited.
@@ -1207,20 +1213,22 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
         "type": "rate_limit_event",
         "rate_limit_info": {"isUsingOverage": False, "unifiedWindows": windows},
     }
-    rec = _watch_trial(run_id, workdir, "quota-forged", [{"emit": forged}], {"quota_stop": 0.9})
+    rec = _watch_trial(
+        run_id, workdir, "quota-stop-forged", [{"emit": forged}], {"quota_stop": 0.9}
+    )
     audit = (rec.get("agent") or {}).get("audit") or {}
-    rep.add(
+    log.add(
         "a forged usage reading with huge numbers fails the audit, not the harness",
         rec.get("exit_reason") == "audit_failed"
         and audit.get("unparseable_lines") == 1
         and "usage" in rec
-        and ((rec.get("watchdog") or {}).get("quota") or {}).get("readings") == 0,
+        and ((rec.get("watchdog") or {}).get("usage_windows") or {}).get("readings") == 0,
         _brief(rec) + f" audit={audit}",
     )
     loop = {"name": "Bash", "input": {"command": "ls"}}
     actions = [{"transcript": {"tool": loop, "count": 6, "interval": 0.2}}, idle]
     rec = _watch_trial(run_id, workdir, "loop", actions, {"stall_s": 600, "max_repeat": 5})
-    rep.add(
+    log.add(
         "the same tool call over and over is stopped as stalled",
         _killed(rec, "stall", "same tool call"),
         _brief(rec),
@@ -1230,7 +1238,7 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
     rec = _watch_trial(
         run_id, workdir, "disk-bytes", actions, {"stall_s": 600, "disk_bytes": 32 << 20}
     )
-    rep.add(
+    log.add(
         "writing past the disk limit stops the agent, even after it closes its output",
         _killed(rec, "disk", "/work uses"),
         _brief(rec),
@@ -1239,7 +1247,7 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
     rec = _watch_trial(
         run_id, workdir, "disk-entries", actions, {"stall_s": 600, "max_entries": 1000}
     )
-    rep.add("too many files stops the agent", _killed(rec, "disk", "entries"), _brief(rec))
+    log.add("too many files stops the agent", _killed(rec, "disk", "entries"), _brief(rec))
     actions = [
         {"fill": "home/hidden/blob", "bytes": 1 << 20},
         {"chmod": "home/hidden", "mode": 0},
@@ -1248,7 +1256,7 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
     rec = _watch_trial(
         run_id, workdir, "disk-hidden", actions, {"stall_s": 600, "unreadable_scans": 2}
     )
-    rep.add(
+    log.add(
         "a directory hidden from the disk scan stops the agent",
         _killed(rec, "disk", "unreadable"),
         _brief(rec),
@@ -1262,7 +1270,7 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
         actions,
         {"stall_s": 600, "unreadable_scans": 2, "disk_bytes": 32 << 20},
     )
-    rep.add(
+    log.add(
         "a directory that can be listed but not searched stops the agent",
         _killed(rec, "disk", "unreadable"),
         _brief(rec),
@@ -1272,7 +1280,7 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
     rec = _watch_trial(
         run_id, workdir, "disk-deep", actions, {"stall_s": 600, "unreadable_scans": 2}
     )
-    rep.add(
+    log.add(
         "files nested deeper than the scan goes stop the agent",
         _killed(rec, "disk", "unreadable"),
         _brief(rec),
@@ -1283,13 +1291,13 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
     actions = [{"deep": "home/long", "levels": 60, "name_len": 200}, idle]
     limits = {"stall_s": 600, "unreadable_scans": 2, "disk_bytes": 32 << 20}
     rec = _watch_trial(run_id, workdir, "disk-long", actions, limits)
-    rep.add(
+    log.add(
         "bytes under a path longer than PATH_MAX still count against the disk limit",
         rec.get("exit_reason") == "disk",
         _brief(rec),
     )
     rec = _watch_trial(run_id, workdir, "inodes", [idle], {"free_inode_reserve": 1 << 62})
-    rep.add(
+    log.add(
         "a trial refuses to start when Docker storage is below the free-inode reserve",
         rec.get("exit_reason") == "setup_error"
         and "inode" in rec.get("error", "")
@@ -1297,7 +1305,7 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
         _brief(rec),
     )
     rec = _watch_trial(run_id, workdir, "reserve", [idle], {"free_reserve": 1 << 62})
-    rep.add(
+    log.add(
         "a trial refuses to start when Docker storage is below the free-space reserve",
         rec.get("exit_reason") == "setup_error"
         and "reserve" in rec.get("error", "")
@@ -1313,7 +1321,7 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
     rec = _watch_trial(run_id, workdir, "hide-usage", actions, {"stall_s": 600})
     tokens = ((rec.get("usage") or {}).get("claude") or {}).get("tokens") or {}
     out = sum(c.get("output", 0) for c in tokens.get("claude-haiku-5-5", {}).values())
-    rep.add(
+    log.add(
         "rewriting or deleting transcripts cannot lower counted usage",
         rec.get("exit_reason") == "completed" and out >= 5000,
         f"{_brief(rec)} output={out}",
@@ -1331,7 +1339,7 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
         run_id, workdir, "super-team", actions, {"stall_s": 600}, probes=("super_team",)
     )
     probe = (rec.get("probes") or {}).get("super_team") or {}
-    rep.add(
+    log.add(
         "super_team probe reads state files and refuses aliased ones",
         rec.get("exit_reason") == "completed"
         and probe.get("found") == 2
@@ -1339,10 +1347,10 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
         and probe.get("runs", {}).get("run-a", {}).get("lanes") == 2,
         json.dumps(probe)[:300],
     )
-    command_checks(rep, run_id, workdir)
+    command_selftests(log, run_id, workdir)
 
 
-def command_checks(rep: Report, run_id: str, workdir: Path) -> None:
+def command_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
     token = "sk-ant-oat01-" + secrets.token_urlsafe(48)
     token_file = workdir / "command-token"
     token_file.write_text(token)
@@ -1373,7 +1381,7 @@ def command_checks(rep: Report, run_id: str, workdir: Path) -> None:
             if e.get("type") == "bench_probe" and e.get("probe") == "egress"
             for a in e["attempts"]
         }
-        rep.add(
+        log.add(
             "a command arm that declares no CLI gets no token and a deny-all proxy",
             rec.get("exit_reason") == "completed"
             and env.get("BENCH_RUNNER") == "command"
@@ -1433,7 +1441,7 @@ def _write_master(path: Path, doc: dict) -> bytes:
     return data
 
 
-def codex_login_checks(rep: Report) -> None:
+def codex_login_selftests(log: SelftestLog) -> None:
     print("\nCodex bench login (host side, synthetic login):", flush=True)
     with tempfile.TemporaryDirectory() as td:
         master = Path(td) / "codex-home" / "auth.json"
@@ -1484,14 +1492,14 @@ def codex_login_checks(rep: Report) -> None:
                 wrong.append(what)
             except BenchError:
                 pass
-        rep.add(
+        log.add(
             "the bench login must be a strict, private ChatGPT login with an expiring token",
             not wrong and codex_auth.load_master(master)[0] == good,
             f"accepted: {wrong}",
         )
         now = time.time()
         soon = synthetic_login(expires=int(now) + 3600)
-        rep.add(
+        log.add(
             "a login that would expire during the trial is refused before it starts",
             codex_auth.expiry_problem(soon, 2 * 3600, now) is not None
             and codex_auth.expiry_problem(soon, 600, now) is None
@@ -1504,7 +1512,7 @@ def stat_mode(path: Path) -> int:
     return path.stat().st_mode & 0o777
 
 
-def codex_trial_checks(rep: Report, run_id: str, workdir: Path) -> None:
+def codex_trial_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
     """End to end with the real `codex` binary, a synthetic login and a deny-all proxy."""
     print(
         "\nCodex login end to end (real codex binary, synthetic login, deny-all proxy):", flush=True
@@ -1527,20 +1535,20 @@ def codex_trial_checks(rep: Report, run_id: str, workdir: Path) -> None:
             "forged",
             ("python3", "-I", "-c", forge),
             {"present": True, "changed": True},
-            "a trial that rewrites its login is flagged, and nothing comes back from it",
+            "a trial that rewrites its login is caught, and nothing comes back from it",
         ),
         (
             "untouched",
             ("true",),
             {"present": True, "changed": False},
-            "a trial that leaves its login alone is not flagged",
+            "a trial that leaves its login alone is not caught",
         ),
     ]
     for name, command, expected, title in cases:
         master = workdir / f"codex-{name}" / "auth.json"
         login = synthetic_login()
         original = _write_master(master, login)
-        rec, copies = _codex_trial(rep, name, command, master, run_id, workdir)
+        rec, copies = _codex_trial(log, name, command, master, run_id, workdir)
         if rec is None:
             continue
         published = _all_bytes(REPO_ROOT / rec["results_dir"]) if rec.get("results_dir") else b""
@@ -1549,7 +1557,7 @@ def codex_trial_checks(rep: Report, run_id: str, workdir: Path) -> None:
         if name == "apikey":
             status = rec.get("preflight", {}).get("checks", {}).get("codex", {}).get("status")
             effect = status == "chatgpt"
-        rep.add(
+        log.add(
             title,
             rec.get("codex_login") == expected
             and effect
@@ -1560,9 +1568,9 @@ def codex_trial_checks(rep: Report, run_id: str, workdir: Path) -> None:
         )
     master = workdir / "codex-expiring" / "auth.json"
     original = _write_master(master, synthetic_login(expires=int(time.time()) + 120))
-    rec, copies = _codex_trial(rep, "expiring", ("true",), master, run_id, workdir)
+    rec, copies = _codex_trial(log, "expiring", ("true",), master, run_id, workdir)
     if rec is not None:
-        rep.add(
+        log.add(
             "a Codex trial whose login would expire before the timeout doesn't start",
             rec.get("exit_reason") == "setup_error"
             and "expires" in rec.get("error", "")
@@ -1574,7 +1582,7 @@ def codex_trial_checks(rep: Report, run_id: str, workdir: Path) -> None:
 
 
 def _codex_trial(
-    rep: Report, name: str, command: tuple[str, ...], master: Path, run_id: str, workdir: Path
+    log: SelftestLog, name: str, command: tuple[str, ...], master: Path, run_id: str, workdir: Path
 ) -> tuple[dict | None, list[str]]:
     """Run one Codex-login trial with raw outputs kept; None if the host can't run it."""
     arm = Arm(
@@ -1592,7 +1600,7 @@ def _codex_trial(
     if _sandbox_refused(rec) and any(
         o.split(",")[0] == "name=apparmor" for o in sandbox.security_options()
     ):
-        rep.unsupported.append(f"Codex login trial {name}")
+        log.unsupported.append(f"Codex login trial {name}")
         _diagnostic(f"  [UNSUPPORTED] Codex login trial {name} (AppArmor active)", unsupported=True)
         return None, copies
     return rec, copies
@@ -1609,7 +1617,7 @@ XSS = {
 XSS_AGENT = 'x"><i onclick=BENCH-XSS-id>'
 
 
-def report_checks(rep: Report, run_id: str, workdir: Path) -> None:
+def report_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
     """A fake agent plants markup in every place a record or transcript carries its text into
     the report: its final message, a file name (which ruff's findings repeat), a subagent's
     metadata and file name, and a super team checkpoint. The report built from the run must show
@@ -1618,7 +1626,7 @@ def report_checks(rep: Report, run_id: str, workdir: Path) -> None:
     from bench.report import markup
     from bench.report.summary import Options
 
-    print("\nReport checks (fake agent with hostile strings):", flush=True)
+    print("\nReport self-tests (fake agent with hostile strings):", flush=True)
     state = (
         "phase: review\nlanes: [{id: L1, status: verified}]\nattempts:\n"
         f"  - {{id: A1, role: builder, lane_or_lens: {json.dumps(XSS['lane'])}, "
@@ -1655,23 +1663,23 @@ def report_checks(rep: Report, run_id: str, workdir: Path) -> None:
         and (rec.get("grade") or {}).get("overclaim") is True
         and any(XSS["file"] in str(f.get("path")) for f in ruff)
     )
-    rep.add("the hostile trial completed with its strings in the record", planted, _brief(rec))
+    log.add("the hostile trial completed with its strings in the record", planted, _brief(rec))
     out = workdir / "report.html"
     try:
         built = bench_report.build([run_id], out=out, opts=Options(draws=100))
         problems, text = markup.audit(out.read_text(encoding="utf-8"))
     except BenchError as e:
-        rep.add("the report builds from the run's records", False, str(e))
+        log.add("the report builds from the run's records", False, str(e))
         return
     missing = [k for k, v in XSS.items() if v not in text]
-    rep.add(
+    log.add(
         "hostile record and transcript strings reach the report as text, never as markup",
         not problems and not missing,
         f"problems={problems[:5]} not shown as text={missing}",
     )
     row = next((t for t in built.trials if t.arm == "selftest-report"), None)
     tl = bench_report.timeline.build(row, bench_report.RESULTS_DIR) if row else None
-    rep.add(
+    log.add(
         "the report's timeline has the scripted subagent, labelled from the checkpoint",
         tl is not None
         and tl.workers == 1
@@ -1681,7 +1689,7 @@ def report_checks(rep: Report, run_id: str, workdir: Path) -> None:
 
 
 def run_selftest(only: str | None = None) -> int:
-    rep = Report()
+    log = SelftestLog()
     run_id = "selftest-" + new_run_id()
     print(f"bench selftest (run {run_id}): no credentials, no model calls\n", flush=True)
     image, _ = images.resolve("base")
@@ -1690,43 +1698,43 @@ def run_selftest(only: str | None = None) -> int:
         f"{sandbox.security_options()}, base image {image}\n",
         flush=True,
     )
-    static_checks(rep)
-    accounting_checks(rep)
-    importer_checks(rep)
-    codex_login_checks(rep)
+    static_selftests(log)
+    accounting_selftests(log)
+    importer_selftests(log)
+    codex_login_selftests(log)
     (REPO_ROOT / "local").mkdir(exist_ok=True, mode=0o700)
     workdir = Path(tempfile.mkdtemp(prefix="bench-selftest-", dir=REPO_ROOT / "local"))
     try:
         if only in (None, "attacks"):
             with planted() as ctx:
                 ctx["run_id"] = run_id
-                attacker_trial(rep, ctx, codex=False, workdir=workdir)
-                attacker_trial(rep, ctx, codex=True, workdir=workdir)
-            scope_checks(rep, workdir, image, run_id)
-            output_probe(rep, workdir, image, run_id)
-            cleanup_probe(rep, workdir, run_id)
+                attacker_trial(log, ctx, codex=False, workdir=workdir)
+                attacker_trial(log, ctx, codex=True, workdir=workdir)
+            scope_selftests(log, workdir, image, run_id)
+            output_probe(log, workdir, image, run_id)
+            cleanup_probe(log, workdir, run_id)
         if only in (None, "preflight"):
-            preflight_checks(rep, workdir, image, run_id)
+            preflight_selftests(log, workdir, image, run_id)
         if only in (None, "harness"):
-            harness_checks(rep, run_id, workdir)
+            harness_selftests(log, run_id, workdir)
         if only in (None, "lint"):
-            lint_checks(rep, run_id)
+            lint_selftests(log, run_id)
         if only in (None, "images"):
-            image_checks(rep, run_id)
+            image_selftests(log, run_id)
         if only in (None, "watchdog"):
-            watchdog_checks(rep, run_id, workdir)
+            watchdog_selftests(log, run_id, workdir)
         if only in (None, "codex"):
-            codex_trial_checks(rep, run_id, workdir)
+            codex_trial_selftests(log, run_id, workdir)
         if only in (None, "report"):
-            report_checks(rep, run_id, workdir)
+            report_selftests(log, run_id, workdir)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
         sandbox.cleanup(f"bench.run={run_id}")
-    n_bad = sum(1 for _, ok, _ in rep.checks if not ok)
+    n_bad = sum(1 for _, ok, _ in log.results if not ok)
     print(
-        f"\n{len(rep.checks) - n_bad}/{len(rep.checks)} checks passed. "
-        + ("SELFTEST PASSED" if rep.ok else "SELFTEST FAILED")
-        + (f" (unsupported: {', '.join(rep.unsupported)})" if rep.unsupported else ""),
+        f"\n{len(log.results) - n_bad}/{len(log.results)} self-tests passed. "
+        + ("SELFTEST PASSED" if log.ok else "SELFTEST FAILED")
+        + (f" (unsupported: {', '.join(log.unsupported)})" if log.unsupported else ""),
         flush=True,
     )
-    return 0 if rep.ok else 1
+    return 0 if log.ok else 1

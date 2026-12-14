@@ -28,10 +28,10 @@ SKIP_PREFIXES = ("selftest-", "validate-")
 KILLED = watchdog.KILL_REASONS
 # A trial that ended in one of these is left out of scores (DESIGN §5.2, §6). Its spend still
 # counts. `collect_error` has no grade to score (§6). Most say nothing about the arm; the ones
-# its agent caused or may have caused (`agent_caused` below) flag the arm in the headline.
+# its agent caused or may have caused (`agent_caused` below) put a reliability warning on the arm.
 UNSCORED = (
-    "quota",
-    "rate_limited",
+    "quota_stop",
+    "window_full",
     "audit_failed",
     "watchdog_error",
     "harness_error",
@@ -168,7 +168,7 @@ class TrialRow:
     arm: str
     task: str
     tier: str
-    rep: int
+    repetition: int
     runner: str
     exit_reason: str
     dir: Path
@@ -177,9 +177,9 @@ class TrialRow:
     ended: float | None = None
     graded: bool = False
     resolved: bool = False
-    partial: float | None = None
+    tests_passed: float | None = None
     features_total: int = 0
-    feature_score: float | None = None
+    features_accepted: float | None = None  # the share of the task's features accepted
     features_failed: list[str] = field(default_factory=list)
     f2p: tuple[int, int] | None = None  # (passed, total)
     overclaim: bool | None = None
@@ -197,8 +197,8 @@ class TrialRow:
     tamper_flags: list[str] = field(default_factory=list)
     protected_additions: int = 0
     probe: dict | None = None
-    quota_peak: dict[str, float] = field(default_factory=dict)
-    quota_moved: dict[str, float] = field(default_factory=dict)
+    window_peak: dict[str, float] = field(default_factory=dict)
+    window_moved: dict[str, float] = field(default_factory=dict)
     pricing: str = ""
     final_message: str = ""
     error: str = ""
@@ -241,12 +241,12 @@ class TrialRow:
         return self.features_total > 0
 
     @property
-    def success(self) -> float:
-        """The primary success measure (§9): the feature score on a feature-graded task, else
-        resolved as 0 or 1. A watchdog kill keeps the feature score its tests earned, but it
-        cannot resolve (§7)."""
+    def score(self) -> float:
+        """The trial's score (§9): the share of features accepted on a feature-graded task, else
+        resolved as 0 or 1. A watchdog kill keeps the features its tests accepted, but it cannot
+        resolve (§7)."""
         if self.feature_graded:
-            return self.feature_score or 0.0
+            return self.features_accepted or 0.0
         return 1.0 if self.resolved else 0.0
 
 
@@ -318,6 +318,11 @@ def _probe(rec: dict) -> dict | None:
     return {"runs": runs, "unreadable": count(st.get("unreadable")) or 0}
 
 
+def _exit_reason(value: object) -> str:
+    reason = text(value, 40) or "unknown"
+    return watchdog.OLD_EXIT_REASONS.get(reason, reason)
+
+
 def parse_record(rec: dict, trial_dir: Path, rel: str) -> TrialRow:
     g = rec.get("grade") if isinstance(rec.get("grade"), dict) else None
     row = TrialRow(
@@ -326,9 +331,10 @@ def parse_record(rec: dict, trial_dir: Path, rel: str) -> TrialRow:
         arm=text(rec.get("arm"), 80) or "unknown-arm",
         task=text(rec.get("task"), 120) or "unknown-task",
         tier=text(rec.get("tier"), 8) or "?",
-        rep=count(rec.get("rep")) or 0,
+        # Records from before the glossary spell some keys and exit reasons the old way.
+        repetition=count(rec.get("repetition", rec.get("rep"))) or 0,
         runner=text(rec.get("runner"), 20) or "?",
-        exit_reason=text(rec.get("exit_reason"), 40) or "unknown",
+        exit_reason=_exit_reason(rec.get("exit_reason")),
         dir=trial_dir,
         rel=rel,
         started=epoch(rec.get("started_at")),
@@ -337,11 +343,11 @@ def parse_record(rec: dict, trial_dir: Path, rel: str) -> TrialRow:
     if g is not None:
         row.graded = True
         row.resolved = g.get("resolved") is True
-        row.partial = num(g.get("partial"), 0.0, 1.0)
+        row.tests_passed = num(g.get("tests_passed", g.get("partial")), 0.0, 1.0)
         feats = g.get("features")
         if isinstance(feats, dict):
             row.features_total = count(feats.get("total")) or 0
-            row.feature_score = num(feats.get("score"), 0.0, 1.0)
+            row.features_accepted = num(feats.get("score"), 0.0, 1.0)
             row.features_failed = strings(feats.get("failed"), 80, 100)
         f2p = g.get("fail_to_pass")
         if isinstance(f2p, dict) and count(f2p.get("total")) is not None:
@@ -383,17 +389,19 @@ def parse_record(rec: dict, trial_dir: Path, rel: str) -> TrialRow:
     pa = rec.get("protected_additions")
     row.protected_additions = len(pa) if isinstance(pa, list) else 0
     row.probe = _probe(rec)
+    readings = dig(rec, "watchdog", "usage_windows") or dig(rec, "watchdog", "quota")
+    agent = rec.get("agent") if isinstance(rec.get("agent"), dict) else {}
+    first_doc = agent.get("usage_windows_first", agent.get("rate_limit_first"))
+    last_doc = agent.get("usage_windows", agent.get("rate_limit"))
     for window in WINDOWS:
-        peak = num(dig(rec, "watchdog", "quota", "peak", window), 0.0, 1.0)
+        peak = num(dig(readings, "peak", window), 0.0, 1.0)
         if peak is not None:
-            row.quota_peak[window] = peak
-        first = num(dig(rec, "agent", "rate_limit_first", "utilization", window), 0.0, 1.0)
-        last = num(dig(rec, "agent", "rate_limit", "utilization", window), 0.0, 1.0)
-        same_window = dig(rec, "agent", "rate_limit_first", "resets_at", window) == dig(
-            rec, "agent", "rate_limit", "resets_at", window
-        )
+            row.window_peak[window] = peak
+        first = num(dig(first_doc, "utilization", window), 0.0, 1.0)
+        last = num(dig(last_doc, "utilization", window), 0.0, 1.0)
+        same_window = dig(first_doc, "resets_at", window) == dig(last_doc, "resets_at", window)
         if first is not None and last is not None and same_window:
-            row.quota_moved[window] = last - first
+            row.window_moved[window] = last - first
     row.final_message = text(dig(rec, "agent", "final_message"), 2000) or ""
     row.error = text(rec.get("error"), 500) or ""
     row.kill_detail = text(dig(rec, "watchdog", "kill_detail"), 200) or ""
@@ -493,10 +501,10 @@ def load_trials(root: Path, runs: list[Path]) -> tuple[list[TrialRow], list[str]
             if len(trials) >= MAX_TRIALS:
                 raise ReportError(f"more than {MAX_TRIALS} trials")
             trials[row.key] = row
-    return sorted(trials.values(), key=lambda t: (t.arm, t.task, t.rep, t.run_id)), problems
+    return sorted(trials.values(), key=lambda t: (t.arm, t.task, t.repetition, t.run_id)), problems
 
 
-def oracle_bars(validation: Path) -> dict[str, dict[str, int]]:
+def reference_bars(validation: Path) -> dict[str, dict[str, int]]:
     """New ruff and mypy findings the task's reference patch adds, from the newest
     `bench task validate` report per task (DESIGN §13.4: compare arms with these, not zero)."""
     newest: dict[str, tuple[str, dict[str, int]]] = {}
@@ -507,12 +515,13 @@ def oracle_bars(validation: Path) -> dict[str, dict[str, int]]:
             continue
         doc = read_json(validation / name, 16 << 20)
         task = text(dig(doc, "task"), 120)
-        oracle = dig(doc, "oracle")
-        if task is None or not isinstance(oracle, list) or not oracle:
+        # Validation reports from before the glossary call the reference solution `oracle`.
+        tries = dig(doc, "reference") or dig(doc, "oracle")
+        if task is None or not isinstance(tries, list) or not tries:
             continue
         bars = {}
         for tool in LINT_TOOLS:
-            lint = dig(oracle[0], "lint", tool)
+            lint = dig(tries[0], "lint", tool)
             if dig(lint, "status") == "ok" and count(dig(lint, "new_total")) is not None:
                 bars[tool] = dig(lint, "new_total")
         when = text(dig(doc, "started_at"), 40) or ""

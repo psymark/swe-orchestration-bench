@@ -6,7 +6,7 @@ language: python
 source: authored
 image: base
 base_sha256: 6ddc3e20b7a673b16da9c28716b052dc5636f6a11d28f925eca96202ee1be05d
-budgets: { wall_minutes: 10 }
+limits: { wall_minutes: 10 }
 grade:
   command: [python3, -I, /work/hidden/run_tests.py]
   timeout_s: 60

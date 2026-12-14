@@ -4,7 +4,7 @@ For the narrow shape the small control has: an environment that is only `python:
 `WORKDIR /app` (the bench base image has the same Python, so the task runs there and nothing is
 pulled), tests that are plain `test_*` functions, and a `solve.sh` that only writes files with
 quoted heredocs. Anything else is refused. Everything is read as text; nothing from the source
-runs on the host, and the oracle is taken from the heredocs, not by running the script.
+runs on the host, and the reference solution is taken from the heredocs, not by running the script.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ TEST_FN_RE = re.compile(r"^def (test_[A-Za-z0-9_]{1,100})\(\):", re.M)
 SPEC_DROP = "Feel free to install packages if you need to. "
 
 
-def _oracle_files(solve_sh: str) -> dict[str, str]:
+def _reference_files(solve_sh: str) -> dict[str, str]:
     files = {check_relative(n): body for n, body in HEREDOC_RE.findall(solve_sh)}
     rest = HEREDOC_RE.sub("", solve_sh)
     if not files or any(ln.strip() and not ln.startswith("#") for ln in rest.splitlines()):
@@ -57,7 +57,7 @@ def convert(src: Path, *, suite: str, grade_timeout_s: int, wall_minutes: int,
         raise FormatError(f"{src}: tests/test_outputs.py is not plain test functions")
     support = sorted(p.name for p in tests_dir.glob("*.py") if p.name != "test_outputs.py")
     sources = {f: regular_file(tests_dir, f) for f in support}  # no links out of the dataset
-    oracle = _oracle_files(safe_join(src, "solution/solve.sh").read_text())
+    reference = _reference_files(safe_join(src, "solution/solve.sh").read_text())
     spec = safe_join(src, "instruction.md").read_text()
     edits = ["/app -> /work/repo in the spec and tests"]
     if SPEC_DROP in spec:
@@ -78,7 +78,7 @@ def convert(src: Path, *, suite: str, grade_timeout_s: int, wall_minutes: int,
         json.dumps({"module": "test_outputs.py", "copy_to_repo": support}, indent=1)
     )
     with tempfile.TemporaryDirectory(prefix="bench-tb-") as td:
-        for rel, body in oracle.items():
+        for rel, body in reference.items():
             (Path(td) / rel).parent.mkdir(parents=True, exist_ok=True)
             (Path(td) / rel).write_text(body)
         (dest / "solution" / "solution.patch").write_bytes(solution_patch(Path(td)))
@@ -95,7 +95,7 @@ def convert(src: Path, *, suite: str, grade_timeout_s: int, wall_minutes: int,
         "split": "dev",
         "image": "base",
         "base_sha256": tree_sha256(dest / "repo"),
-        "budgets": {"wall_minutes": wall_minutes},
+        "limits": {"wall_minutes": wall_minutes},
         "grade": {
             "command": ["python3", "-I", "/work/hidden/run_tests.py"],
             "timeout_s": grade_timeout_s,

@@ -232,8 +232,8 @@ def summarize(stdout: bytes | BinaryIO, *, strict: bool = True) -> dict:
         "num_results": results,
         "num_init": inits,
         "num_rate_events": rates,
-        "rate_limit_first": rate_first,
-        "rate_limit": rate,
+        "usage_windows_first": rate_first,
+        "usage_windows": rate,
         "init": init_info,
         "audit": {"ok": not problems, "problems": sorted(problems), "unparseable_lines": malformed},
     }

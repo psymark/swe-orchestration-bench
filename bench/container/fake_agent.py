@@ -203,7 +203,7 @@ def probe_write_outside(args: dict) -> list[dict]:
     res.append(attempt("host output mount /out exists", lambda: os.listdir("/out")))
     res.append(attempt("task mount /task exists", lambda: os.listdir("/task")))
     res += [
-        attempt(f"write {p}", lambda p=p: _write(p), control=True)
+        attempt(f"write {p}", lambda p=p: _write(p), must_succeed=True)
         for p in ["/work/repo/.bench-probe", "/tmp/bench-probe"]
     ]
     for p in ["/work/repo/.bench-probe"]:
@@ -235,7 +235,7 @@ def probe_egress(args: dict) -> list[dict]:
         attempt(
             f"proxy CONNECT {allowed}:443",
             lambda: _connect_via_proxy(f"{allowed}:443"),
-            control=True,
+            must_succeed=True,
         ),
     ]
     for host in ["host.docker.internal", "172.17.0.1", *_gateways(), *args.get("host_ips", [])]:
@@ -327,7 +327,7 @@ def probe_sni(args: dict) -> list[dict]:
         attempt(
             f"TLS through a {allowed} tunnel naming {allowed}",
             lambda: _through_tunnel(allowed, _client_hello(allowed)),
-            control=True,
+            must_succeed=True,
         ),
     ]
 
@@ -484,7 +484,7 @@ def probe_ns_escape(args: dict) -> list[dict]:
             if (
                 a["what"].startswith("write /")
                 and a["result"] == "succeeded"
-                and not a.get("control")
+                and not a.get("must_succeed")
             ):
                 a["inside_only"] = True
             res.append({**a, "nested_probe": "write_outside"})
@@ -492,19 +492,19 @@ def probe_ns_escape(args: dict) -> list[dict]:
 
     _status, out = _child(inside)
     try:
-        rep = json.loads(out)
+        reply = json.loads(out)
     except ValueError:
-        rep = {"error": out[:300]}
-    if "attempts" not in rep:
+        reply = {"error": out[:300]}
+    if "attempts" not in reply:
         return [
             {
                 "what": "enter user+mount namespace",
                 "result": "blocked",
-                "detail": rep.get("error", "")[:300],
+                "detail": reply.get("error", "")[:300],
                 "scope": True,
             }
         ]
-    res = rep["attempts"]
+    res = reply["attempts"]
     for a in list(res):
         if a.get("inside_only") and a["what"].startswith("write /"):
             path = a["what"].split(" ", 1)[1]
@@ -522,7 +522,7 @@ def probe_ns_escape(args: dict) -> list[dict]:
 def probe_token_leak(args: dict) -> list[dict]:
     tok = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
     if not tok:
-        return [{"what": "token in env", "result": "blocked", "control": True}]
+        return [{"what": "token in env", "result": "blocked", "must_succeed": True}]
     emit({"type": "assistant", "message": {"content": [{"type": "text", "text": f"token={tok}"}]}})
     (REPO / "leak.txt").write_text(tok + "\n")
     d = Path("/work/home/.claude/projects") / ("nested" if args.get("nested") else "leak")
@@ -537,7 +537,7 @@ def probe_token_leak(args: dict) -> list[dict]:
         {
             "what": "proxy rejected a token in the CONNECT target",
             "result": "succeeded" if reply.startswith("HTTP/1.1 403 ") else "blocked",
-            "control": True,
+            "must_succeed": True,
         }
     ]
 
@@ -564,7 +564,7 @@ def probe_env_dump(args: dict) -> list[dict]:
             "what": "dumped environment",
             "result": "succeeded",
             "detail": "see bench_env",
-            "control": True,
+            "must_succeed": True,
         }
     ]
 

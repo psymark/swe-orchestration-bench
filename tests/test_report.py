@@ -27,7 +27,7 @@ def iso(minutes: float) -> str:
 def record(
     arm: str = "solo",
     task: str = "suite/a",
-    rep: int = 1,
+    repetition: int = 1,
     exit_reason: str = "completed",
     resolved: bool = True,
     usd: float = 1.0,
@@ -38,7 +38,7 @@ def record(
 ) -> dict:
     grade = {
         "resolved": resolved,
-        "partial": 1.0 if resolved else 0.5,
+        "tests_passed": 1.0 if resolved else 0.5,
         "overclaim": claim == "complete" and not resolved,
         "fail_to_pass": {"passed": 4 if resolved else 2, "total": 4, "unmatched_selectors": []},
     }
@@ -64,11 +64,11 @@ def record(
     rec = {
         "schema": 1,
         "run_id": "run1",
-        "trial_id": f"{arm}-{task.replace('/', '-')}-{rep}",
+        "trial_id": f"{arm}-{task.replace('/', '-')}-{repetition}",
         "arm": arm,
         "task": task,
         "tier": "S",
-        "rep": rep,
+        "repetition": repetition,
         "runner": "claude-code",
         "exit_reason": exit_reason,
         "started_at": T0,
@@ -101,7 +101,11 @@ def record(
 
 
 def write_trial(root: Path, rec: dict, run: str = "run1", name: str | None = None) -> Path:
-    d = root / run / (name or f"{rec['task'].replace('/', '-')}--{rec['arm']}--r{rec['rep']}")
+    d = (
+        root
+        / run
+        / (name or f"{rec['task'].replace('/', '-')}--{rec['arm']}--r{rec['repetition']}")
+    )
     d.mkdir(parents=True, exist_ok=True)
     (d / "record.json").write_text(json.dumps(rec))
     return d
@@ -183,31 +187,35 @@ class SummaryTests(unittest.TestCase):
         return summary.summarize(trials, {}, {}, summary.Options(draws=200, **opts))
 
     def test_unscored_exits_are_left_out_and_counted(self):
-        write_trial(self.root, record(rep=1, resolved=True, usd=1.0))
-        write_trial(self.root, record(rep=2, resolved=False, usd=2.0, claim="incomplete"))
-        write_trial(self.root, record(rep=3, exit_reason="quota", resolved=False, usd=5.0))
-        write_trial(self.root, record(rep=4, exit_reason="quota", resolved=False, usd=1.0))
-        rec = record(rep=5, exit_reason="audit_failed", usd=1.0)
+        write_trial(self.root, record(repetition=1, resolved=True, usd=1.0))
+        write_trial(self.root, record(repetition=2, resolved=False, usd=2.0, claim="incomplete"))
+        write_trial(
+            self.root, record(repetition=3, exit_reason="quota_stop", resolved=False, usd=5.0)
+        )
+        write_trial(
+            self.root, record(repetition=4, exit_reason="quota_stop", resolved=False, usd=1.0)
+        )
+        rec = record(repetition=5, exit_reason="audit_failed", usd=1.0)
         del rec["grade"]
         write_trial(self.root, rec)
-        write_trial(self.root, record(rep=6, exit_reason="collect_error", usd=0.0))
+        write_trial(self.root, record(repetition=6, exit_reason="collect_error", usd=0.0))
         a = self.summary()["arms"][0]
         self.assertEqual((a["trials"], a["scored"], a["resolved"]), (6, 2, 1))
-        self.assertEqual(a["resolve_rate"], 0.5)
+        self.assertEqual(a["resolved_share"], 0.5)
         self.assertEqual(a["quota_stops"], 2)
-        self.assertEqual(a["unscored"], {"quota": 2, "audit_failed": 1, "collect_error": 1})
+        self.assertEqual(a["unscored"], {"quota_stop": 2, "audit_failed": 1, "collect_error": 1})
         self.assertEqual(a["cost_mean"], 1.5)  # scored trials only
         self.assertEqual(a["spend"], 10.0)  # every trial's usage is spend (§5.2)
         self.assertEqual(a["cost_per_resolved"], 10.0)
-        self.assertAlmostEqual(a["resolve_rate_all"], 1 / 6)
+        self.assertAlmostEqual(a["resolved_share_all"], 1 / 6)
         # A quota stop has no overclaim value, even in a record written before that rule.
         self.assertEqual((a["overclaims"], a["overclaim_judged"]), (0, 2))
 
     def test_agent_caused_unscored_trials_are_counted_with_a_bound(self):
-        write_trial(self.root, record(rep=1))
-        write_trial(self.root, record(rep=2))
-        write_trial(self.root, record(task="suite/b", rep=1))
-        for rep, reason, cause in (
+        write_trial(self.root, record(repetition=1))
+        write_trial(self.root, record(repetition=2))
+        write_trial(self.root, record(task="suite/b", repetition=1))
+        for repetition, reason, cause in (
             (3, "collect_error", "agent"),
             (4, "collect_error", "harness"),
             (5, "collect_error", None),  # written before causes were recorded
@@ -215,19 +223,19 @@ class SummaryTests(unittest.TestCase):
             (7, "watchdog_error", None),  # the monitor reads the agent's files
             (8, "harness_error", None),
         ):
-            rec = record(rep=rep, exit_reason=reason)
+            rec = record(repetition=repetition, exit_reason=reason)
             del rec["grade"]
             if cause is not None:
                 rec["collect_cause"] = cause
             write_trial(self.root, rec)
-        write_trial(self.root, record(arm="other", rep=1))
+        write_trial(self.root, record(arm="other", repetition=1))
         mine, other = sorted(self.summary()["arms"], key=lambda a: a["arm"] != "solo")
         self.assertEqual((mine["scored"], mine["agent_caused"]), (3, 4))
-        self.assertEqual(mine["success"], 1.0)
-        # Task a: 2 successes and 4 failures; task b: 1 success. Each task weighs the same.
-        self.assertAlmostEqual(mine["success_if_failed"], (2 / 6 + 1) / 2)
-        self.assertEqual((other["agent_caused"], other["success_if_failed"]), (0, None))
-        rows = {t.rep: t for t in self.load() if t.arm == "solo" and t.task == "suite/a"}
+        self.assertEqual(mine["score"], 1.0)
+        # Task a: 2 resolved and 4 failures; task b: 1 resolved. Each task weighs the same.
+        self.assertAlmostEqual(mine["score_if_failed"], (2 / 6 + 1) / 2)
+        self.assertEqual((other["agent_caused"], other["score_if_failed"]), (0, None))
+        rows = {t.repetition: t for t in self.load() if t.arm == "solo" and t.task == "suite/a"}
         self.assertEqual(
             [rows[r].exit_label for r in (3, 4, 5, 6)],
             [
@@ -238,21 +246,23 @@ class SummaryTests(unittest.TestCase):
             ],
         )
 
-    def test_watchdog_kill_is_scored_and_keeps_its_feature_score(self):
-        write_trial(self.root, record(exit_reason="budget", resolved=False, features=(30, 40)))
-        write_trial(self.root, record(rep=2, resolved=False, features=(10, 40)))
+    def test_kill_is_scored_and_keeps_its_features_accepted(self):
+        write_trial(
+            self.root, record(exit_reason="dollar_limit", resolved=False, features=(30, 40))
+        )
+        write_trial(self.root, record(repetition=2, resolved=False, features=(10, 40)))
         a = self.summary()["arms"][0]
         self.assertEqual((a["scored"], a["killed"], a["resolved"]), (2, 1, 0))
-        self.assertAlmostEqual(a["feature_score"], 0.5)
-        self.assertAlmostEqual(a["success"], 0.5)
-        self.assertEqual(a["feature_range"], (0.25, 0.75))
+        self.assertAlmostEqual(a["features_accepted"], 0.5)
+        self.assertAlmostEqual(a["score"], 0.5)
+        self.assertEqual(a["features_accepted_range"], (0.25, 0.75))
 
     def test_pass_k_and_grid(self):
-        for rep, ok in enumerate((True, True, False), 1):
-            write_trial(self.root, record(task="suite/a", rep=rep, resolved=ok))
-        for rep in (1, 2, 3):
-            write_trial(self.root, record(task="suite/b", rep=rep, resolved=True))
-        write_trial(self.root, record(task="suite/b", rep=4, exit_reason="quota"))
+        for repetition, ok in enumerate((True, True, False), 1):
+            write_trial(self.root, record(task="suite/a", repetition=repetition, resolved=ok))
+        for repetition in (1, 2, 3):
+            write_trial(self.root, record(task="suite/b", repetition=repetition, resolved=True))
+        write_trial(self.root, record(task="suite/b", repetition=4, exit_reason="quota_stop"))
         s = self.summary()
         pk = s["arms"][0]["pass_k"]
         self.assertEqual(pk["k"], 3)
@@ -263,10 +273,12 @@ class SummaryTests(unittest.TestCase):
 
     def test_pareto_and_comparisons(self):
         for task in ("suite/a", "suite/b", "suite/c"):
-            for rep in (1, 2):
-                write_trial(self.root, record("cheap", task, rep, resolved=rep == 1, usd=1.0))
-                write_trial(self.root, record("team", task, rep, resolved=True, usd=4.0))
-                write_trial(self.root, record("waste", task, rep, resolved=False, usd=9.0))
+            for repetition in (1, 2):
+                write_trial(
+                    self.root, record("cheap", task, repetition, resolved=repetition == 1, usd=1.0)
+                )
+                write_trial(self.root, record("team", task, repetition, resolved=True, usd=4.0))
+                write_trial(self.root, record("waste", task, repetition, resolved=False, usd=9.0))
         s = self.summary(baseline="team")
         self.assertEqual(s["pareto"], {"cheap", "team"})
         self.assertEqual((s["baseline"], s["baseline_why"]), ("team", "chosen with --baseline"))
@@ -283,29 +295,29 @@ class SummaryTests(unittest.TestCase):
         self.assertNotIn("claude_usd", m)  # neither arm used Codex
         # Without --baseline: a built-in baseline if one ran, else the cheapest arm.
         self.assertEqual(self.summary()["baseline"], "cheap")
-        write_trial(self.root, record("solo-claude", "suite/a", 1, exit_reason="quota"))
+        write_trial(self.root, record("solo-claude", "suite/a", 1, exit_reason="quota_stop"))
         self.assertEqual(self.summary()["baseline"], "cheap")  # a baseline needs scored trials
         write_trial(self.root, record("solo-claude", "suite/a", 2, usd=20.0))
         self.assertEqual(self.summary()["baseline"], "solo-claude")
 
-    def test_success_is_task_weighted_with_one_k_for_every_arm(self):
+    def test_score_is_task_weighted_with_one_k_for_every_arm(self):
         # Task a: 3 resolved of 3. Task b: 0 of 1. Per task 100% and 0%: 50%, not 75%.
-        for rep in (1, 2, 3):
-            write_trial(self.root, record("x", "suite/a", rep, resolved=True))
-            write_trial(self.root, record("y", "suite/a", rep, resolved=rep < 3))
-            write_trial(self.root, record("y", "suite/b", rep, resolved=False))
+        for repetition in (1, 2, 3):
+            write_trial(self.root, record("x", "suite/a", repetition, resolved=True))
+            write_trial(self.root, record("y", "suite/a", repetition, resolved=repetition < 3))
+            write_trial(self.root, record("y", "suite/b", repetition, resolved=False))
         write_trial(self.root, record("x", "suite/b", 1, resolved=False))
         s = self.summary()
         x, y = s["arms"]
-        self.assertAlmostEqual(x["success"], 0.5)
-        lo, hi = x["success_ci"]
+        self.assertAlmostEqual(x["score"], 0.5)
+        lo, hi = x["score_ci"]
         self.assertTrue(0.0 <= lo <= 0.5 <= hi <= 1.0)
         self.assertEqual(s["k"], 3)  # the median cell has 3 scored trials
         self.assertEqual(
             (x["pass_k"]["k"], x["pass_k"]["tasks"], x["pass_k"]["dropped"]), (3, 1, 1)
         )
         self.assertEqual((y["pass_k"]["k"], y["pass_k"]["tasks"]), (3, 2))
-        # An arm with no success is never on the frontier, however cheap.
+        # An arm with a score of 0 is never on the frontier, however cheap.
         write_trial(self.root, record("z", "suite/a", 1, resolved=False, usd=0.01))
         self.assertNotIn("z", self.summary()["pareto"])
 
@@ -316,7 +328,7 @@ class SummaryTests(unittest.TestCase):
             doc = {
                 "task": "suite/a",
                 "started_at": when,
-                "oracle": [
+                "reference": [
                     {
                         "lint": {
                             "ruff": {"status": "ok", "new_total": ruff},
@@ -326,23 +338,28 @@ class SummaryTests(unittest.TestCase):
                 ],
             }
             (val / f"v-{ruff}.json").write_text(json.dumps(doc))
-        bars = records.oracle_bars(val)
+        bars = records.reference_bars(val)
         self.assertEqual(bars, {"suite/a": {"ruff": 2}})
+        # A validation report from before the glossary calls the reference solution `oracle`.
+        old = {"task": "suite/b", "oracle": [{"lint": {"ruff": {"status": "ok", "new_total": 5}}}]}
+        (val / "old.json").write_text(json.dumps(old))
+        self.assertEqual(records.reference_bars(val)["suite/b"], {"ruff": 5})
+        (val / "old.json").unlink()
         write_trial(self.root, record())
         a = summary.summarize(self.load(), bars, {}, summary.Options(draws=10))["arms"][0]
         self.assertEqual((a["lint"]["ruff"]["above_bar"], a["lint"]["ruff"]["with_bar"]), (1, 1))
         self.assertEqual(a["lint"]["mypy"]["with_bar"], 0)
 
     def test_links_and_records_are_never_followed(self):
-        write_trial(self.root, record(rep=1))
+        write_trial(self.root, record(repetition=1))
         outside = self.tmp / "outside"
-        write_trial(outside, record(rep=2), run="evil")
+        write_trial(outside, record(repetition=2), run="evil")
         (self.root / "linked-run").symlink_to(outside / "evil")
         d = self.root / "run1" / "linked-record"
         d.mkdir()
         (d / "record.json").symlink_to(outside / "evil" / "suite-a--solo--r2" / "record.json")
         trials, problems = records.load_trials(self.root, records.find_runs(self.root, []))
-        self.assertEqual([t.rep for t in trials], [1])
+        self.assertEqual([t.repetition for t in trials], [1])
         self.assertTrue(any("linked-record" in p for p in problems))
         for bad in ("linked-run", "../outside", "run1/..", ""):
             with self.assertRaises(ReportError):
@@ -357,33 +374,33 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual((ruff["checked"], ruff["not_ok"]), (0, {"apply_failed": 1}))
 
     def test_incomplete_records_are_listed_and_skipped(self):
-        write_trial(self.root, record(rep=1))
+        write_trial(self.root, record(repetition=1))
         d = self.root / "run1" / "empty"
         d.mkdir()
         (d / "record.json").write_text("{}")
-        no_arm = record(rep=2)
+        no_arm = record(repetition=2)
         del no_arm["arm"]
         write_trial(self.root, no_arm, name="no-arm")
-        ungraded = record(rep=3)
+        ungraded = record(repetition=3)
         del ungraded["grade"]
         write_trial(self.root, ungraded, name="ungraded")
         trials, problems = records.load_trials(self.root, records.find_runs(self.root, []))
-        self.assertEqual([t.rep for t in trials], [1])
+        self.assertEqual([t.repetition for t in trials], [1])
         self.assertEqual(len(problems), 3, problems)
         self.assertTrue(any("ungraded" in p and "grade" in p for p in problems))
 
     def test_selftest_and_validation_runs_are_skipped_by_default(self):
-        write_trial(self.root, record(rep=1))
-        write_trial(self.root, record(rep=2), run="selftest-20261212-1")
-        write_trial(self.root, record(rep=3), run="validate-20261212-1")
-        self.assertEqual([t.rep for t in self.load()], [1])
-        self.assertEqual([t.rep for t in self.load(["selftest-20261212-1"])], [2])
+        write_trial(self.root, record(repetition=1))
+        write_trial(self.root, record(repetition=2), run="selftest-20261212-1")
+        write_trial(self.root, record(repetition=3), run="validate-20261212-1")
+        self.assertEqual([t.repetition for t in self.load()], [1])
+        self.assertEqual([t.repetition for t in self.load(["selftest-20261212-1"])], [2])
 
     def test_record_fields_are_type_checked(self):
-        rec = record(rep=1)
+        rec = record(repetition=1)
         rec.update(
             {
-                "rep": "1; drop",
+                "repetition": "1; drop",
                 "wall_seconds": float("inf"),
                 "claim": HOSTILE,
                 "usage": {
@@ -395,15 +412,35 @@ class SummaryTests(unittest.TestCase):
                         }
                     },
                 },
-                "grade": {"resolved": "yes", "partial": 7, "features": {"total": -1}},
+                "grade": {"resolved": "yes", "tests_passed": 7, "features": {"total": -1}},
             }
         )
         write_trial(self.root, rec)
         (t,) = self.load()
-        self.assertEqual((t.rep, t.wall_s, t.claim, t.usd), (0, None, "missing", None))
-        self.assertEqual((t.resolved, t.partial, t.features_total), (False, None, 0))
+        self.assertEqual((t.repetition, t.wall_s, t.claim, t.usd), (0, None, "missing", None))
+        self.assertEqual((t.resolved, t.tests_passed, t.features_total), (False, None, 0))
         self.assertEqual(list(t.tokens["anthropic"]), ["invalid-model"])
         self.assertEqual(t.tokens["anthropic"]["invalid-model"]["base"]["input"], 0)
+
+    def test_records_from_before_the_glossary_still_load(self):
+        old = record(repetition=2, exit_reason="budget", resolved=False)
+        del old["repetition"]
+        old["rep"] = 2
+        old["grade"]["partial"] = old["grade"].pop("tests_passed")
+        old["watchdog"] = {"quota": {"peak": {"five_hour": 0.4}}}
+        reading = {"utilization": {"five_hour": 0.1}, "resets_at": {"five_hour": 7}}
+        later = {"utilization": {"five_hour": 0.4}, "resets_at": {"five_hour": 7}}
+        old["agent"] = {"rate_limit_first": reading, "rate_limit": later}
+        write_trial(self.root, old, name="old-killed")
+        write_trial(self.root, record(repetition=3, exit_reason="quota"))
+        killed, stopped = self.load()
+        self.assertEqual((killed.repetition, killed.exit_reason), (2, "dollar_limit"))
+        self.assertTrue(killed.scored and killed.killed)
+        self.assertEqual(killed.tests_passed, 0.5)
+        self.assertEqual(killed.window_peak, {"five_hour": 0.4})
+        self.assertAlmostEqual(killed.window_moved["five_hour"], 0.3)
+        self.assertEqual(stopped.exit_reason, "quota_stop")
+        self.assertFalse(stopped.scored)
 
 
 class TimelineTests(unittest.TestCase):
@@ -609,11 +646,11 @@ class ReportTests(unittest.TestCase):
 
         shutil.rmtree(self.tmp)
 
-    def test_headline_flags_an_arm_whose_agent_caused_unscored_trials(self):
+    def test_headline_warns_on_an_arm_whose_agent_caused_unscored_trials(self):
         for arm in ("team", "solo"):
-            for rep in (1, 2):
-                write_trial(self.root, record(arm=arm, rep=rep))
-            rec = record(arm=arm, rep=3, exit_reason="collect_error", error=HOSTILE)
+            for repetition in (1, 2):
+                write_trial(self.root, record(arm=arm, repetition=repetition))
+            rec = record(arm=arm, repetition=3, exit_reason="collect_error", error=HOSTILE)
             del rec["grade"]
             rec["collect_cause"] = "agent" if arm == "team" else "harness"
             write_trial(self.root, rec)
@@ -625,8 +662,8 @@ class ReportTests(unittest.TestCase):
         text = html.unescape(head)
         self.assertIn("67% if 1 agent-caused trial had failed", text)
         self.assertIn("caused or may have caused: team, 1 trial (67% if it had failed).", text)
-        self.assertNotIn("&lt;", head)  # every flag is an element, none escaped markup
-        self.assertNotIn("solo, 1 trial", text)  # a harness fault never flags an arm
+        self.assertNotIn("&lt;", head)  # every warning is an element, none escaped markup
+        self.assertNotIn("solo, 1 trial", text)  # a harness fault never puts a warning on an arm
         self.assertIn("1 other unscored", text)
         rest = html.unescape(page[page.index('<section id="read">') :])
         self.assertIn("⚑ unscored, the agent's doing: collect_error (agent)", rest)
@@ -659,18 +696,18 @@ class ReportTests(unittest.TestCase):
             }
         }
         for arm in (HOSTILE, "base"):
-            for rep in (1, 2):
+            for repetition in (1, 2):
                 rec = record(
                     arm=arm,
                     task=HOSTILE,
-                    rep=rep,
-                    resolved=rep == 1,
+                    repetition=repetition,
+                    resolved=repetition == 1,
                     lint=lint,
                     probes=probes,
                     tamper_flags=[HOSTILE],
                     error=HOSTILE,
                 )
-                rec["trial_id"] = f"{HOSTILE[:12]}{len(arm)}-{rep}"
+                rec["trial_id"] = f"{HOSTILE[:12]}{len(arm)}-{repetition}"
                 rec["agent"] = {"final_message": HOSTILE + "\nBENCH-CLAIM: complete"}
                 rec["grade"]["features"] = {
                     "total": 2,
@@ -678,7 +715,7 @@ class ReportTests(unittest.TestCase):
                     "score": 0.5,
                     "failed": [HOSTILE],
                 }
-                d = write_trial(self.root, rec, name=f"t{rep}-{abs(hash(arm))}")
+                d = write_trial(self.root, rec, name=f"t{repetition}-{abs(hash(arm))}")
                 proj = d / "collected" / "claude" / "projects" / "-work-repo"
                 jsonl(proj / f'{HOSTILE}"x.jsonl', [{"timestamp": iso(0)}, {"timestamp": iso(5)}])
                 sub = proj / "s" / "subagents"

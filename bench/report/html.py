@@ -50,7 +50,7 @@ tr:target td{background:var(--page);outline:2px solid var(--s1)}
 small,.dim{color:var(--ink2)}code{font-size:12px}
 pre{white-space:pre-wrap;max-height:240px;overflow:auto;background:var(--page);padding:8px;
 border-radius:4px;font-size:12px}
-a{color:var(--link)}strong.clear{font-weight:700}.flag{font-weight:700}
+a{color:var(--link)}strong.clear{font-weight:700}.warning{font-weight:700}
 summary{cursor:pointer;color:var(--ink);margin:4px 0}
 details details{margin-left:16px}
 .tag{display:inline-block;padding:0 6px;border:1px solid var(--border);border-radius:9px;
@@ -95,9 +95,10 @@ svg{max-width:100%}}
 """
 
 DASH = "—"
-# An unscored trial the arm's own agent caused or may have caused (TrialRow.agent_caused).
-FLAG = "⚑"
-FLAG_TIP = (
+# The reliability warning: unscored trials the arm's own agent caused or may have caused
+# (TrialRow.agent_caused).
+WARNING = "⚑"
+WARNING_TIP = (
     "Unscored trials this arm's agent caused or may have caused: collection failed on what it "
     "left (collect_error, agent), or the monitor, which reads its files, stopped reporting "
     "(watchdog_error). Left out of every score, like other unscored trials."
@@ -199,12 +200,12 @@ def section(title: str, *content, ident: str | None = None) -> Safe:
 
 
 def arm_order(s: dict) -> list[dict]:
-    """The baseline first, then by primary success (best first), then by name."""
+    """The baseline first, then by score (best first), then by name."""
     return sorted(
         s["arms"],
         key=lambda a: (
             a["arm"] != s["baseline"],
-            -(a["success"] if a["success"] is not None else -1.0),
+            -(a["score"] if a["score"] is not None else -1.0),
             a["arm"],
         ),
     )
@@ -370,7 +371,7 @@ class _Placer:
 
 
 def pareto_svg(arms: list[dict], front: set[str]) -> Safe | None:
-    pts_ = [a for a in arms if a["cost_mean"] is not None and a["success"] is not None]
+    pts_ = [a for a in arms if a["cost_mean"] is not None and a["score"] is not None]
     if not pts_:
         return None
     W, H, L, R, T, B = 960, 440, 70, 24, 20, 56
@@ -424,38 +425,38 @@ def pareto_svg(arms: list[dict], front: set[str]) -> Safe | None:
                 "text-anchor": "middle",
                 "transform": f"rotate(-90 14 {T + ph / 2:.1f})",
             },
-            "Primary success",
+            "Score",
         )
     )
     placer = _Placer((L + 2, T, W - 2, T + ph - 2))
     fr = sorted((a for a in pts_ if a["arm"] in front), key=lambda a: a["cost_mean"])
     if len(fr) > 1:
-        d = [f"M{sx(fr[0]['cost_mean']):.1f},{sy(fr[0]['success']):.1f}"]
-        px, py = sx(fr[0]["cost_mean"]), sy(fr[0]["success"])
+        d = [f"M{sx(fr[0]['cost_mean']):.1f},{sy(fr[0]['score']):.1f}"]
+        px, py = sx(fr[0]["cost_mean"]), sy(fr[0]["score"])
         for a in fr[1:]:
-            x, y = sx(a["cost_mean"]), sy(a["success"])
+            x, y = sx(a["cost_mean"]), sy(a["score"])
             d.append(f"H{x:.1f}V{y:.1f}")
             placer.block(px, py - 2, x, py + 2)
             placer.block(x - 2, py, x + 2, y)
             px, py = x, y
         els.append(h("path", {"class": "front", "d": "".join(d)}))
     for a in pts_:
-        x, y = sx(a["cost_mean"]), sy(a["success"])
+        x, y = sx(a["cost_mean"]), sy(a["score"])
         placer.block(x - 7, y - 7, x + 7, y + 7)
-        ci = a.get("success_ci")
+        ci = a.get("score_ci")
         if ci is not None:
             placer.block(x - 2, sy(ci[1]), x + 2, sy(ci[0]))
             els.append(
                 h("line", {"class": "whisker", "x1": x, "x2": x, "y1": sy(ci[0]), "y2": sy(ci[1])})
             )
     labels: list = []
-    for a in sorted(pts_, key=lambda a: (-a["success"], a["cost_mean"])):
-        x, y = sx(a["cost_mean"]), sy(a["success"])
+    for a in sorted(pts_, key=lambda a: (-a["score"], a["cost_mean"])):
+        x, y = sx(a["cost_mean"]), sy(a["score"])
         cls = "dot-front" if a["arm"] in front else "dot-other"
-        ci = a.get("success_ci")
+        ci = a.get("score_ci")
         tip = (
-            f"{a['arm']}: primary success {pct(a['success'])}{ci_text(*(ci or (None, None)))}, "
-            f"resolve rate {pct(a['resolve_rate'])}, mean cost {usd(a['cost_mean'])}, "
+            f"{a['arm']}: score {pct(a['score'])}{ci_text(*(ci or (None, None)))}, "
+            f"resolved {pct(a['resolved_share'])}, mean cost {usd(a['cost_mean'])}, "
             f"{a['scored']} scored trials"
         )
         els.append(h("circle", {"class": cls, "cx": x, "cy": y, "r": 5}, h("title", None, tip)))
@@ -479,14 +480,14 @@ def pareto_svg(arms: list[dict], front: set[str]) -> Safe | None:
             "width": W,
             "height": H,
             "role": "img",
-            "aria-label": "Primary success against mean cost per trial, one point per arm",
+            "aria-label": "Score against mean cost per trial, one point per arm",
         },
         els,
     )
 
 
 def forest_svg(rows: list[dict], baseline: str) -> Safe | None:
-    """Δ primary success of each arm over the baseline, with its interval and a zero line."""
+    """Δ score of each arm over the baseline, with its interval and a zero line."""
     rows = [r for r in rows if r["m"] is not None]
     if not rows:
         return None
@@ -523,7 +524,9 @@ def forest_svg(rows: list[dict], baseline: str) -> Safe | None:
         y = T + i * row + row / 2
         word = verdict(m)
         clear = word in ("clearly better", "clearly worse")
-        tip = f"{r['arm']} − {baseline}: {pts(m['point'])} pts{ci_text(m['low'], m['high'], pts)}"
+        tip = (
+            f"{r['arm']} − {baseline}: {pts(m['point'])} points{ci_text(m['low'], m['high'], pts)}"
+        )
         if m["low"] is not None:
             els.append(
                 h(
@@ -565,7 +568,7 @@ def forest_svg(rows: list[dict], baseline: str) -> Safe | None:
             "width": W,
             "height": H,
             "role": "img",
-            "aria-label": f"Difference in primary success from {baseline}, percentage points",
+            "aria-label": f"Difference in score from {baseline}, in points",
         },
         els,
     )
@@ -714,7 +717,7 @@ def gantt_svg(tl: Timeline, t: TrialRow, results_root: Path, links: Links) -> Sa
 
 SECTIONS = (
     ("headline", "Headline"),
-    ("pareto", "Cost vs success"),
+    ("pareto", "Cost vs score"),
     ("compare", "Comparisons"),
     ("summary", "Per arm"),
     ("grid", "Task × arm"),
@@ -738,8 +741,9 @@ def header(s: dict, meta: dict, trials: list[TrialRow]) -> Safe:
         h(
             "li",
             None,
-            "Primary success is the feature score on feature-graded tasks and resolved (0 or 1) "
-            "elsewhere (§9), averaged per task first so each task weighs the same. Its intervals "
+            "The score is the share of features accepted on feature-graded tasks and resolved "
+            "(0 or 1) elsewhere (§9), averaged per task first so each task weighs the same. Its "
+            "intervals "
             "are 95% bootstrap intervals over tasks, then trials within each task (§10).",
         ),
         h(
@@ -749,16 +753,17 @@ def header(s: dict, meta: dict, trials: list[TrialRow]) -> Safe:
             h("code", None, ", ".join(UNSCORED)),
             ") are counted per arm, with quota stops on their own, and their spend still "
             "counts (DESIGN §5.2, §6). ",
-            h("span", {"class": "flag"}, FLAG),
-            " marks an arm whose agent caused or may have caused some of them: collection "
-            "failed on what it left, or the monitor stopped reporting. The headline gives its "
-            "primary success if those trials had failed.",
+            h("span", {"class": "warning"}, WARNING),
+            ", the reliability warning, marks an arm whose agent caused or may have caused some "
+            "of them: collection failed on what it left, or the monitor stopped reporting. The "
+            "headline gives its score if those trials had failed.",
         ),
         h(
             "li",
             None,
-            "A watchdog kill (timeout, budget, stall, disk, output limit) is scored: it can't "
-            "resolve (§7), and its feature and partial scores keep what the tests accepted.",
+            "A kill (timeout, dollar limit, stall, disk, output limit) is scored: it can't "
+            "resolve (§7), and its features accepted and tests passed keep what the tests "
+            "accepted.",
         ),
         h(
             "li",
@@ -806,30 +811,27 @@ def headline_section(s: dict) -> Safe:
     vs = _vs_baseline(s)
     by = {a["arm"]: a for a in arms}
     lead: list = []
-    scored_arms = [a for a in arms if a["success"] is not None]
+    scored_arms = [a for a in arms if a["score"] is not None]
     if not scored_arms:
         lead.append("No arm has a scored trial yet.")
     elif len(arms) == 1:
         a = arms[0]
         lead.append(
-            f"One arm, {a['arm']}: primary success {pct(a['success'])}"
-            f"{ci_text(*(a['success_ci'] or (None, None)))} at {usd(a['cost_mean'])} per trial."
+            f"One arm, {a['arm']}: score {pct(a['score'])}"
+            f"{ci_text(*(a['score_ci'] or (None, None)))} at {usd(a['cost_mean'])} per trial."
         )
     else:
-        best = max(scored_arms, key=lambda a: (a["success"], -(a["cost_mean"] or 0.0)))
-        ci = ci_text(*(best["success_ci"] or (None, None)))
+        best = max(scored_arms, key=lambda a: (a["score"], -(a["cost_mean"] or 0.0)))
+        ci = ci_text(*(best["score_ci"] or (None, None)))
         if best["arm"] == base:
-            lead.append(
-                f"The baseline, {base}, has the highest primary success: "
-                f"{pct(best['success'])}{ci}."
-            )
+            lead.append(f"The baseline, {base}, has the highest score: {pct(best['score'])}{ci}.")
         else:
             m = vs.get(best["arm"], {})
-            d, r = m.get("success"), m.get("usd")
-            text = f"Highest primary success: {best['arm']}, {pct(best['success'])}{ci}"
+            d, r = m.get("score"), m.get("usd")
+            text = f"Highest score: {best['arm']}, {pct(best['score'])}{ci}"
             if d is not None:
                 text += (
-                    f", {pts(d['point'])} pts{ci_text(d['low'], d['high'], pts)} over {base} "
+                    f", {pts(d['point'])} points{ci_text(d['low'], d['high'], pts)} over {base} "
                     f"({verdict(d)})"
                 )
             if r is not None and r["point"] is not None:
@@ -843,18 +845,18 @@ def headline_section(s: dict) -> Safe:
             f"{'is' if unscored == 1 else 'are'} unscored and left out of every score: see "
             "Per arm, Exit reasons."
         )
-    flagged = [a for a in arms if a["agent_caused"]]
-    if flagged:
+    warned = [a for a in arms if a["agent_caused"]]
+    if warned:
         lead.append(
             join(
                 " ",
-                h("span", {"class": "flag"}, FLAG),
+                h("span", {"class": "warning"}, WARNING),
                 " Unscored trials the arm's own agent caused or may have caused: "
                 + "; ".join(
                     f"{a['arm']}, {plural(a['agent_caused'], 'trial')} "
-                    f"({pct(a['success_if_failed'])} if "
+                    f"({pct(a['score_if_failed'])} if "
                     f"{'it' if a['agent_caused'] == 1 else 'they'} had failed)"
-                    for a in flagged
+                    for a in warned
                 )
                 + ".",
             )
@@ -862,15 +864,15 @@ def headline_section(s: dict) -> Safe:
     rows = []
     for a in arms:
         m = vs.get(a["arm"], {})
-        d, r = m.get("success"), m.get("usd")
-        ci = a["success_ci"]
+        d, r = m.get("score"), m.get("usd")
+        ci = a["score_ci"]
         word = verdict(d)
         if a["arm"] == base:
             delta: object = h("span", {"class": "dim"}, "baseline")
         elif d is None:
             delta = DASH
         else:
-            txt = f"{pts(d['point'])} pts{ci_text(d['low'], d['high'], pts)}"
+            txt = f"{pts(d['point'])} points{ci_text(d['low'], d['high'], pts)}"
             delta = join(
                 h("strong", {"class": "clear"}, txt)
                 if word in ("clearly better", "clearly worse")
@@ -878,40 +880,40 @@ def headline_section(s: dict) -> Safe:
                 h("br"),
                 h("small", None, word),
             )
-        flags: list = []
+        notes: list = []
         if a["agent_caused"]:
-            flags.append(
+            notes.append(
                 h(
                     "span",
-                    {"class": "flag", "title": FLAG_TIP},
-                    f"{FLAG} {a['agent_caused']} agent-caused",
+                    {"class": "warning", "title": WARNING_TIP},
+                    f"{WARNING} {a['agent_caused']} agent-caused",
                 )
             )
         if a["quota_stops"]:
-            flags.append(plural(a["quota_stops"], "quota stop"))
+            notes.append(plural(a["quota_stops"], "quota stop"))
         other = a["trials"] - a["scored"] - a["quota_stops"] - a["agent_caused"]
         if other:
-            flags.append(f"{other} other unscored")
+            notes.append(f"{other} other unscored")
         if a["killed"]:
-            flags.append(f"{a['killed']} killed")
+            notes.append(f"{a['killed']} killed")
         rows.append(
             [
                 join(
                     a["arm"],
                     h("span", {"class": "tag"}, "baseline") if a["arm"] == base else None,
-                    h("span", {"class": "flag", "title": FLAG_TIP}, f" {FLAG}")
+                    h("span", {"class": "warning", "title": WARNING_TIP}, f" {WARNING}")
                     if a["agent_caused"]
                     else None,
                 ),
                 join(
-                    f"{pct(a['success'])}{ci_text(*(ci or (None, None)))}",
+                    f"{pct(a['score'])}{ci_text(*(ci or (None, None)))}",
                     h("br"),
-                    dot_whisker(a["success"], ci, f"{a['arm']}: {pct(a['success'])}"),
+                    dot_whisker(a["score"], ci, f"{a['arm']}: {pct(a['score'])}"),
                     h("br") if a["agent_caused"] else None,
                     h(
                         "small",
-                        {"class": "flag", "title": FLAG_TIP},
-                        f"{FLAG} {pct(a['success_if_failed'])} if "
+                        {"class": "warning", "title": WARNING_TIP},
+                        f"{WARNING} {pct(a['score_if_failed'])} if "
                         f"{plural(a['agent_caused'], 'agent-caused trial')} had failed",
                     )
                     if a["agent_caused"]
@@ -929,7 +931,7 @@ def headline_section(s: dict) -> Safe:
                     h(
                         "small",
                         None,
-                        *[p for i, f in enumerate(flags) for p in ((", ", f) if i else (f,))],
+                        *[p for i, f in enumerate(notes) for p in ((", ", f) if i else (f,))],
                     ),
                 ),
             ]
@@ -937,20 +939,21 @@ def headline_section(s: dict) -> Safe:
     head = [
         "Arm",
         (
-            "Primary success [95% CI]",
-            "Feature score on feature-graded tasks, resolved (0/1) elsewhere; each task weighs "
+            "Score [95% CI]",
+            "Share of features accepted on feature-graded tasks, resolved (0/1) elsewhere; each "
+            "task weighs "
             "the same; bootstrap interval over tasks",
         ),
         (
             f"Δ vs {base} [95% CI]" if base else "Δ vs baseline",
-            "Paired over shared tasks, percentage points (§10)",
+            "Paired over shared tasks, in points (§10)",
         ),
         ("Cost / trial", "Mean API-equivalent dollars per scored trial"),
         ("Cost ratio", f"Task-averaged cost per trial ÷ {base}'s"),
         ("Wall time", "Mean wall time per scored trial"),
         (
             "Scored / all",
-            f"Unscored trials (quota stops, harness exits and agent-caused ones, {FLAG}) are "
+            f"Unscored trials (quota stops, harness exits and agent-caused ones, {WARNING}) are "
             "left out",
         ),
     ]
@@ -958,7 +961,7 @@ def headline_section(s: dict) -> Safe:
     if (
         base in by
         and all(
-            (vs.get(a["arm"], {}).get("success") or {}).get("tasks", 0) < 2
+            (vs.get(a["arm"], {}).get("score") or {}).get("tasks", 0) < 2
             for a in arms
             if a["arm"] != base
         )
@@ -985,14 +988,14 @@ def pareto_section(s: dict) -> Safe:
         "p",
         None,
         h("span", {"class": "key k-main"}, ""),
-        "on the cost–success frontier",
+        "on the cost–score frontier",
         h("span", {"class": "key k-other"}, ""),
-        "dominated: another arm is at least as successful for no more cost. An arm with no "
-        "success is never on the frontier. Whiskers are 95% intervals: where they overlap, the "
+        "dominated: another arm scores at least as high for no more cost. An arm with a score "
+        "of 0 is never on the frontier. Whiskers are 95% intervals: where they overlap, the "
         "ranking isn't settled. Hover a point for its numbers.",
     )
     return section(
-        "Cost vs success",
+        "Cost vs score",
         legend,
         svg or h("p", None, "No scored trials."),
         ident="pareto",
@@ -1001,8 +1004,8 @@ def pareto_section(s: dict) -> Safe:
 
 def _comparison_table(comps: list[dict], used: list[str]) -> Safe:
     labels = {
-        "success": ("Δ primary success", "B − A, percentage points"),
-        "resolved": ("Δ resolve rate", "B − A, percentage points"),
+        "score": ("Δ score", "B − A, in points"),
+        "resolved": ("Δ resolved share", "B − A, in points"),
         "usd": ("Cost ratio", "B ÷ A, task-averaged cost per trial"),
         "wall": ("Wall-time ratio", "B ÷ A, task-averaged wall time"),
         "claude_usd": ("Claude-cost ratio", "B ÷ A, when either arm used Codex"),
@@ -1020,7 +1023,7 @@ def _comparison_table(comps: list[dict], used: list[str]) -> Safe:
                 cells.append(DASH)
                 continue
             if m["kind"] == "difference":
-                txt = f"{pts(m['point'])} pts{ci_text(m['low'], m['high'], pts)}"
+                txt = f"{pts(m['point'])} points{ci_text(m['low'], m['high'], pts)}"
                 word = verdict(m)
                 cells.append(
                     h("strong", {"class": "clear"}, txt)
@@ -1048,7 +1051,7 @@ def comparison_section(s: dict) -> Safe:
             h("p", None, "Needs two arms with scored trials on a shared task."),
             ident="compare",
         )
-    keys = ["success", "resolved", "usd", "wall", "claude_usd"]
+    keys = ["score", "resolved", "usd", "wall", "claude_usd"]
     used = [k for k in keys if any(k in c["metrics"] for c in comps)]
     base = s["baseline"]
     order = {a["arm"]: i for i, a in enumerate(arm_order(s))}
@@ -1056,7 +1059,7 @@ def comparison_section(s: dict) -> Safe:
     rest = [c for c in comps if not c["baseline"]]
     forest = forest_svg(
         sorted(
-            ({"arm": c["b"], "m": c["metrics"].get("success")} for c in mine),
+            ({"arm": c["b"], "m": c["metrics"].get("score")} for c in mine),
             key=lambda r: -(r["m"]["point"] if r["m"] else -9),
         ),
         base,
@@ -1067,7 +1070,7 @@ def comparison_section(s: dict) -> Safe:
             "p",
             None,
             f"Each arm against the baseline, {base}, over the tasks both have scored trials on. "
-            "Each task's mean weighs the same. Differences are B − A in percentage points; "
+            "Each task's mean weighs the same. Differences are B − A in points; "
             "ratios are B ÷ A of the task-averaged means. Intervals are 95% two-stage bootstrap "
             f"intervals ({s['draws']} draws, fixed seed): tasks with replacement, then each "
             "arm's trials within each task (§10). Bold marks a difference whose interval "
@@ -1094,7 +1097,7 @@ def summary_tables(s: dict) -> Safe:
     k = s["k"]
     rows = []
     for a in arms:
-        ci = a["resolve_ci"]
+        ci = a["resolved_ci"]
         pk = a["pass_k"]
         pk_txt = DASH
         if pk and pk["pass_at_k"] is not None:
@@ -1104,18 +1107,18 @@ def summary_tables(s: dict) -> Safe:
         row = [
             a["arm"],
             f"{a['scored']} / {a['trials']}",
-            f"{pct(a['resolve_rate'])} ({a['resolved']}/{a['scored']})"
+            f"{pct(a['resolved_share'])} ({a['resolved']}/{a['scored']})"
             + (f" [{pct(ci[0])}, {pct(ci[1])}]" if ci else ""),
         ]
         if feats:
             row += [
-                f"{pct(a['feature_score'])} (n={a['feature_trials']})"
+                f"{pct(a['features_accepted'])} (n={a['feature_trials']})"
                 if a["feature_trials"]
                 else DASH,
-                f"{pct(a['success'])}{ci_text(*(a['success_ci'] or (None, None)))}",
+                f"{pct(a['score'])}{ci_text(*(a['score_ci'] or (None, None)))}",
             ]
         row += [
-            pct(a["partial"]),
+            pct(a["tests_passed"]),
             pk_txt,
             f"{a['overclaims']}/{a['overclaim_judged']} ({pct(a['overclaim_rate'])})",
         ]
@@ -1123,15 +1126,15 @@ def summary_tables(s: dict) -> Safe:
     head: list = [
         "Arm",
         ("Scored / all", "Unscored trials are left out of every score"),
-        ("Resolve rate [95% CI]", "Wilson interval over the arm's scored trials"),
+        ("Resolved [95% CI]", "Share of the arm's scored trials resolved; Wilson interval"),
     ]
     if feats:
         head += [
-            ("Feature score", "Mean share of accepted features on feature-graded tasks"),
-            ("Primary success [95% CI]", "Each task weighs the same; bootstrap over tasks"),
+            ("Features accepted", "Mean share of features accepted on feature-graded tasks"),
+            ("Score [95% CI]", "Each task weighs the same; bootstrap over tasks"),
         ]
     head += [
-        ("Partial", "Mean share of the task's hidden tests passed"),
+        ("Tests passed", "Mean share of the task's hidden tests passed"),
         (
             f"pass@{k} / pass^{k}" if k else "pass@k / pass^k",
             f"Chance that at least one / all of {k} trials resolve, averaged over tasks with "
@@ -1139,7 +1142,7 @@ def summary_tables(s: dict) -> Safe:
         ),
         ("Overclaims", "Scored trials that claimed complete while the hidden tests failed"),
     ]
-    success = table(head, rows, numeric=set(range(1, len(head))))
+    scores = table(head, rows, numeric=set(range(1, len(head))))
     rows = []
     for a in arms:
         rows.append(
@@ -1171,45 +1174,45 @@ def summary_tables(s: dict) -> Safe:
     reasons = s["exit_reasons"]
     rows = []
     for a in arms:
-        other = sum(v for k, v in a["unscored"].items() if k != "quota") - a["agent_caused"]
+        other = sum(v for k, v in a["unscored"].items() if k != "quota_stop") - a["agent_caused"]
         rows.append(
             [
                 a["arm"],
                 a["quota_stops"],
                 join(
-                    h("span", {"class": "flag"}, f"{FLAG} ") if a["agent_caused"] else None,
+                    h("span", {"class": "warning"}, f"{WARNING} ") if a["agent_caused"] else None,
                     str(a["agent_caused"]),
                 ),
-                pct(a["success_if_failed"]) if a["agent_caused"] else DASH,
+                pct(a["score_if_failed"]) if a["agent_caused"] else DASH,
                 other,
                 a["killed"],
                 a["tampered"],
-                pct(a["resolve_rate_all"]),
+                pct(a["resolved_share_all"]),
             ]
             + [a["exits"].get(r, 0) for r in reasons]
         )
     head = [
         "Arm",
-        ("Quota stops", "Stopped at the Claude usage limit (§5.2): unscored"),
-        ("Agent-caused unscored", FLAG_TIP),
+        ("Quota stops", "Stopped because a Claude usage window was too full (§5.2): unscored"),
+        ("Agent-caused unscored", WARNING_TIP),
         (
-            "Primary success if they had failed",
-            "A bound: primary success with the agent-caused unscored trials counted as failures",
+            "Score if they had failed",
+            "A bound: the score with the agent-caused unscored trials counted as failures",
         ),
         ("Other unscored", "Harness, audit and setup exits: unscored"),
-        ("Watchdog kills", "Timeout, budget, stall, disk or output limit: scored, unresolved"),
+        ("Kills", "Timeout, dollar limit, stall, disk or output limit: scored, unresolved"),
         ("Tamper-flagged", "Scored trials with a tamper flag"),
         (
-            "Resolve rate, unscored as failures",
-            "A bound: the resolve rate if every unscored trial had failed",
+            "Resolved, unscored as failures",
+            "A bound: the resolved share if every unscored trial had failed",
         ),
     ]
     head += [f"{r} (unscored)" if r not in ("completed", "crash", *KILLED) else r for r in reasons]
     exits = table(head, rows, numeric=set(range(1, len(head))))
     return section(
         "Per arm",
-        h("h3", None, "Success"),
-        success,
+        h("h3", None, "Score"),
+        scores,
         h("h3", None, "Cost and time"),
         cost,
         h("h3", None, "Exit reasons"),
@@ -1278,18 +1281,18 @@ def lint_table(s: dict) -> Safe:
             "p",
             None,
             'New ruff and mypy findings per scored trial (§6 step 4b). "Above bar" counts '
-            "trials with more new findings than the task's reference patch adds (the oracle's "
-            "bar, from local/validation). A patch that didn't apply counts as not run.",
+            "trials with more new findings than the task's reference solution adds (its bar, "
+            "from local/validation). A patch that didn't apply counts as not run.",
         ),
         table(
             [
                 "Arm",
                 "ruff new, mean",
-                ("ruff above bar", "Trials above the oracle's bar / trials with a bar"),
+                ("ruff above bar", "Trials above the reference solution's bar / trials with a bar"),
                 "ruff top rules",
                 "ruff not run",
                 "mypy new, mean",
-                ("mypy above bar", "Trials above the oracle's bar / trials with a bar"),
+                ("mypy above bar", "Trials above the reference solution's bar / trials with a bar"),
                 "mypy top codes",
                 "mypy not run",
                 ("Suppressions added", "noqa and type: ignore comments the patches add"),
@@ -1300,11 +1303,11 @@ def lint_table(s: dict) -> Safe:
         h(
             "details",
             None,
-            h("summary", None, f"Oracle bars ({plural(len(bars), 'task')})"),
+            h("summary", None, f"Reference solution's bars ({plural(len(bars), 'task')})"),
             table(["Task", "ruff", "mypy"], bars, numeric={1, 2}),
         )
         if bars
-        else h("p", None, "No oracle bars found."),
+        else h("p", None, "No reference solution's bars found."),
         ident="lint",
     )
 
@@ -1314,7 +1317,7 @@ def grid_section(s: dict) -> Safe:
     arms = [a["arm"] for a in arm_order(s)]
 
     def task_mean(task: str) -> float | None:
-        vals = [s["grid"][(task, a)]["success"] for a in arms]
+        vals = [s["grid"][(task, a)]["score"] for a in arms]
         vals = [v for v in vals if v is not None]
         return sum(vals) / len(vals) if vals else None
 
@@ -1322,7 +1325,7 @@ def grid_section(s: dict) -> Safe:
     tasks = sorted(s["tasks"], key=lambda t: (means[t] is None, means[t] or 0.0, t))
     head = [h("th", None, "Task (hardest first)")]
     head += [h("th", {"title": a}, short(a, 18)) for a in arms]
-    head.append(h("th", {"title": "Mean primary success over the arms"}, "Mean"))
+    head.append(h("th", {"title": "Mean score over the arms"}, "Mean"))
     rows = []
     for task in tasks:
         kind = "features" if task in feats else "resolve"
@@ -1334,20 +1337,22 @@ def grid_section(s: dict) -> Safe:
                 continue
             mark = "†" if c["unscored"] else ""
             tip = (
-                f"{arm} on {task}: resolved {c['resolved']}/{c['scored']}, primary success "
-                f"{pct(c['success'])}" + (f", {c['unscored']} unscored left out" if mark else "")
+                f"{arm} on {task}: resolved {c['resolved']}/{c['scored']}, score "
+                f"{pct(c['score'])}" + (f", {c['unscored']} unscored left out" if mark else "")
             )
             if c["scored"] == 0:
                 cells.append(h("td", {"class": "cell na", "title": tip}, f"0 scored{mark}"))
                 continue
-            step = round((c["success"] or 0.0) * 12)
-            main = pct(c["feature_score"]) if task in feats else f"{c['resolved']}/{c['scored']}"
+            step = round((c["score"] or 0.0) * 12)
+            main = (
+                pct(c["features_accepted"]) if task in feats else f"{c['resolved']}/{c['scored']}"
+            )
             cells.append(h("td", {"class": f"cell q{step}", "title": tip}, main + mark))
         cells.append(h("td", {"class": "cell mean"}, pct(means[task])))
         rows.append(h("tr", None, cells))
     by = {a["arm"]: a for a in s["arms"]}
     foot = [h("td", {"class": "mean"}, "Mean over tasks")]
-    foot += [h("td", {"class": "cell mean"}, pct(by[a]["success"])) for a in arms]
+    foot += [h("td", {"class": "cell mean"}, pct(by[a]["score"])) for a in arms]
     foot.append(h("td", None, ""))
     rows.append(h("tr", None, foot))
     return section(
@@ -1355,8 +1360,8 @@ def grid_section(s: dict) -> Safe:
         h(
             "p",
             None,
-            "Resolved over scored trials; on feature-graded tasks, the mean feature score. "
-            "Shade follows primary success: the further from the page colour, the better. "
+            "Resolved over scored trials; on feature-graded tasks, the mean share of features "
+            "accepted. Shade follows the score: the further from the page colour, the better. "
             "† marks a cell with unscored trials left out (hover for counts).",
         ),
         h("table", None, h("thead", None, h("tr", None, head)), h("tbody", None, rows)),
@@ -1407,7 +1412,7 @@ def process_section(s: dict, timelines: dict, results_root: Path, links: Links, 
             t: TrialRow = r["trial"]
             types = ", ".join(f"{k} {v}" for k, v in sorted(r["subagent_types"].items())) or DASH
             split = " / ".join(usd(r["usd_split"].get(k)) for k in ("main", "subagents", "codex"))
-            ref = h("a", {"href": anchor(ids[t.key])}, f"{t.task} r{t.rep}")
+            ref = h("a", {"href": anchor(ids[t.key])}, f"{t.task} r{t.repetition}")
             if r["probe"]:
                 roles = (
                     ", ".join(f"{k} {v}" for k, v in sorted(r["attempts_by_role"].items())) or DASH
@@ -1472,7 +1477,11 @@ def process_section(s: dict, timelines: dict, results_root: Path, links: Links, 
         # Gantt charts: trials to read first, then the busiest.
         charted = sorted(
             (r for r in listed if timelines.get(r["trial"].key) is not None and r["workers"]),
-            key=lambda r: (r["trial"].key not in to_read, -(r["workers"] or 0), r["trial"].rep),
+            key=lambda r: (
+                r["trial"].key not in to_read,
+                -(r["workers"] or 0),
+                r["trial"].repetition,
+            ),
         )
         charts = []
         for r in charted[:MAX_GANTTS]:
@@ -1496,8 +1505,8 @@ def process_section(s: dict, timelines: dict, results_root: Path, links: Links, 
                     h(
                         "summary",
                         None,
-                        f"{t.task} · rep {t.rep} · {t.exit_reason} · {tl.workers} workers, "
-                        f"peak {tl.peak}, span {dur(tl.span_s)}",
+                        f"{t.task} · repetition {t.repetition} · {t.exit_reason} · "
+                        f"{tl.workers} workers, peak {tl.peak}, span {dur(tl.span_s)}",
                     ),
                     h(
                         "p",
@@ -1565,7 +1574,7 @@ def _why(t: TrialRow) -> tuple[int, list[str]]:
     if t.agent_caused:
         sure = t.exit_reason == "collect_error" and t.collect_cause == "agent"
         who = "the agent's doing" if sure else "perhaps the agent's doing"
-        why.append(f"{FLAG} unscored, {who}: {t.exit_label}")
+        why.append(f"{WARNING} unscored, {who}: {t.exit_label}")
         rank = min(rank, 2)
     elif not t.scored:
         why.append(f"unscored: {t.exit_label}")
@@ -1585,7 +1594,7 @@ def to_read_section(s: dict, timelines: dict, results_root: Path, links: Links, 
     blocks = []
     total = len(s["to_read"])
     for arm in [a["arm"] for a in arm_order(s)]:
-        entries = sorted(by_arm.get(arm, []), key=lambda e: (e[0][0], e[1].task, e[1].rep))
+        entries = sorted(by_arm.get(arm, []), key=lambda e: (e[0][0], e[1].task, e[1].repetition))
         if not entries:
             continue
         items = []
@@ -1602,12 +1611,16 @@ def to_read_section(s: dict, timelines: dict, results_root: Path, links: Links, 
                 counts["failed"] += 1
             score = []
             if t.scored and t.feature_graded:
-                score.append(f"features {pct(t.feature_score)} of {t.features_total}")
+                score.append(f"features accepted {pct(t.features_accepted)} of {t.features_total}")
             if t.scored and t.f2p:
                 score.append(f"fail-to-pass {t.f2p[0]}/{t.f2p[1]}")
             lnk = links.trial(t, timelines.get(t.key), results_root)
             parts = [
-                h("a", {"href": anchor(ids[t.key])}, h("strong", None, f"{t.task} · rep {t.rep}")),
+                h(
+                    "a",
+                    {"href": anchor(ids[t.key])},
+                    h("strong", None, f"{t.task} · repetition {t.repetition}"),
+                ),
                 ": ",
                 "; ".join(why),
                 ". " if score else "",
@@ -1650,7 +1663,7 @@ def to_read_section(s: dict, timelines: dict, results_root: Path, links: Links, 
         parts_ = [plural(len(entries), "trial")]
         parts_ += [f"{counts[k]} {k}" for k in ("failed", "killed", "unscored") if counts[k]]
         if counts["caused"]:
-            parts_.append(f"{FLAG} {counts['caused']} of them agent-caused")
+            parts_.append(f"{WARNING} {counts['caused']} of them agent-caused")
         if counts["overclaimed"]:
             parts_.append(f"{counts['overclaimed']} of them overclaimed")
         summ = f"{arm}: " + " · ".join(parts_)
@@ -1668,7 +1681,7 @@ def to_read_section(s: dict, timelines: dict, results_root: Path, links: Links, 
             "p",
             None,
             "Every failed, overclaimed or unscored trial, by arm: overclaims first, then "
-            f"watchdog kills, then failures and agent-caused unscored trials ({FLAG}), then "
+            f"watchdog kills, then failures and agent-caused unscored trials ({WARNING}), then "
             "other unscored trials, with links to its record, stream, transcripts, patch and "
             "grade output (§10).",
         ),
@@ -1691,8 +1704,8 @@ def trials_section(trials: list[TrialRow], bars: dict, links: Links, ids: dict) 
             val = ln["new"] if ln["status"] == "ok" else ln["status"]
             lint.append(f"{val}" + (f" / {bar}" if bar is not None else ""))
         usage = []
-        for key, v in sorted(t.quota_peak.items()):
-            moved = t.quota_moved.get(key)
+        for key, v in sorted(t.window_peak.items()):
+            moved = t.window_moved.get(key)
             usage.append(f"{windows[key]} {pct(v)}" + (f" (+{moved * 100:.0f})" if moved else ""))
         ident = links.to(t.dir, "record.json", t.trial_id, f"run {t.run_id}") or t.trial_id
         scored = t.scored
@@ -1701,13 +1714,13 @@ def trials_section(trials: list[TrialRow], bars: dict, links: Links, ids: dict) 
                 ident,
                 t.arm,
                 t.task,
-                t.rep,
-                (f"{FLAG} " if t.agent_caused else "")
+                t.repetition,
+                (f"{WARNING} " if t.agent_caused else "")
                 + t.exit_label
                 + ("" if scored else ", unscored"),
                 ("yes" if t.resolved else "no") if scored else DASH,
-                pct(t.feature_score) if scored and t.feature_graded else DASH,
-                pct(t.partial) if scored else DASH,
+                pct(t.features_accepted) if scored and t.feature_graded else DASH,
+                pct(t.tests_passed) if scored else DASH,
                 t.claim,
                 DASH if t.overclaim is None else ("yes" if t.overclaim else "no"),
                 usd(t.usd),
@@ -1722,18 +1735,22 @@ def trials_section(trials: list[TrialRow], bars: dict, links: Links, ids: dict) 
             ("Trial", "Links to its record; hover for the run"),
             "Arm",
             "Task",
-            "Rep",
+            "Repetition",
             "Exit",
             "Resolved",
-            "Features",
-            "Partial",
+            ("Features", "Share of features accepted"),
+            "Tests passed",
             "Claim",
             "Overclaim",
             "Cost",
             "Wall",
-            ("ruff new / bar", "New findings / the oracle's bar"),
-            ("mypy new / bar", "New findings / the oracle's bar"),
-            ("Usage peak", "Highest Claude usage-window reading, (+ points it moved in the trial)"),
+            ("ruff new / bar", "New findings / the reference solution's bar"),
+            ("mypy new / bar", "New findings / the reference solution's bar"),
+            (
+                "Usage peak",
+                "Highest window share a Claude usage window reached (+ the window share the trial "
+                "used)",
+            ),
         ],
         rows,
         numeric={3, 6, 7, 10, 11, 12, 13},

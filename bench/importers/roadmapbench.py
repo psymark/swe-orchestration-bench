@@ -104,7 +104,7 @@ def convert(
     header = [
         f"# Converted by bench/importers/roadmapbench.py from RoadmapBench {full}.",
         "# Base: the image's /app without .git. Spec: instruction.md unchanged. Each target's",
-        "# hidden test file is one feature; the source weights them, the feature score doesn't.",
+        "# hidden test file is one feature; the source weights them, the bench's score doesn't.",
     ]
     doc = {
         "id": name,
@@ -114,7 +114,7 @@ def convert(
         "split": "dev",
         "image": image,
         "base_sha256": tree_sha256(dest / "repo"),
-        "budgets": {"wall_minutes": wall_minutes},
+        "limits": {"wall_minutes": wall_minutes},
         "grade": {
             "command": ["python3", "-I", "/work/hidden/run_tests.py"],
             "timeout_s": grade_timeout_s,
