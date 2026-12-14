@@ -17,13 +17,7 @@ We borrow ideas and file formats from well-known benchmarks (SWE-bench's hidden 
 
 ## 1. Vocabulary
 
-| Term | Meaning |
-|---|---|
-| **Task** | A frozen repo snapshot, a spec (what the agent sees), hidden tests, a reference solution and metadata (tier, budgets). |
-| **Arm** | One workflow configuration under test: which CLI, versions, models, effort, installed skills and prompt template. |
-| **Trial** | One run of one arm on one task (one repetition). |
-| **Grade** | The result of running the hidden tests against a trial's final diff, in a separate clean container. |
-| **Suite** | A list of tasks, split into a **dev** set (look at failures, tune skills) and a **holdout** set (only for adoption decisions). |
+The terms this design uses are defined in [GLOSSARY.md](../GLOSSARY.md), which replaces the table that stood here so there is one list.
 
 ## 2. Arms
 
