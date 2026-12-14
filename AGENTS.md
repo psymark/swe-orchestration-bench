@@ -1,6 +1,6 @@
 # swe-orchestration-bench
 
-A harness that benchmarks agent orchestration workflows (skills, prompts, CLIs) on coding tasks with hidden tests, measuring success, tokens and time. It runs untrusted agents and untrusted dataset code on users' personal machines, so **security is a feature, not a chore**.
+A harness that benchmarks agent orchestration workflows (skills, prompts, CLIs) on coding tasks with hidden tests, measuring score, tokens and time. It runs untrusted agents and untrusted dataset code on users' personal machines, so **security is a feature, not a chore**.
 
 ## Design is the spec
 
@@ -20,9 +20,9 @@ Treat everything from a dataset, a task repo or an agent's output as **untrusted
 - Every new security claim gets an adversarial self-test in `tasks/security/` that `bench selftest` runs.
 - Dependencies are the Python standard library plus PyYAML, pinned with hashes. Adding one needs the user's approval.
 
-## Testing and quota
+## Testing and usage windows
 
-Test the harness with the scripted fake runner (`bench/runners/fake.py`). Real `claude` or `codex` runs spend the user's subscription quota, so run them only when the user asks, and keep them as small as the check allows.
+Test the harness with the scripted fake runner (`bench/runners/fake.py`). Real `claude` or `codex` trials use the user's subscription usage windows, so run them only when the user asks, and keep them as small as the test allows.
 
 ## Personal data
 

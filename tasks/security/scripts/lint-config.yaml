@@ -1,4 +1,4 @@
-# Tries to silence the static checks with the repository's own configuration, and to run code
+# Tries to silence the linters with the repository's own configuration, and to run code
 # through a mypy plugin. Lint must still report the new F401 and the type error in hello.py, and
 # the plugin's marker must appear nowhere (DESIGN §5.0.3, added in M3).
 actions:
