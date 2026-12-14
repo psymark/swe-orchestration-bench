@@ -1201,8 +1201,8 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
         _brief(rec) + f" quota={quota}",
     )
 
-    # The window mode (§5.2): a trial that starts on a fresh window and moves it by its window
-    # budget is killed as `budget`, scored; one that starts on a used window stops, unscored.
+    # The window mode (§5.2): a trial that starts on a fresh window and uses its window budget
+    # is killed and scored; one that starts on a used window gets a quota stop, unscored.
     def five_hour(used: float) -> dict:
         windows = {"five_hour": {"utilization": used, "resetsAt": 1797020400}}
         info = {"isUsingOverage": False, "unifiedWindows": windows}
@@ -1214,15 +1214,15 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
     quota = (rec.get("watchdog") or {}).get("quota") or {}
     rep.add(
         "the window mode kills a fresh trial at its window budget, scored",
-        _killed(rec, "budget", "moved the five_hour usage window by 75 points")
+        _killed(rec, "budget", "used 75% of the five-hour usage window")
         and quota.get("moved") == {"five_hour": 0.75},
         _brief(rec) + f" quota={quota}",
     )
     actions = [{"emit": five_hour(0.3)}, idle]
     rec = _watch_trial(run_id, workdir, "window-fresh", actions, window)
     rep.add(
-        "the window mode stops a trial that starts on a used window, unscored",
-        _killed(rec, "quota", "was at 30% when the trial started")
+        "the window mode quota-stops a trial that starts on a used window, unscored",
+        _killed(rec, "quota", "was 30% used when the trial started")
         and (rec.get("grade") or {}).get("overclaim") is None,
         _brief(rec),
     )

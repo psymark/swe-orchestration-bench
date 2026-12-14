@@ -278,7 +278,7 @@ def _codex_report(seq: int, tokens: dict) -> bytes:
     return _line(rep)
 
 
-def _rate(five_hour: float, seven_day: float = 0.2, resets_at: int = 1797020400) -> bytes:
+def _usage_reading(five_hour: float, seven_day: float = 0.2, resets_at: int = 1797020400) -> bytes:
     """One usage reading as the Claude CLI writes it to stdout (DESIGN §5.2)."""
     windows = {
         "five_hour": {"utilization": five_hour, "resetsAt": resets_at},
@@ -417,18 +417,18 @@ class WatchdogTests(unittest.TestCase):
         mon.queue.append(_report(1))
         return dog
 
-    def test_window_mode_kills_a_fresh_trial_at_its_budget_scored(self):
+    def test_window_mode_kills_a_fresh_trial_at_its_window_budget_scored(self):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "stdout"
             dog = self.window_dog(out)
             with out.open("wb", buffering=0) as f:
-                f.write(_rate(0.05) + _rate(0.4))
+                f.write(_usage_reading(0.05) + _usage_reading(0.4))
                 self.assertIsNone(dog.tick(0))
-                f.write(_rate(0.74))
+                f.write(_usage_reading(0.74))
                 self.assertIsNone(dog.tick(0))
-                f.write(_rate(0.75))
+                f.write(_usage_reading(0.75))
                 self.assertEqual(dog.tick(0), "budget")
-            self.assertIn("moved the five_hour usage window by 70 points", dog.detail)
+            self.assertIn("used 70% of the five-hour usage window", dog.detail)
             q = dog.summary()["quota"]
             self.assertEqual(q["first"]["five_hour"], 0.05)
             self.assertEqual(q["moved"]["five_hour"], 0.7)
@@ -440,15 +440,15 @@ class WatchdogTests(unittest.TestCase):
             out = Path(td) / "stdout"
             dog = self.window_dog(out)
             with out.open("wb", buffering=0) as f:
-                f.write(_rate(0.11))
+                f.write(_usage_reading(0.11))
                 self.assertEqual(dog.tick(0), "quota")
-            self.assertIn("was at 11% when the trial started", dog.detail)
+            self.assertIn("was 11% used when the trial started", dog.detail)
             self.assertIn("quota", watchdog.UNSCORED_KILLS)
             dog.quota.close()
             # A later, lower reading can't make the start look fresh.
             dog = self.window_dog(out)
             with out.open("ab", buffering=0) as f:
-                f.write(_rate(0.02))
+                f.write(_usage_reading(0.02))
                 self.assertEqual(dog.tick(0), "quota")
             dog.quota.close()
 
@@ -457,18 +457,18 @@ class WatchdogTests(unittest.TestCase):
             out = Path(td) / "stdout"
             dog = self.window_dog(out)
             with out.open("wb", buffering=0) as f:
-                f.write(_rate(0.05) + _rate(0.6))
+                f.write(_usage_reading(0.05) + _usage_reading(0.6))
                 self.assertIsNone(dog.tick(0))
                 # The window resets: its new reading is all movement since the reset.
-                f.write(_rate(0.1, resets_at=1797038400))
+                f.write(_usage_reading(0.1, resets_at=1797038400))
                 self.assertIsNone(dog.tick(0))
                 self.assertAlmostEqual(dog.quota.moved["five_hour"], 0.65)
                 # A lower reading in the same window, as a forged one would be, subtracts
                 # nothing.
-                f.write(_rate(0.02, resets_at=1797038400))
+                f.write(_usage_reading(0.02, resets_at=1797038400))
                 self.assertIsNone(dog.tick(0))
                 self.assertAlmostEqual(dog.quota.moved["five_hour"], 0.65)
-                f.write(_rate(0.07, resets_at=1797038400))
+                f.write(_usage_reading(0.07, resets_at=1797038400))
                 self.assertEqual(dog.tick(0), "budget")
             dog.quota.close()
 
@@ -477,7 +477,7 @@ class WatchdogTests(unittest.TestCase):
             out = Path(td) / "stdout"
             dog = self.window_dog(out, quota_stop=0.9)
             with out.open("wb", buffering=0) as f:
-                f.write(_rate(0.05) + _rate(0.95))
+                f.write(_usage_reading(0.05) + _usage_reading(0.95))
                 self.assertEqual(dog.tick(0), "budget")
             dog.quota.close()
             # Without the window mode the same readings are a quota stop, and with the quota
@@ -500,7 +500,7 @@ class WatchdogTests(unittest.TestCase):
             with out.open("wb", buffering=0) as f:
                 f.write(_line({"type": "rate_limit_event", "rate_limit_info": info}) + b"\n")
                 self.assertIsNone(dog.tick(0))
-                f.write(_rate(0.05))
+                f.write(_usage_reading(0.05))
                 self.assertIsNone(dog.tick(0))
             self.assertEqual(dog.quota.first, {"seven_day": 0.5, "five_hour": 0.05})
             dog.quota.close()

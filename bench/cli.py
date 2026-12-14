@@ -158,8 +158,8 @@ def window_mode_problem(runner: str, args: argparse.Namespace) -> str | None:
         )
     if args.quota_stop < 100 and args.window_fresh + args.window_budget >= args.quota_stop:
         return (
-            f"a trial that starts at {args.window_fresh}% and moves the window by "
-            f"{args.window_budget} points meets the {args.quota_stop}% quota stop first: "
+            f"a trial that starts at a window share of {args.window_fresh}% and uses a window "
+            f"budget of {args.window_budget}% meets the {args.quota_stop}% quota stop first: "
             "lower --window-budget or --window-fresh"
         )
     return None
@@ -277,9 +277,10 @@ def main(argv: list[str] | None = None) -> int:
         "--window-budget",
         type=int,
         choices=range(1, 100),
-        metavar="POINTS",
-        help="the window mode: kill the trial as `budget`, scored, once it has moved the "
-        "five-hour usage window by this many points (for example 70; default off)",
+        metavar="PERCENT",
+        help="the window mode's window budget: kill the trial (exit reason `budget`), scored, "
+        "once it has used this percent of the five-hour usage window (for example 70; "
+        "default off)",
     )
     run.add_argument(
         "--window-fresh",

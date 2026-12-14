@@ -13,8 +13,8 @@ the largest value seen from the monitor, the collected files and the CLI's own s
 
 The quota stop (DESIGN §5.2) reads the agent's stdout as it is written: the Claude CLI's
 `rate_limit_event` readings of the subscription's usage windows. The window mode (§5.2) reads
-the same readings: a trial must start on a fresh five-hour window, and it is killed as `budget`,
-scored, once it has moved that window by its window budget.
+the same readings: a trial must start on a fresh five-hour window, and it is killed (exit reason
+`budget`) and scored once it has used its window budget of that window.
 """
 
 from __future__ import annotations
@@ -39,8 +39,8 @@ KILL_REASONS = ("timeout", "output_limit", "budget", "stall", "disk")
 # unscored (§5.2). Its usage still counts as spend.
 UNSCORED_KILLS = ("quota",)
 QUOTA_STOP = 0.9  # stop when a usage window reaches this fraction (`bench run --quota-stop`)
-WINDOW = "five_hour"  # the usage window the window mode budgets
-WINDOW_FRESH = 0.1  # in the window mode, the most WINDOW may be used at the first reading
+WINDOW = "five_hour"  # the usage window the window budget applies to
+WINDOW_FRESH = 0.1  # in the window mode, the largest window share of WINDOW at the first reading
 READ_CHUNK = 4 << 20
 
 
@@ -59,8 +59,9 @@ class Limits:
     scan_interval_s: float = 10.0
     silence_s: float = 90.0  # no monitor report for this long stops the trial, unscored
     quota_stop: float | None = QUOTA_STOP  # None: no quota stop
-    # The window mode (§5.2): the share of the five-hour window a trial may move before it is
-    # killed as `budget`, and the most that window may be used when the trial starts.
+    # The window mode (§5.2): the window budget, the share of the five-hour window a trial may
+    # use before it is killed (exit reason `budget`), and the most that window may be used when
+    # the trial starts.
     window_budget: float | None = None  # None: the window mode is off
     window_fresh: float = WINDOW_FRESH
 
@@ -88,8 +89,9 @@ class StreamQuota:
         self.first: dict[str, float] = {}  # each window's first reading
         self.last: dict[str, float | None] = {}
         self.peak: dict[str, float] = {}
-        # How far each window moved during the trial: the sum of its rises from one reading to
-        # the next, and its whole reading after a reset. A forged reading can only add to it.
+        # The window share each window gained during the trial: the sum of its rises from one
+        # reading to the next, and its whole reading after a reset. A forged reading can only add
+        # to it.
         self.moved: dict[str, float] = {}
         self._prev: dict[str, tuple[float, object]] = {}
 
@@ -143,24 +145,24 @@ class StreamQuota:
         return None
 
     def window(self, budget: float, fresh: float) -> tuple[str, str] | None:
-        """The window mode's verdict (DESIGN §5.2): `quota`, unscored, when the trial didn't
-        start on a fresh five-hour window; `budget`, scored, when it has moved that window by
-        the budget. None before the first reading of that window."""
+        """The window mode's exit reason and detail (DESIGN §5.2): `quota`, a quota stop, when the
+        trial didn't start on a fresh five-hour window; `budget`, a scored kill, when it has used
+        its window budget. None before the first reading of that window."""
         start = self.first.get(WINDOW)
         if start is None:
             return None
         if start > fresh + 1e-9:
             return (
                 "quota",
-                f"the {WINDOW} usage window was at {start:.0%} when the trial started; "
-                f"the window mode needs it at most {fresh:.0%} used",
+                f"the five-hour usage window was {start:.0%} used when the trial started; "
+                f"the window mode needs a window share of at most {fresh:.0%}",
             )
         moved = self.moved.get(WINDOW, 0.0)
         if moved >= budget - 1e-9:
             return (
                 "budget",
-                f"moved the {WINDOW} usage window by {moved * 100:.0f} points, "
-                f"the window budget is {budget * 100:.0f}",
+                f"used {moved:.0%} of the five-hour usage window, "
+                f"its window budget is {budget:.0%}",
             )
         return None
 
