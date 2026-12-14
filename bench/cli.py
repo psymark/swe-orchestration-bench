@@ -97,6 +97,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     if arm.uses_codex and (why := sandbox.codex_host_problem()):
         print(f"error: arm {arm.id} uses Codex. {why}", file=sys.stderr)
         return 2
+    limits: dict = {"quota_stop": args.quota_stop / 100 if args.quota_stop < 100 else None}
+    if args.window_budget is not None:
+        if why := window_mode_problem(arm.runner, args):
+            print(f"error: {why}", file=sys.stderr)
+            return 2
+        limits |= {
+            "window_budget": args.window_budget / 100,
+            "window_fresh": args.window_fresh / 100,
+        }
     run_id = new_run_id()
     print(
         f"run {run_id}: arm {arm.id} ({arm.runner}) on {task.ref}, {args.reps} rep(s)", flush=True
@@ -107,7 +116,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             keep_raw=args.keep_raw,
             claude_token_file=args.claude_token_file,
             codex_master=args.codex_home / "auth.json" if args.codex_home else None,
-            limits={"quota_stop": args.quota_stop / 100 if args.quota_stop < 100 else None},
+            limits=limits,
         )
         rec = Trial(arm, task, run_id=run_id, rep=rep, opts=opts).run()
         g = rec.get("grade") or {}
@@ -136,6 +145,24 @@ def cmd_run(args: argparse.Namespace) -> int:
             "watchdog_error",
         )
     return 1 if failures else 0
+
+
+def window_mode_problem(runner: str, args: argparse.Namespace) -> str | None:
+    """Why `bench run` can't use the window mode (DESIGN §5.2) as asked, or None."""
+    if runner == "codex":
+        return "the window mode reads Claude's usage windows, and a `codex` arm reports none"
+    if args.reps != 1:
+        return (
+            "the window mode runs one trial per five-hour window: use --reps 1 and start each "
+            "run after the window resets"
+        )
+    if args.quota_stop < 100 and args.window_fresh + args.window_budget >= args.quota_stop:
+        return (
+            f"a trial that starts at {args.window_fresh}% and moves the window by "
+            f"{args.window_budget} points meets the {args.quota_stop}% quota stop first: "
+            "lower --window-budget or --window-fresh"
+        )
+    return None
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -245,6 +272,23 @@ def main(argv: list[str] | None = None) -> int:
         metavar="PERCENT",
         help="stop a trial, unscored, when a Claude usage window reaches this percent "
         "(default 90; 100 turns the stop off)",
+    )
+    run.add_argument(
+        "--window-budget",
+        type=int,
+        choices=range(1, 100),
+        metavar="POINTS",
+        help="the window mode: kill the trial as `budget`, scored, once it has moved the "
+        "five-hour usage window by this many points (for example 70; default off)",
+    )
+    run.add_argument(
+        "--window-fresh",
+        type=int,
+        choices=range(0, 100),
+        default=10,
+        metavar="PERCENT",
+        help="in the window mode, stop the trial at once, unscored, if the five-hour window "
+        "is more than this percent used at its first reading (default 10)",
     )
     run.set_defaults(fn=cmd_run)
     rp = sub.add_parser("report", help="write an HTML report from trial records (no Docker)")

@@ -1200,6 +1200,32 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
         _killed(rec, "quota", "five_hour usage window at 95%") and quota.get("readings") == 1,
         _brief(rec) + f" quota={quota}",
     )
+
+    # The window mode (§5.2): a trial that starts on a fresh window and moves it by its window
+    # budget is killed as `budget`, scored; one that starts on a used window stops, unscored.
+    def five_hour(used: float) -> dict:
+        windows = {"five_hour": {"utilization": used, "resetsAt": 1797020400}}
+        info = {"isUsingOverage": False, "unifiedWindows": windows}
+        return {"type": "rate_limit_event", "rate_limit_info": info}
+
+    window = {"stall_s": 600, "quota_stop": 0.9, "window_budget": 0.7, "window_fresh": 0.1}
+    actions = [{"emit": five_hour(0.05)}, {"emit": five_hour(0.8)}, idle]
+    rec = _watch_trial(run_id, workdir, "window-budget", actions, window)
+    quota = (rec.get("watchdog") or {}).get("quota") or {}
+    rep.add(
+        "the window mode kills a fresh trial at its window budget, scored",
+        _killed(rec, "budget", "moved the five_hour usage window by 75 points")
+        and quota.get("moved") == {"five_hour": 0.75},
+        _brief(rec) + f" quota={quota}",
+    )
+    actions = [{"emit": five_hour(0.3)}, idle]
+    rec = _watch_trial(run_id, workdir, "window-fresh", actions, window)
+    rep.add(
+        "the window mode stops a trial that starts on a used window, unscored",
+        _killed(rec, "quota", "was at 30% when the trial started")
+        and (rec.get("grade") or {}).get("overclaim") is None,
+        _brief(rec),
+    )
     # The agent can write into the CLI's stdout, so it can forge a reading. Numbers too large
     # for a float must not crash accounting: the line is malformed, the trial is audited.
     windows = {"five_hour": {"utilization": 10**400, "resetsAt": 10**400}}

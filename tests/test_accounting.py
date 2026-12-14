@@ -1,5 +1,6 @@
 """M2: usage parsers, pricing, the watchdog's limits, skill provenance and the new arm fields."""
 
+import argparse
 import json
 import os
 import shutil
@@ -10,7 +11,7 @@ import time
 import unittest
 from pathlib import Path
 
-from bench import pricing, provenance, watchdog
+from bench import cli, pricing, provenance, watchdog
 from bench.arm import load_arm
 from bench.errors import FormatError
 from bench.paths import REPO_ROOT
@@ -277,6 +278,20 @@ def _codex_report(seq: int, tokens: dict) -> bytes:
     return _line(rep)
 
 
+def _rate(five_hour: float, seven_day: float = 0.2, resets_at: int = 1797020400) -> bytes:
+    """One usage reading as the Claude CLI writes it to stdout (DESIGN §5.2)."""
+    windows = {
+        "five_hour": {"utilization": five_hour, "resetsAt": resets_at},
+        "seven_day": {"utilization": seven_day, "status": "allowed"},
+    }
+    info = {"isUsingOverage": False, "unifiedWindows": windows}
+    return _line({"type": "rate_limit_event", "rate_limit_info": info}) + b"\n"
+
+
+def copy(ns: argparse.Namespace, **changes) -> argparse.Namespace:
+    return argparse.Namespace(**(vars(ns) | changes))
+
+
 class WatchdogTests(unittest.TestCase):
     def dog(self, **limits) -> tuple[watchdog.Watchdog, FakeMonitor]:
         mon = FakeMonitor()
@@ -394,6 +409,112 @@ class WatchdogTests(unittest.TestCase):
             mon.queue.append(_report(1))
             self.assertIsNone(off.tick(0))
             off.quota.close()
+
+    def window_dog(self, out: Path, **limits) -> watchdog.Watchdog:
+        lim = {"window_budget": 0.7, "window_fresh": 0.1} | limits
+        dog, mon = self.dog(**lim)
+        dog.watch_stream(out)
+        mon.queue.append(_report(1))
+        return dog
+
+    def test_window_mode_kills_a_fresh_trial_at_its_budget_scored(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "stdout"
+            dog = self.window_dog(out)
+            with out.open("wb", buffering=0) as f:
+                f.write(_rate(0.05) + _rate(0.4))
+                self.assertIsNone(dog.tick(0))
+                f.write(_rate(0.74))
+                self.assertIsNone(dog.tick(0))
+                f.write(_rate(0.75))
+                self.assertEqual(dog.tick(0), "budget")
+            self.assertIn("moved the five_hour usage window by 70 points", dog.detail)
+            q = dog.summary()["quota"]
+            self.assertEqual(q["first"]["five_hour"], 0.05)
+            self.assertEqual(q["moved"]["five_hour"], 0.7)
+            self.assertEqual(dog.summary()["limits"]["window_budget"], 0.7)
+            dog.quota.close()
+
+    def test_window_mode_stops_a_trial_without_a_fresh_window_unscored(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "stdout"
+            dog = self.window_dog(out)
+            with out.open("wb", buffering=0) as f:
+                f.write(_rate(0.11))
+                self.assertEqual(dog.tick(0), "quota")
+            self.assertIn("was at 11% when the trial started", dog.detail)
+            self.assertIn("quota", watchdog.UNSCORED_KILLS)
+            dog.quota.close()
+            # A later, lower reading can't make the start look fresh.
+            dog = self.window_dog(out)
+            with out.open("ab", buffering=0) as f:
+                f.write(_rate(0.02))
+                self.assertEqual(dog.tick(0), "quota")
+            dog.quota.close()
+
+    def test_window_mode_counts_across_a_reset_and_never_lowers_the_movement(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "stdout"
+            dog = self.window_dog(out)
+            with out.open("wb", buffering=0) as f:
+                f.write(_rate(0.05) + _rate(0.6))
+                self.assertIsNone(dog.tick(0))
+                # The window resets: its new reading is all movement since the reset.
+                f.write(_rate(0.1, resets_at=1797038400))
+                self.assertIsNone(dog.tick(0))
+                self.assertAlmostEqual(dog.quota.moved["five_hour"], 0.65)
+                # A lower reading in the same window, as a forged one would be, subtracts
+                # nothing.
+                f.write(_rate(0.02, resets_at=1797038400))
+                self.assertIsNone(dog.tick(0))
+                self.assertAlmostEqual(dog.quota.moved["five_hour"], 0.65)
+                f.write(_rate(0.07, resets_at=1797038400))
+                self.assertEqual(dog.tick(0), "budget")
+            dog.quota.close()
+
+    def test_window_budget_comes_before_the_quota_stop(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "stdout"
+            dog = self.window_dog(out, quota_stop=0.9)
+            with out.open("wb", buffering=0) as f:
+                f.write(_rate(0.05) + _rate(0.95))
+                self.assertEqual(dog.tick(0), "budget")
+            dog.quota.close()
+            # Without the window mode the same readings are a quota stop, and with the quota
+            # stop off the window mode still works.
+            dog, mon = self.dog(quota_stop=0.9)
+            dog.watch_stream(out)
+            mon.queue.append(_report(1))
+            self.assertEqual(dog.tick(0), "quota")
+            dog.quota.close()
+            dog = self.window_dog(out, quota_stop=None)
+            self.assertEqual(dog.tick(0), "budget")
+            dog.quota.close()
+
+    def test_window_mode_waits_for_a_five_hour_reading(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "stdout"
+            dog = self.window_dog(out)
+            windows = {"seven_day": {"utilization": 0.5}}
+            info = {"isUsingOverage": False, "unifiedWindows": windows}
+            with out.open("wb", buffering=0) as f:
+                f.write(_line({"type": "rate_limit_event", "rate_limit_info": info}) + b"\n")
+                self.assertIsNone(dog.tick(0))
+                f.write(_rate(0.05))
+                self.assertIsNone(dog.tick(0))
+            self.assertEqual(dog.quota.first, {"seven_day": 0.5, "five_hour": 0.05})
+            dog.quota.close()
+
+    def test_run_refuses_a_window_mode_it_cannot_keep(self):
+        args = argparse.Namespace(reps=1, quota_stop=90, window_budget=70, window_fresh=10)
+        self.assertIsNone(cli.window_mode_problem("claude-code", args))
+        self.assertIn("reports none", cli.window_mode_problem("codex", args))
+        self.assertIn("--reps 1", cli.window_mode_problem("claude-code", copy(args, reps=3)))
+        self.assertIn(
+            "meets the 90% quota stop first",
+            cli.window_mode_problem("claude-code", copy(args, window_budget=80)),
+        )
+        self.assertIsNone(cli.window_mode_problem("claude-code", copy(args, quota_stop=100)))
 
     def test_task_defaults(self):
         task = load_task(REPO_ROOT / "tasks" / "starter" / "hello")
