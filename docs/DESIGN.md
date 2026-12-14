@@ -6,8 +6,8 @@
 
 **Questions the first version must answer (for our own workflows):**
 
-1. Does `implementation-super-team` beat a single agent on task success? On which task sizes?
-2. Does a skill earn its keep over simply telling Claude to orchestrate freely with subagents? And does a reduced super team do as well as the full one for less?
+1. Does `implementation-super-team` beat Claude Code as shipped on task success? On which task sizes? As shipped, Claude Code already runs its own subagents on a large task (§13.4), so this also asks whether a skill earns its keep over Claude's own orchestration. *(Changed 2026-12-14: it asked about a single agent, §14 item 10.)*
+2. Does a reduced super team do as well as the full one for less?
 3. What does each workflow cost in Claude tokens, Codex tokens and wall-clock time?
 4. For `implementation-super-team-codex`: does handing work to Codex keep success while cutting Claude tokens? How much orchestrator effort goes into managing Codex workers (re-briefing, fix loops, taking work back)?
 
@@ -40,7 +40,7 @@ These give every user something to compare against.
 | Arm | What runs | Why it's there |
 |---|---|---|
 | `solo-claude` | Claude Code, no skills, plain task prompt | Floor. Every workflow must beat this to justify itself. |
-| `claude-autonomous` | Claude Code, no skills, but the prompt explicitly encourages orchestration: *"Feel free to spin up subagents for building, validation and review, and to use them to manage your context. Don't be shy about delegating."* | **The bar a skill has to clear.** If a skill can't beat "just tell Claude to orchestrate", the skill isn't adding anything. |
+| `claude-autonomous` | Claude Code, no skills, but the prompt explicitly encourages orchestration: *"Feel free to spin up subagents for building, validation and review, and to use them to manage your context. Don't be shy about delegating."* | **Optional; not run in M5** (user's decision, 2026-12-14). It was meant as the bar a skill has to clear: if a skill can't beat "just tell Claude to orchestrate", the skill isn't adding anything. As shipped, though, `solo-claude` already fans out to subagents on a large task (§13.4), so the prompt adds little there, and `solo-claude` serves as that bar (§10.1). |
 | `solo-codex` | `codex exec` alone (for example `gpt-6.2-sol`, `high`) | Control for any Codex-based workflow. If Codex alone does as well for less, the orchestration layer adds nothing. |
 
 ### Our first workflows under test
@@ -48,7 +48,7 @@ These give every user something to compare against.
 | Arm | What runs | Status |
 |---|---|---|
 | `super-team` | Claude + `implementation-super-team` (Claude subagents) | Exists. |
-| `super-team-lite` | Claude + a reduced super team skill: lanes, verification and integration, with lighter or no specialist review and checkpointing. | **To write.** Measured against both `super-team` (is the extra ceremony worth it?) and `claude-autonomous` (is any structure worth it?). |
+| `super-team-lite` | Claude + a reduced super team skill: lanes, verification and integration, with lighter or no specialist review and checkpointing. | **To write.** Measured against `super-team`: is the extra ceremony worth it? |
 | `super-team-codex` | Claude orchestrator + `implementation-super-team-codex` + `codex-delegate` (Codex workers) | Exists. |
 
 All arms get **the same spec text** and the same non-interactive preamble. The only differences are the arm's invocation line and whatever it installs. Shared preamble, roughly:
@@ -288,7 +288,7 @@ A task only enters a suite after three gates:
 
 1. **Mechanical** (`bench validate-task`): the oracle passes, the untouched base fails, and the oracle passes three runs in a row.
 2. **Spec and test consistency:** a fresh model, from a different family than the task's author, reads `spec.md` and the hidden tests. It lists every assertion that can't be derived from the spec. Each item it finds either becomes a spec sentence or gets the assertion removed.
-3. **Pilot:** run `solo-claude` and `claude-autonomous` three times each.
+3. **Pilot:** run `solo-claude` three times. *(Changed 2026-12-14: `claude-autonomous` is optional, §2.)*
    - A task that **every** pilot run solves can't separate workflows on success. It stays only as an S-tier cost and overhead control.
    - A task that **no** run solves gets its failed transcripts read first. If the agents all fail on the same spec ambiguity, the spec is wrong, not the agents.
    - The pilot also sets the task's real budgets: about 3× the median (§7).
@@ -642,46 +642,64 @@ LLM-as-judge code review (spec adherence, code quality) is an *optional later* s
 
 ### 10.1 The M5 decision rule
 
-*Drafted 2026-12-13, before any M5 trial, and confirmed by the user on 2026-12-14 with every number as drafted (in bold below). It is fixed for M5: a change made after seeing results is recorded as such and doesn't decide this run.*
+*Drafted 2026-12-13, before any M5 trial, and confirmed by the user on 2026-12-14 with every number as drafted. Amended on 2026-12-14, still before any M5 trial: amendment 1 at the end of this section lists what changed and why. Every change waits for the user's confirmation except the first, which is the user's own decision. Numbers in bold are the rule's bars. The rule is fixed for M5: a change made after seeing results is recorded as such and doesn't decide this run.*
 
 **What decides.** Each call reads the report (§10, *As built in M4*) over the large tasks only:
 - Δ primary success, B − A in percentage points, with its 95% two-stage bootstrap interval over tasks
 - the task-averaged cost ratio B ÷ A with its interval, and the Claude cost ratio where Codex is involved
 
-`bench run` is one arm on one task, so `bench report` over the large tasks' runs gives the call, and over the control's runs the overhead. The control decides nothing on success, because every arm is expected to solve it (§3.6). Its cost and wall-time ratios are reported as each workflow's orchestration overhead.
+The control decides nothing on success, because every arm is expected to solve it (§3.6). Its cost and wall-time ratios are reported as each workflow's orchestration overhead.
+
+**How the report for a call is built.**
+- Each counted trial is its own `bench run --reps 1`, so a single trial can be left out without its siblings. A local list, `local/m5/runs.yaml` (gitignored), gives each run's id, arm and task and whether it counts. A run left out says why.
+- After the last counted trial, each row's call is read from one report, built once: `bench report` over that row's two arms' large-task runs, with A as `--baseline`, at the default 2,000 draws and seed. With only two arms, the pair's seed and its A and B are fixed. In a report with more arms they depend on which other arms are in it, and near a bar that can flip the call (below). The control's report is built the same way, for the overhead.
+- A report rebuilt after a fix is recorded with its reason, and the earlier one is kept.
 
 **Gates before any call.**
-1. **Complete.** Every arm has k = 3 scored trials on every large task. Quota stops and harness faults are re-run until it does (§5.2); the report's pass@k column shows any task short of k.
-2. **Frozen.** The arm files, skill commits, models and effort are the ones recorded before the first trial, as each trial record's provenance shows.
-3. **Not peeked.** The calibration run, and any trial run before this rule was confirmed, doesn't count.
-4. **No ⚑.** An arm with unscored trials its agent caused or may have caused (§9) isn't adopted on this run. Read those trials first: a harness fault is fixed and re-run; otherwise the arm has a reliability problem its score hides.
-5. **No more overclaiming.** B claims completion without passing (§9) in at most **one** more large-task trial than A. A workflow that says it's done when it isn't can't be left to run alone.
+1. **Complete.** Every arm has k = 3 scored trials on every large task. The first three by start time count; later ones are listed and left out. Quota stops and harness faults are re-run until each cell has three (§5.2). In the row's report the comparison table's "Tasks (trials A / B)" reads 3 (9 / 9). The grid's hover text gives each cell's count. The pass@k column doesn't show a task with no scored trial at all.
+2. **Frozen.** The arm files, skill commits, models and effort, and the task files with their caps, are the ones recorded before the first counted trial. Each trial record shows the installed skills' hashes and commits (`arm_install`), the models that ran (`usage`, and for Claude Code the model and CLI version in `agent.init`), the prompt (`prompt.md`) and the caps (`watchdog.limits`). *To build before the first counted trial:* the record doesn't yet keep the effort, a hash of the arm file or a hash of the task file. It gains them, and the report lists each arm's distinct values.
+3. **Not peeked.** The calibration run, and any trial run before this rule was confirmed as amended, doesn't count.
+4. **No ⚑.** An arm with unscored trials its agent caused or may have caused (§9) isn't adopted on this run. Read those trials first: a harness fault is fixed and re-run, its run is left out (above), and the flag goes with it; otherwise the arm has a reliability problem its score hides. If A carries ⚑, its flagged trials are read the same way. Until they are, B isn't rejected against A, because A's score may be too high.
+5. **No more overclaiming.** Count over the trials that ended by themselves (exit `completed`). B overclaims (§9: claimed complete, tests disagree) in at most **one** more of those trials than A, or in a share of them at most **15** points above A's. A trial the watchdog kills writes no claim, so counting every trial would favour an arm that runs into its cap. On the greenfield tasks a trial almost never passes every test, so there almost any `complete` claim is an overclaim. That is intended: the work isn't done. A workflow that says it's done when it isn't can't be left to run alone.
+6. **Fits in a window.** On a subscription, the quota stop must not be what ends a counted trial. A trial bigger than one five-hour window is quota-stopped every time it runs, so re-running it until it scores would keep only each arm's cheapest runs. So every large task gets the same cap in M5. The cap is at most **three quarters** of what one five-hour window holds for the arms' model, as the calibration run measures it. A counted trial starts only when both windows have room for its cap. The scored budget kill (§9) then ends an overlong trial before the quota stop does. The cap is set with §14 item 4 and frozen with the arms (gate 2); a bigger plan raises it. *M3 pilot (§13.4):* on Pro with Opus, a fresh window holds about $13 before a 90% stop, under every large task's current cap.
 
 **The calls.** "Above X" means the interval's lower bound is above X; "below X" means its upper bound is below X. A ratio stated without "interval" is the point estimate.
 
-| B vs A | Question | Adopt B when | Reject B when | Otherwise |
-|---|---|---|---|---|
-| `super-team` vs `solo-claude` | 1 | Δ above 0 with a point estimate of at least **+10** pts, and a cost ratio of at most **5×** | Δ below **+10** pts | No call: keep `solo-claude` |
-| `super-team` vs `claude-autonomous` | 2 | Δ above 0 with a point estimate of at least **+10** pts, and a cost ratio of at most **2×** | Δ below **+10** pts | No call: prefer `claude-autonomous`, which has no skill to maintain |
-| `super-team-lite` vs `super-team` | 2 | Δ above **−10** pts, and a cost ratio interval below **0.7** | Δ below −10 pts, or a cost ratio interval above **0.9** | No call: keep `super-team` |
-| `super-team-codex` vs `super-team` | 4 | Δ above **−10** pts, and a Claude cost ratio interval below **0.6** | Δ below −10 pts, or a Claude cost ratio interval above **0.8** | No call: keep `super-team` |
-| `super-team-codex` vs `solo-codex` | 4 | — | — | Context only: if Codex alone does as well, the orchestration layer adds nothing (§2) |
+| Row | B vs A | Question | Adopt B when | Reject B when | Otherwise |
+|---|---|---|---|---|---|
+| 1 | `super-team` vs `solo-claude` | 1 | Δ above 0 with a point estimate of at least **+10** pts, and a cost ratio of at most **5×** | Δ below **+10** pts | No call: keep `solo-claude` |
+| 2 | `super-team-lite` vs `super-team` | 2 | Δ above **−10** pts, and a cost ratio interval below **0.7**; or Δ above 0 with a point estimate of at least **+10** pts, and a cost ratio of at most **1.0×** | Δ below −10 pts; or a cost ratio interval above **0.9** while Δ isn't above 0 | No call: keep `super-team` |
+| 3 | `super-team-codex` vs `super-team` | 4 | Δ above **−10** pts, and a Claude cost ratio interval below **0.6**; or Δ above 0 with a point estimate of at least **+10** pts, and a Claude cost ratio of at most **1.0×** | Δ below −10 pts; or a Claude cost ratio interval above **0.8** while Δ isn't above 0 | No call: keep `super-team` |
+| 4 | `super-team-codex` vs `solo-codex` | 4 | — | — | Context only: if Codex alone does as well, the orchestration layer adds nothing (§2) |
 
-- **Cost as a tolerance or as a claim.** In the first two rows cost is a tolerance, judged on the point estimate, since cost varies little (§10). In rows 3 and 4 a saving is the claim, so it must hold across the interval. The 0.6 for Claude cost comes from §10's example.
-- **Rows 3 and 4 choose a variant.** A variant adopted over `super-team` replaces it only where `super-team` itself was adopted in row 1 or 2.
-- **A small gain isn't a win.** In rows 1 and 2 a gain that is real but under 10 points is rejected: a team isn't worth that much. The +10 in the adopt condition keeps adopt and reject apart.
+- **Cost as a tolerance or as a claim.** In row 1, cost is a tolerance judged on the point estimate, since cost varies little (§10). In rows 2 and 3 a saving is the claim, so it must hold across the interval. The 0.6 for Claude cost comes from §10's example. The second way to adopt in rows 2 and 3 is for a variant that is clearly better: there cost is a tolerance again, no more than A's. Without it, a variant 20 points better at the same cost would be rejected by the cost clause.
+- **Rows 2 and 3 choose a variant.** A variant adopted over `super-team` replaces it only where `super-team` itself was adopted in row 1.
+- **A small gain isn't a win.** In row 1, a gain that is real but under 10 points is rejected: a team isn't worth that much. The +10 in the adopt condition keeps adopt and reject apart.
+- **The cap is the cost control.** Under gate 6's cap, a B that uses its whole cap costs at most the cap ÷ A's mean. Row 1's 5× can then bind only if A uses under a fifth of the cap. It stays as a tolerance, and the cap does the work.
+- **A floor isn't a reject.** If neither arm averages at least **10%** primary success on any large task, the tasks were too hard for the cap to tell the arms apart. The result is no call, whatever Δ shows.
 - **How the bars behave.** These cases were checked with the report's own bootstrap (2,000 draws) on made-up feature scores, three tasks × three repetitions:
   - B ahead by 15 points on every task gives Δ +15 [+11, +19]: adopted.
   - B ahead by 5 points on every task gives [+1, +9]: rejected as too small.
   - B ahead by 30 on two tasks and behind by 10 on the third gives [−8, +32]: no call. Behind by only 2 on the third, it clears zero for 2 of 50 seeds. So "Δ above 0" needs B ahead on every task. A resample of only the task B lost has odds of 1 in 27, more than the interval's 2.5% tail. That is deliberate for so small a suite.
   - A variant 5 points behind on every task passes the −10 margin when its repetitions agree ([−9, −1]). It gets no call when they scatter by ±10 points ([−12, +1]).
+  - *Checked for amendment 1:* over 3,000 random three-task cases, adopt and reject never both held in row 1. Near a bar, the draws decide. B was ahead by 30 on two tasks and behind by 2 on the third, with repetitions ±10 points apart. Over 200 seeds, the lower bound ranged from −2.0 to +1.3 and cleared zero for 45 of them. Swapping A and B, as a different `--baseline` does, moved one lower bound by 1.1 points. That is why each call has one fixed report.
 
 **What a call means.**
 - **Adopt:** B becomes the default for large tasks. The decision is provisional, because every M5 task is in the dev split (§13.4). A holdout run, M5's second half, confirms it.
 - **Reject:** B isn't worth pursuing on large tasks as it stands. A changed skill is a new arm and starts over.
 - **No call:** keep what is used today. More tasks narrow the interval, not more repetitions, because it resamples tasks.
-- **Scope.** A call holds for the models and effort the arms ran with: if quota puts both arms on Sonnet (§13.4), the call is about Sonnet. If quota allows only part of M5, only the rows whose arms ran are called.
-- **The baseline.** `solo-claude` keeps Claude Code's built-in subagents (§14 item 10, proposed). Row 1 therefore asks whether the skill beats Claude Code as shipped, not a lone agent.
+- **Scope.** A call holds for the models and effort the arms ran with. If quota puts both arms on Sonnet (§13.4), the call is about Sonnet, and the rows' arms are their Sonnet copies; pass `--baseline` by name. If quota allows only part of M5, only the rows whose arms ran are called.
+- **The baseline.** `solo-claude` is Claude Code as shipped, with its built-in subagents (§14 item 10, decided 2026-12-14). On a large task it fans out to subagents on its own (§13.4). So row 1 asks whether the skill beats Claude Code's own orchestration, which is also what `claude-autonomous` was for (§2).
+
+**Amendment 1 (2026-12-14, before any M5 trial).** It followed a review of the rule against the report's code.
+1. *The user's decision:* `claude-autonomous` isn't run in M5 (§2), and its row is gone. As shipped, `solo-claude` already orchestrates on a large task, so the prompt adds little there. The two rows could also adopt `super-team` against `solo-claude` and reject it against `claude-autonomous`, with no row to settle between them. Dropping it saves 9 large-task trials.
+2. §14 item 10 is decided: `solo-claude` keeps its subagents. No single-agent arm runs in M5.
+3. Gate 6 is new. On Pro, one large-task trial is bigger than a window, so quota stops would have decided which trials count.
+4. Rows 2 and 3 gain a second way to adopt, for a variant clearly better at no more cost. Before, the cost clause rejected it.
+5. Gate 5 counts only trials that ended by themselves, because a killed trial writes no claim. A share joins the count, so the gate also works when the arms end by themselves a different number of times.
+6. How the report for a call is built (one trial per run, the run list, one two-arm report per row) is new, because the call could depend on the report's other arms and on the seed.
+7. Gate 2 now freezes the task files and their caps. cubed's cap is the L default of $30, pdm's is $60. It names what the records show and what they don't yet keep.
+8. Smaller changes: gate 1 says where to read completeness and which trials count; gate 4 covers a flagged A; a floor isn't a reject.
 
 ## 11. Repository layout
 
@@ -704,7 +722,7 @@ swe-orchestration-bench/
     security/seccomp/        # vendored Docker default seccomp profile, pinned by sha256
     usage/claude.py usage/codex.py   # stdlib only: shared by the host and the monitor container
     probes/super_team.py     # optional per-workflow process metrics (reads state.yaml)
-  arms/                      # built-in baselines: solo-claude, claude-autonomous, solo-codex
+  arms/                      # built-in baselines: solo-claude, solo-codex
   examples/arms/             # worked examples: super-team, super-team-lite, super-team-codex
   tasks/starter.yaml         # starter-suite manifest (§3.3)
   tasks/security/            # adversarial self-test tasks (§5.0.3)
@@ -748,7 +766,7 @@ The first thing a visitor reads is how to benchmark *their* workflow. The target
 1. **Check prerequisites.** `bench doctor` checks Docker, the CLIs and credentials, and explains how to create headless tokens.
 2. **Describe the workflow.** `bench arm new my-workflow --skill ~/path/to/my-skill` writes `local/arms/my-workflow.yaml`. You edit the invocation line and models.
 3. **Smoke test it.** `bench run --arm my-workflow --task starter/hello --reps 1` runs one cheap task to prove the skill loads and the run completes.
-4. **Compare it.** `bench run --arms solo-claude,claude-autonomous,my-workflow --suite starter --reps 3` runs the comparison, then `bench report` produces the report.
+4. **Compare it.** `bench run --arms solo-claude,my-workflow --suite starter --reps 3` runs the comparison, then `bench report` produces the report.
 5. **Make it yours.** Pull in more public tasks (`bench task import`) or tasks from your own repos (`bench task from-commit`), set a holdout split, write your decision rule, and re-run every time the skill changes.
 
 The README must be honest about status. Until the harness exists, it presents this flow as the target interface.
@@ -762,7 +780,7 @@ The README must be honest about status. Until the harness exists, it presents th
 | **M2: Watchdog and accounting** | Budgets, timeouts, stall detection, Claude and Codex usage parsers, the `codex` and `command` runners, the `super_team` probe. **Built 2026-12-11** in two changes: the watchdog, accounting, `command` runner and probe, then the `codex` runner with the TLS server-name check and the Codex login rules. Results in §13.3. |
 | **M3: Minimum useful task set** | The smallest task set that can start answering question 1 (does `super-team` beat `solo-claude`?). (1) Scout candidates **from metadata only** (no image pulls, no model calls), Python first, with image sizes and the total download shown to the user before any pull. The large tasks must be orchestration-shaped (§3.1: separable lanes with written contracts), **recent and at least 5,000 lines**: NL2Repo-Pro cubed and pdm (greenfield) and RoadmapBench PyG 2.7.0 (existing code), with the Terminal-Bench 2.1 `cancel-async-tasks` task as the small control. (2) **Three grading additions** before any pilot: the feature score (§3.4, §9), the completion claim and overclaim rate (§6, §9), and new `ruff` and `mypy` findings (§6 step 4b). (3) **Hand-convert** the tasks into the §3.4 format: images pinned by digest, no container flags taken from task data, and oracle, null and flake checks run with Docker. (4) A pilot within a quota budget the user sets, starting with **one capped `solo-claude` trial** to measure what a large task costs, then one `super-team` trial per task as the budget allows. Measure tokens, API-equivalent dollars and the change in 5-hour and 7-day utilization. (5) A recommendation for the first comparison, with what the set can and can't detect (§10). **Built 2026-12-12, results in §13.4.** |
 | **M4: Report** | Summary table, Pareto plot, task × arm grid and per-trial Gantt chart. **Built 2026-12-13, results in §13.5.** |
-| **M5: First comparison** | Our six arms (three baselines, `super-team`, `super-team-lite`, `super-team-codex`) on three tasks with three repetitions (54 trials), on the M3 task set as §13.4 recommends. Then grow our private suite with a holdout split. |
+| **M5: First comparison** | Our five arms (the baselines `solo-claude` and `solo-codex`, `super-team`, `super-team-lite`, `super-team-codex`) on three tasks with three repetitions (45 trials), on the M3 task set as §13.4 recommends, with the decision rule of §10.1. Then grow our private suite with a holdout split. *Changed 2026-12-14 (user's decision):* `claude-autonomous` isn't run (§2). |
 | **M6: Starter suite and onboarding** (moved from M3) | The general Harbor-format importer, then a general FeatureBench converter. A starter manifest of about 12 tasks (§3.3) that pass `validate-task` (oracle, null and flake checks) and the pilot. `bench doctor`, `bench arm new`, `bench fetch` and a README that walks a new user through §12. |
 
 *Changed 2026-12-11 (user's decision):* M3 was "Starter suite and onboarding". It is now the minimum useful task set, so the first evidence about the user's own skills doesn't wait for a general importer, a 12-task manifest or onboarding commands. Those moved to M6. SWE-bench Pro's dataset grants no licence while this repo is public (§14 #9). CooperBench was scouted first and set aside, because its PRs are too narrow for L, then FeatureBench Fast lv1, whose removed code is too tangled to split into lanes (§3.3). *Changed 2026-12-12 (user's decisions):* the large tasks must be recent and at least 5,000 lines, so they come from NL2Repo-Pro and RoadmapBench. The feature score, overclaim rate and static checks are built before the pilot, and the LLM code-quality judge waits until the pilot shows what a trial costs. *Found in conversion (2026-12-12):* PyG 2.7.0's reference diff (15,771 added lines) is the whole release, and only about 2,800 lines of it belong to the five targets its tests check. It stays as the existing-code task, but it is medium-sized, not 5,000+ (§13.4).
@@ -915,7 +933,7 @@ Same host as §13.2. M4 adds `bench report`. It made no model calls: it was buil
 4. **Quota split.** Decided: runs use subscriptions only (§5.1). Still open: how much of each week's quota the bench may use, and whether a bigger plan for the benchmark period is worth it once the pilot shows tokens per trial. On the smallest paid tiers, quota will be tight. *M3 pilot (§13.4):* on Pro, one five-hour window holds about $15 of API-equivalent usage and a week about $180, so a single capped trial on a large greenfield task needs about four windows.
 5. **Network policy during runs:** a strict allowlist (recommended) or open access.
 6. **Bench budget:** how many trials per week you're willing to spend quota on. This sets k and the suite size.
-7. **Decision rules:** the adoption thresholds per comparison, written down before the first real run. *Decided 2026-12-14 for M5:* §10.1, confirmed by the user as drafted.
+7. **Decision rules:** the adoption thresholds per comparison, written down before the first real run. *Decided 2026-12-14 for M5:* §10.1, confirmed by the user as drafted, then amended before any trial (amendment 1).
 8. **Codex sandbox relaxation (from M0, §5.0.1).** Decided 2026-12-10: the 5-syscall seccomp addition, for Codex arms only.
 9. **SWE-bench Pro licence.** Its dataset card grants no licence (§3.3.1). Fine for private use; for a public starter manifest, ask Scale or use only the other sources. *Decided 2026-12-11:* SWE-bench Pro is out of the public task set. The large tasks come from NL2Repo-Pro (Apache-2.0) and RoadmapBench (MIT), after FeatureBench Fast lv1 was set aside (§3.3, changed 2026-12-12). A user may still convert it for private use under `local/tasks/`, and M3 may scout its V2 Python tasks for that.
-10. **Does `solo-claude` keep Claude Code's built-in subagents?** In the M3 pilot it fanned out to 8 of them unprompted (§13.4). Keeping them makes the baseline what a user gets out of the box; disallowing the Agent tool makes it a single agent. Proposed: keep `solo-claude` as shipped, and add a single-agent arm to measure what the built-in fan-out buys.
+10. **Does `solo-claude` keep Claude Code's built-in subagents?** In the M3 pilot it fanned out to 8 of them unprompted (§13.4). Keeping them makes the baseline what a user gets out of the box; disallowing the Agent tool makes it a single agent. Proposed: keep `solo-claude` as shipped, and add a single-agent arm to measure what the built-in fan-out buys. *Decided 2026-12-14 (§10.1, amendment 1):* `solo-claude` stays as shipped and is the only Claude baseline in M5. No single-agent arm runs in M5.
