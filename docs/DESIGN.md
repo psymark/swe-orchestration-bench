@@ -642,7 +642,7 @@ LLM-as-judge code review (spec adherence, code quality) is an *optional later* s
 
 ### 10.1 The M5 decision rule
 
-*Drafted 2026-12-13, before any M5 trial. **To confirm:** every number in bold below. Once confirmed it is fixed for M5. A change made after seeing results is recorded as such and doesn't decide this run.*
+*Drafted 2026-12-13, before any M5 trial, and confirmed by the user on 2026-12-14 with every number as drafted (in bold below). It is fixed for M5: a change made after seeing results is recorded as such and doesn't decide this run.*
 
 **What decides.** Each call reads the report (§10, *As built in M4*) over the large tasks only:
 - Δ primary success, B − A in percentage points, with its 95% two-stage bootstrap interval over tasks
@@ -915,7 +915,7 @@ Same host as §13.2. M4 adds `bench report`. It made no model calls: it was buil
 4. **Quota split.** Decided: runs use subscriptions only (§5.1). Still open: how much of each week's quota the bench may use, and whether a bigger plan for the benchmark period is worth it once the pilot shows tokens per trial. On the smallest paid tiers, quota will be tight. *M3 pilot (§13.4):* on Pro, one five-hour window holds about $15 of API-equivalent usage and a week about $180, so a single capped trial on a large greenfield task needs about four windows.
 5. **Network policy during runs:** a strict allowlist (recommended) or open access.
 6. **Bench budget:** how many trials per week you're willing to spend quota on. This sets k and the suite size.
-7. **Decision rules:** the adoption thresholds per comparison, written down before the first real run. *Drafted for M5 on 2026-12-13 (§10.1); its numbers wait for the user's confirmation.*
+7. **Decision rules:** the adoption thresholds per comparison, written down before the first real run. *Decided 2026-12-14 for M5:* §10.1, confirmed by the user as drafted.
 8. **Codex sandbox relaxation (from M0, §5.0.1).** Decided 2026-12-10: the 5-syscall seccomp addition, for Codex arms only.
 9. **SWE-bench Pro licence.** Its dataset card grants no licence (§3.3.1). Fine for private use; for a public starter manifest, ask Scale or use only the other sources. *Decided 2026-12-11:* SWE-bench Pro is out of the public task set. The large tasks come from NL2Repo-Pro (Apache-2.0) and RoadmapBench (MIT), after FeatureBench Fast lv1 was set aside (§3.3, changed 2026-12-12). A user may still convert it for private use under `local/tasks/`, and M3 may scout its V2 Python tasks for that.
 10. **Does `solo-claude` keep Claude Code's built-in subagents?** In the M3 pilot it fanned out to 8 of them unprompted (§13.4). Keeping them makes the baseline what a user gets out of the box; disallowing the Agent tool makes it a single agent. Proposed: keep `solo-claude` as shipped, and add a single-agent arm to measure what the built-in fan-out buys.
