@@ -679,7 +679,7 @@ The control task decides nothing on score, because every arm is expected to solv
 - **How the bars behave.** These cases were checked with the report's own bootstrap (2,000 draws) on made-up scores, three tasks × three repetitions:
   - B ahead by 15 points on every task gives Δ +15 [+11, +19]: adopted.
   - B ahead by 5 points on every task gives [+1, +9]: rejected as too small.
-  - B ahead by 30 on two tasks and behind by 10 on the third gives [−8, +32]: no call. Behind by only 2 on the third, it clears zero for 2 of 50 seeds. So "Δ above 0" needs B ahead on every task. A resample of only the task B lost has odds of 1 in 27, more than the interval's 2.5% tail. That is deliberate for so small a suite.
+  - B ahead by 30 on two tasks and behind by 10 on the third gives [−8, +32]: undecided. Behind by only 2 on the third, it clears zero for 2 of 50 seeds. So "Δ above 0" needs B ahead on every task. A resample of only the task B lost has odds of 1 in 27, more than the interval's 2.5% tail. That is deliberate for so small a suite.
   - *Checked for amendment 1:* over 3,000 random three-task cases, adopt and reject never both held. Near a bar, the draws decide. B was ahead by 30 on two tasks and behind by 2 on the third, with repetitions ±10 points apart. Over 200 seeds, the lower bound ranged from −2.0 to +1.3 and cleared zero for 45 of them. Swapping A and B, as a different `--baseline` does, moved one lower bound by 1.1 points. That is why the decision has one fixed report.
 
 **What a decision means.**
