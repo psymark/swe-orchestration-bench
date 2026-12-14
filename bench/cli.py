@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from bench import images, sandbox
+from bench import images, sandbox, watchdog
 from bench.arm import find_arm, load_arm
 from bench.data import load_json
 from bench.errors import BenchError
@@ -162,6 +162,13 @@ def window_mode_problem(runner: str, args: argparse.Namespace) -> str | None:
             f"budget of {args.window_budget}% meets the {args.quota_stop}% quota stop first: "
             "lower --window-budget or --window-fresh"
         )
+    room = args.quota_stop - round(watchdog.SEVEN_DAY_START_MAX * 100)
+    if room < 10:
+        return (
+            "the window mode lets a trial start with the seven-day usage window "
+            f"{watchdog.SEVEN_DAY_START_MAX:.0%} used, which leaves {max(room, 0)}% of it before "
+            f"the {args.quota_stop}% quota stop: keep --quota-stop at 90 or above"
+        )
     return None
 
 
@@ -278,8 +285,8 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         choices=range(1, 100),
         metavar="PERCENT",
-        help="the window mode's window budget: kill the trial (exit reason `budget`), scored, "
-        "once it has used this percent of the five-hour usage window (for example 70; "
+        help="the window mode's window budget: kill the trial (exit reason `window_budget`), "
+        "scored, once it has used this percent of the five-hour usage window (for example 70; "
         "default off)",
     )
     run.add_argument(
@@ -288,8 +295,9 @@ def main(argv: list[str] | None = None) -> int:
         choices=range(0, 100),
         default=10,
         metavar="PERCENT",
-        help="in the window mode, stop the trial at once, unscored, if the five-hour window "
-        "is more than this percent used at its first reading (default 10)",
+        help="in the window mode, quota-stop the trial at once, unscored, if the five-hour "
+        "usage window is more than this percent used at its first reading (default 10; the "
+        f"seven-day window may be at most {watchdog.SEVEN_DAY_START_MAX:.0%} used)",
     )
     run.set_defaults(fn=cmd_run)
     rp = sub.add_parser("report", help="write an HTML report from trial records (no Docker)")

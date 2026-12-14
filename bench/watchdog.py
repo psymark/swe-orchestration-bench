@@ -13,8 +13,9 @@ the largest value seen from the monitor, the collected files and the CLI's own s
 
 The quota stop (DESIGN §5.2) reads the agent's stdout as it is written: the Claude CLI's
 `rate_limit_event` readings of the subscription's usage windows. The window mode (§5.2) reads
-the same readings: a trial must start on a fresh five-hour window, and it is killed (exit reason
-`budget`) and scored once it has used its window budget of that window.
+the same readings: a trial must start on a fresh five-hour window with room left in the
+seven-day window, and it is killed (exit reason `window_budget`) and scored once it has used its
+window budget of the five-hour window.
 """
 
 from __future__ import annotations
@@ -34,13 +35,18 @@ from bench.usage import _jsonl
 GIB = 1 << 30
 # Provisional until the pilot sets each task's budget at about 3x the baseline median (§7).
 DEFAULT_USD = {"S": 5.0, "M": 15.0, "L": 30.0, "XL": 60.0}
-KILL_REASONS = ("timeout", "output_limit", "budget", "stall", "disk")
+KILL_REASONS = ("timeout", "output_limit", "budget", "window_budget", "stall", "disk")
 # Stopped to keep the user's quota reserve: like a vendor rate limit, not the arm's failure, so
 # unscored (§5.2). Its usage still counts as spend.
 UNSCORED_KILLS = ("quota",)
 QUOTA_STOP = 0.9  # stop when a usage window reaches this fraction (`bench run --quota-stop`)
 WINDOW = "five_hour"  # the usage window the window budget applies to
+WEEK = "seven_day"  # the usage window the window mode only checks for room at the start
 WINDOW_FRESH = 0.1  # in the window mode, the largest window share of WINDOW at the first reading
+SEVEN_DAY_START_MAX = 0.8  # in the window mode, the largest window share of WEEK at the start
+# In the window mode, the API-equivalent dollars a trial may use before its first WINDOW reading.
+# The CLI reports a reading about every 1% of the window (71 over $12.55 in the M3 calibration).
+WINDOW_READING_USD = 1.0
 READ_CHUNK = 4 << 20
 
 
@@ -60,10 +66,12 @@ class Limits:
     silence_s: float = 90.0  # no monitor report for this long stops the trial, unscored
     quota_stop: float | None = QUOTA_STOP  # None: no quota stop
     # The window mode (§5.2): the window budget, the share of the five-hour window a trial may
-    # use before it is killed (exit reason `budget`), and the most that window may be used when
-    # the trial starts.
+    # use before it is killed (exit reason `window_budget`); the most the five-hour and seven-day
+    # windows may be used when the trial starts; and how much it may spend without a reading.
     window_budget: float | None = None  # None: the window mode is off
     window_fresh: float = WINDOW_FRESH
+    seven_day_start_max: float = SEVEN_DAY_START_MAX
+    window_reading_usd: float = WINDOW_READING_USD
 
     @classmethod
     def for_task(cls, task: Task) -> Limits:
@@ -144,25 +152,32 @@ class StreamQuota:
                 return f"{window} usage window at {used:.0%}, the stop is {limit:.0%}"
         return None
 
-    def window(self, budget: float, fresh: float) -> tuple[str, str] | None:
-        """The window mode's exit reason and detail (DESIGN §5.2): `quota`, a quota stop, when the
-        trial didn't start on a fresh five-hour window; `budget`, a scored kill, when it has used
-        its window budget. None before the first reading of that window."""
+    def window(self, lim: Limits) -> tuple[str, str] | None:
+        """The window mode's exit reason and detail (DESIGN §5.2): `quota`, a quota stop, when
+        the trial didn't start on a fresh five-hour window or with room in the seven-day window;
+        `window_budget`, a scored kill, when it has used its window budget. None until then."""
+        week = self.first.get(WEEK)
+        if week is not None and week > lim.seven_day_start_max + 1e-9:
+            return (
+                "quota",
+                f"the seven-day usage window was {week:.0%} used when the trial started; "
+                f"the window mode needs a window share of at most {lim.seven_day_start_max:.0%}",
+            )
         start = self.first.get(WINDOW)
         if start is None:
             return None
-        if start > fresh + 1e-9:
+        if start > lim.window_fresh + 1e-9:
             return (
                 "quota",
                 f"the five-hour usage window was {start:.0%} used when the trial started; "
-                f"the window mode needs a window share of at most {fresh:.0%}",
+                f"the window mode needs a window share of at most {lim.window_fresh:.0%}",
             )
         moved = self.moved.get(WINDOW, 0.0)
-        if moved >= budget - 1e-9:
+        if lim.window_budget is not None and moved >= lim.window_budget - 1e-9:
             return (
-                "budget",
+                "window_budget",
                 f"used {moved:.0%} of the five-hour usage window, "
-                f"its window budget is {budget:.0%}",
+                f"its window budget is {lim.window_budget:.0%}",
             )
         return None
 
@@ -200,6 +215,8 @@ class Watchdog:
         self.last_scan_seq = 0
         self.peak = {"work_bytes": 0, "entries": 0, "usd": 0.0}
         self.reason: str | None = None
+        # For a quota stop: "start" when the window mode's start checks made it, else "during".
+        self.quota_stop: str | None = None
         self.detail = ""
         self.quota: StreamQuota | None = None
 
@@ -272,15 +289,30 @@ class Watchdog:
             self.output_bytes, self.output_t = output_bytes, now
         if not self.monitor.alive() or now - self.last_report_t > lim.silence_s:
             return self._stop("watchdog_error", "the monitor stopped reporting")
-        if self.quota is not None and (lim.quota_stop, lim.window_budget) != (None, None):
+        window_mode = lim.window_budget is not None
+        if self.quota is not None and (lim.quota_stop is not None or window_mode):
             self.quota.poll()
-            # The window budget first: a trial that started fresh and used it up is scored.
-            if lim.window_budget is not None and (
-                hit := self.quota.window(lim.window_budget, lim.window_fresh)
-            ):
+            # The window mode first: a trial that started fresh and used its window budget is
+            # scored.
+            if window_mode and (hit := self.quota.window(lim)):
+                if hit[0] == "quota":
+                    self.quota_stop = "start"
                 return self._stop(*hit)
             if lim.quota_stop is not None and (hit := self.quota.over(lim.quota_stop)):
+                self.quota_stop = "during"
                 return self._stop("quota", hit)
+        if (
+            window_mode
+            and self.usd > lim.window_reading_usd
+            and (self.quota is None or WINDOW not in self.quota.first)
+        ):
+            # Without a five-hour reading there is no window budget. The agent can write to the
+            # CLI's stdout (§5.2), so it may have caused this.
+            return self._stop(
+                "watchdog_error",
+                f"the window mode had no five-hour usage reading after ${self.usd:.2f} of "
+                "API-equivalent dollars",
+            )
         rep = self.report
         if rep is None:
             return None
@@ -326,6 +358,7 @@ class Watchdog:
             "limits": asdict(self.limits),
             "kill_reason": self.reason,
             "kill_detail": self.detail,
+            "quota_stop": self.quota_stop,
             "reports": self.reports,
             "bad_reports": self.bad_reports,
             "usd_equiv": round(self.usd, 6),

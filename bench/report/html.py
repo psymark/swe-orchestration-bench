@@ -99,8 +99,10 @@ DASH = "—"
 FLAG = "⚑"
 FLAG_TIP = (
     "Unscored trials this arm's agent caused or may have caused: collection failed on what it "
-    "left (collect_error, agent), or the monitor, which reads its files, stopped reporting "
-    "(watchdog_error). Left out of every score, like other unscored trials."
+    "left (collect_error, agent), the watchdog couldn't watch it (watchdog_error: the monitor, "
+    "which reads its files, stopped reporting, or the window mode got no usage reading), or a "
+    "window-mode trial got a quota stop after its start, which a forged usage reading can cause "
+    "(quota). Left out of every score, like other unscored trials."
 )
 VENDOR = {"anthropic": "Claude", "openai": "Codex"}
 KIND_LABEL = {"main": "main agent", "subagent": "Claude subagent", "codex": "Codex worker turn"}
@@ -889,7 +891,7 @@ def headline_section(s: dict) -> Safe:
             )
         if a["quota_stops"]:
             flags.append(plural(a["quota_stops"], "quota stop"))
-        other = a["trials"] - a["scored"] - a["quota_stops"] - a["agent_caused"]
+        other = a["other_unscored"]
         if other:
             flags.append(f"{other} other unscored")
         if a["killed"]:
@@ -1171,7 +1173,7 @@ def summary_tables(s: dict) -> Safe:
     reasons = s["exit_reasons"]
     rows = []
     for a in arms:
-        other = sum(v for k, v in a["unscored"].items() if k != "quota") - a["agent_caused"]
+        other = a["other_unscored"]
         rows.append(
             [
                 a["arm"],

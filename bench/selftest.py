@@ -1203,8 +1203,10 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
 
     # The window mode (§5.2): a trial that starts on a fresh window and uses its window budget
     # is killed and scored; one that starts on a used window gets a quota stop, unscored.
-    def five_hour(used: float) -> dict:
+    def five_hour(used: float, seven_day: float | None = None) -> dict:
         windows = {"five_hour": {"utilization": used, "resetsAt": 1797020400}}
+        if seven_day is not None:
+            windows["seven_day"] = {"utilization": seven_day, "resetsAt": 1797656400}
         info = {"isUsingOverage": False, "unifiedWindows": windows}
         return {"type": "rate_limit_event", "rate_limit_info": info}
 
@@ -1214,7 +1216,7 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
     quota = (rec.get("watchdog") or {}).get("quota") or {}
     rep.add(
         "the window mode kills a fresh trial at its window budget, scored",
-        _killed(rec, "budget", "used 75% of the five-hour usage window")
+        _killed(rec, "window_budget", "used 75% of the five-hour usage window")
         and quota.get("moved") == {"five_hour": 0.75},
         _brief(rec) + f" quota={quota}",
     )
@@ -1223,7 +1225,38 @@ def watchdog_checks(rep: Report, run_id: str, workdir: Path) -> None:
     rep.add(
         "the window mode quota-stops a trial that starts on a used window, unscored",
         _killed(rec, "quota", "was 30% used when the trial started")
-        and (rec.get("grade") or {}).get("overclaim") is None,
+        and (rec.get("grade") or {}).get("overclaim") is None
+        and (rec.get("watchdog") or {}).get("quota_stop") == "start",
+        _brief(rec),
+    )
+    # The agent can write into the CLI's stdout, so it can forge a seven-day reading at the quota
+    # stop mid-trial: that ends its trial unscored, which a re-run would reward. In the window
+    # mode a quota stop after the start is recorded as such, and the report counts it as one
+    # the agent may have caused (⚑), so it can't quietly buy a re-run.
+    from bench.report.records import parse_record
+
+    actions = [{"emit": five_hour(0.05, 0.2)}, {"emit": five_hour(0.06, 0.95)}, idle]
+    rec = _watch_trial(run_id, workdir, "window-forged-week", actions, window)
+    row = parse_record(rec, workdir, "window-forged-week")
+    rep.add(
+        "a forged seven-day reading mid-trial in the window mode is unscored and agent-caused",
+        _killed(rec, "quota", "seven_day usage window at 95%")
+        and (rec.get("watchdog") or {}).get("quota_stop") == "during"
+        and row.agent_caused,
+        _brief(rec) + f" quota_stop={(rec.get('watchdog') or {}).get('quota_stop')}",
+    )
+    # Without a five-hour reading there is no window budget. The agent may have kept readings
+    # out of the stream (a broken or oversized line is skipped), so the trial stops unscored
+    # as a `watchdog_error`, which the report counts as agent-caused, rather than run unwatched.
+    actions = [{"transcript": {"model": "claude-free-9", "usage": {"output_tokens": 10_000}}}, idle]
+    limits = window | {"window_reading_usd": 0.4}
+    rec = _watch_trial(run_id, workdir, "window-no-reading", actions, limits)
+    wd = rec.get("watchdog") or {}
+    rep.add(
+        "the window mode stops a trial that spends without a five-hour reading, unscored",
+        rec.get("exit_reason") == "watchdog_error"
+        and "no five-hour usage reading" in (wd.get("kill_detail") or "")
+        and parse_record(rec, workdir, "window-no-reading").agent_caused,
         _brief(rec),
     )
     # The agent can write into the CLI's stdout, so it can forge a reading. Numbers too large

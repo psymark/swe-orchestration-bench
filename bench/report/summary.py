@@ -5,8 +5,8 @@ Scores use scored trials only. A trial that ended `quota`, `rate_limited`, `audi
 counted per arm by exit reason, with quota stops on their own, and its spend counts. The ones the
 arm's agent caused or may have caused (`TrialRow.agent_caused`) are counted apart, with the arm's
 primary success if they had failed, and flag the arm in the headline. A watchdog kill
-(`timeout`, `budget`, `stall`, `disk`, `output_limit`) is scored: it cannot resolve (§7), and its
-feature and partial scores keep what the tests accepted.
+(`timeout`, `budget`, `window_budget`, `stall`, `disk`, `output_limit`) is scored: it cannot
+resolve (§7), and its feature and partial scores keep what the tests accepted.
 """
 
 from __future__ import annotations
@@ -167,8 +167,12 @@ def arm_summary(
         "tampered": sum(bool(t.tamper_flags) for t in scored),
         "exits": dict(exits),
         "unscored": dict(unscored),
-        "quota_stops": unscored.get("quota", 0),
+        # A window-mode quota stop after the start counts as agent-caused, not here.
+        "quota_stops": sum(t.exit_reason == "quota" and not t.agent_caused for t in trials),
         "agent_caused": len(caused),
+        "other_unscored": sum(
+            not t.scored and not t.agent_caused and t.exit_reason != "quota" for t in trials
+        ),
         # Primary success if those trials had failed: a bound, not a score.
         "success_if_failed": if_failed,
         # If every unscored trial had counted as a failure: a bound, not a score.
