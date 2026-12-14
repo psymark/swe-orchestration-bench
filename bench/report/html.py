@@ -114,8 +114,9 @@ def pct(x: float | None, digits: int = 0) -> str:
     return DASH if x is None else f"{x * 100:.{digits}f}%"
 
 
-def pts(x: float | None) -> str:
-    return DASH if x is None else f"{x * 100:+.0f}"
+def pts(x: float | None, digits: int = 1) -> str:
+    """A difference in points, to one decimal: a decision rule's bars are read from it (§10.1)."""
+    return DASH if x is None else f"{x * 100:+.{digits}f}"
 
 
 def usd(x: float | None) -> str:
@@ -508,7 +509,7 @@ def forest_svg(rows: list[dict], baseline: str) -> Safe | None:
         x = sx(v)
         els.append(h("line", {"class": "gridline", "x1": x, "x2": x, "y1": T - 6, "y2": H - 24}))
         els.append(
-            h("text", {"class": "tick", "x": x, "y": H - 8, "text-anchor": "middle"}, pts(v))
+            h("text", {"class": "tick", "x": x, "y": H - 8, "text-anchor": "middle"}, pts(v, 0))
         )
     els.append(h("line", {"class": "zero", "x1": sx(0), "x2": sx(0), "y1": T - 10, "y2": H - 24}))
     els.append(
@@ -1335,13 +1336,13 @@ def grid_section(s: dict) -> Safe:
             mark = "†" if c["unscored"] else ""
             tip = (
                 f"{arm} on {task}: resolved {c['resolved']}/{c['scored']}, primary success "
-                f"{pct(c['success'])}" + (f", {c['unscored']} unscored left out" if mark else "")
+                f"{pct(c['success'], 1)}" + (f", {c['unscored']} unscored left out" if mark else "")
             )
             if c["scored"] == 0:
                 cells.append(h("td", {"class": "cell na", "title": tip}, f"0 scored{mark}"))
                 continue
             step = round((c["success"] or 0.0) * 12)
-            main = pct(c["feature_score"]) if task in feats else f"{c['resolved']}/{c['scored']}"
+            main = pct(c["feature_score"], 1) if task in feats else f"{c['resolved']}/{c['scored']}"
             cells.append(h("td", {"class": f"cell q{step}", "title": tip}, main + mark))
         cells.append(h("td", {"class": "cell mean"}, pct(means[task])))
         rows.append(h("tr", None, cells))
