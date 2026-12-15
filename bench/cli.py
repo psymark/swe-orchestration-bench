@@ -205,7 +205,7 @@ def cmd_selftest(args: argparse.Namespace) -> int:
     return run_selftest(args.only)
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="bench", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
     img = sub.add_parser("image", help="build the base image")
@@ -305,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
         metavar="PERCENT",
         help="in the window mode, quota-stop the trial at once, unscored, if the five-hour "
         "usage window is more than this percent used at its first reading (default 10; the "
-        f"seven-day window may be at most {watchdog.SEVEN_DAY_START_MAX:.0%} used)",
+        f"seven-day window may be at most {watchdog.SEVEN_DAY_START_MAX:.0%}% used)",
     )
     run.set_defaults(fn=cmd_run)
     rp = sub.add_parser("report", help="write an HTML report from trial records (no Docker)")
@@ -348,7 +348,11 @@ def main(argv: list[str] | None = None) -> int:
         ],
     )
     st.set_defaults(fn=cmd_selftest)
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     try:
         return args.fn(args)
     except BenchError as e:

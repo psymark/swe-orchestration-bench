@@ -1,3 +1,4 @@
+import argparse
 import hashlib
 import io
 import os
@@ -162,6 +163,23 @@ class ArmTests(unittest.TestCase):
                 ):
                     with self.assertRaises(UnsafePathError):
                         load_arm(self.write("id: test\n" + config))
+
+
+class HelpTests(unittest.TestCase):
+    def test_every_help_screen_renders(self):
+        # argparse %-formats help text only when it prints it, so a stray "%" hides until then.
+        parsers = [cli.build_parser()]
+        seen = []
+        while parsers:
+            parser = parsers.pop()
+            seen.append(parser.prog)
+            with self.subTest(parser.prog):
+                self.assertIn("usage: " + parser.prog, parser.format_help())
+            for action in parser._actions:
+                if isinstance(action, argparse._SubParsersAction):
+                    parsers.extend(action.choices.values())
+        self.assertIn("bench run", seen)
+        self.assertIn("bench task validate", seen)
 
 
 class TaskTests(unittest.TestCase):
