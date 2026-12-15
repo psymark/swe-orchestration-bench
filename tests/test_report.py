@@ -203,6 +203,32 @@ class SummaryTests(unittest.TestCase):
         # A quota stop has no overclaim value, even in a record written before that rule.
         self.assertEqual((a["overclaims"], a["overclaim_judged"]), (0, 2))
 
+    def test_a_window_mode_quota_stop_after_the_start_is_agent_caused(self):
+        # In the window mode a quota stop after the start shouldn't happen, and a forged usage
+        # reading can cause one (§5.2), so the agent may have caused it. One at the start, or
+        # one without the window mode, says nothing about the arm.
+        write_trial(self.root, record(rep=1))
+        for rep, window_budget, stop in (
+            (2, 0.7, "start"),
+            (3, 0.7, "during"),
+            (4, 0.7, None),  # a window-mode record must say when; without it, assume the worst
+            (5, None, "during"),
+        ):
+            rec = record(rep=rep, exit_reason="quota", resolved=False)
+            rec["watchdog"] = {"limits": {"window_budget": window_budget}}
+            if stop is not None:
+                rec["watchdog"]["quota_stop"] = stop
+            write_trial(self.root, rec)
+        write_trial(self.root, record(rep=6, exit_reason="window_budget", resolved=False))
+        rec = record(rep=7, exit_reason="harness_error")
+        del rec["grade"]
+        write_trial(self.root, rec)
+        a = self.summary()["arms"][0]
+        caused = {t.rep for t in self.load() if t.agent_caused}
+        self.assertEqual(caused, {3, 4})
+        self.assertEqual((a["scored"], a["killed"]), (2, 1))  # the window_budget kill is scored
+        self.assertEqual((a["quota_stops"], a["agent_caused"], a["other_unscored"]), (2, 2, 1))
+
     def test_agent_caused_unscored_trials_are_counted_with_a_bound(self):
         write_trial(self.root, record(rep=1))
         write_trial(self.root, record(rep=2))

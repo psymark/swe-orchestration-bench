@@ -62,8 +62,8 @@ PREAMBLE = (
 
 @dataclass
 class TrialOptions:
-    """Per-trial knobs. `bench run` sets the credentials, `keep_raw` and the quota stop; the
-    rest are for `bench selftest`."""
+    """Per-trial knobs. `bench run` sets the credentials, `keep_raw`, the quota stop and the
+    window mode; the rest are for `bench selftest`."""
 
     extra_env: dict[str, str] = field(default_factory=dict)
     extra_allow: list[str] = field(default_factory=list)
