@@ -56,7 +56,7 @@ def build(
         )
     if opts.baseline is not None and opts.baseline not in {t.arm for t in trials}:
         raise ReportError(f"no trials of baseline arm {opts.baseline!r}")
-    bars = records.oracle_bars(validation)
+    bars = records.reference_bars(validation)
     tls = {t.key: timeline.build(t, results_root) if timelines else None for t in trials}
     s = summary.summarize(trials, bars, tls, opts)
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")

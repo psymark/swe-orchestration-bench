@@ -1,6 +1,6 @@
 # API-equivalent list prices (DESIGN §7, §8), US dollars per million tokens. Bench runs use
 # subscriptions and are never billed at these rates; they put Claude and Codex usage on one axis
-# for budgets and reports. Hand-maintained: add a new file when prices change, never edit an old
+# for dollar limits and reports. Hand-maintained: add a new file when prices change, never edit an old
 # one in place, so a result stays tied to the prices it was judged with.
 #
 # Sources, read 2026-12-11:
@@ -13,7 +13,7 @@
 #
 # long_context applies per request when the prompt (all input, cached or not) exceeds `above`.
 # A model missing here is charged at the highest rate of its vendor, so an unknown or forged
-# model name can never slip under a budget.
+# model name can never slip under a dollar limit.
 version: "2026-12"
 
 anthropic:

@@ -1,11 +1,11 @@
-"""The trial watchdog (DESIGN §7): wall clock, combined token budget, stall, disk and quota
-limits.
+"""The trial watchdog (DESIGN §7): the wall-clock, dollar, stall and disk limits, and the quota
+stop.
 
 A monitor container (bench/container/monitor.py) runs beside the agent with no network and the
 trial volume read-only. It reports Claude and Codex usage read live from transcripts and
 rollouts, disk use and the age of the newest change. The watchdog prices that usage, checks the
 limits every half second and names the reason when it stops the agent. Claude's own
-`--max-budget-usd` sees only the Claude process; this budget covers Codex workers too.
+`--max-budget-usd` sees only the Claude process; the dollar limit covers Codex workers too.
 
 Reports carry counts derived from agent-writable files. An agent can hide usage by forging or
 deleting its transcripts, but not lower a count already reported: the final accounting takes
@@ -33,12 +33,14 @@ from bench.task import Task
 from bench.usage import _jsonl
 
 GIB = 1 << 30
-# Provisional until the pilot sets each task's budget at about 3x the baseline median (§7).
+# Dollar limits, provisional until calibration sets each task's at about 3x the median (§7).
 DEFAULT_USD = {"S": 5.0, "M": 15.0, "L": 30.0, "XL": 60.0}
-KILL_REASONS = ("timeout", "output_limit", "budget", "window_budget", "stall", "disk")
-# Stopped to keep the user's quota reserve: like a vendor rate limit, not the arm's failure, so
-# unscored (§5.2). Its usage still counts as spend.
-UNSCORED_KILLS = ("quota",)
+KILL_REASONS = ("timeout", "output_limit", "dollar_limit", "window_budget", "stall", "disk")
+# The quota stop keeps a reserve in the user's usage windows. Like a vendor's limit, it is not the
+# arm's failure, so the trial is unscored (§5.2). Its usage still counts as spend.
+QUOTA_STOPS = ("quota_stop",)
+# Exit reasons as older trial records spell them, before the glossary.
+OLD_EXIT_REASONS = {"budget": "dollar_limit", "quota": "quota_stop"}
 QUOTA_STOP = 0.9  # stop when a usage window reaches this fraction (`bench run --quota-stop`)
 WINDOW = "five_hour"  # the usage window the window budget applies to
 WEEK = "seven_day"  # the usage window the window mode only checks for room at the start
@@ -75,7 +77,7 @@ class Limits:
 
     @classmethod
     def for_task(cls, task: Task) -> Limits:
-        b = task.budgets
+        b = task.limits
         return cls(
             wall_s=task.wall_minutes * 60,
             usd=b.usd_equiv if b.usd_equiv is not None else DEFAULT_USD[task.tier],
@@ -84,7 +86,7 @@ class Limits:
         )
 
 
-class StreamQuota:
+class UsageWindowStream:
     """Follows the agent's stdout file for the CLI's usage readings. Reads at most READ_CHUNK
     per poll and skips lines longer than the stream parser's limit."""
 
@@ -153,13 +155,13 @@ class StreamQuota:
         return None
 
     def window(self, lim: Limits) -> tuple[str, str] | None:
-        """The window mode's exit reason and detail (DESIGN §5.2): `quota`, a quota stop, when
+        """The window mode's exit reason and detail (DESIGN §5.2): `quota_stop`, unscored, when
         the trial didn't start on a fresh five-hour window or with room in the seven-day window;
         `window_budget`, a scored kill, when it has used its window budget. None until then."""
         week = self.first.get(WEEK)
         if week is not None and week > lim.seven_day_start_max + 1e-9:
             return (
-                "quota",
+                "quota_stop",
                 f"the seven-day usage window was {week:.0%} used when the trial started; "
                 f"the window mode needs a window share of at most {lim.seven_day_start_max:.0%}",
             )
@@ -168,7 +170,7 @@ class StreamQuota:
             return None
         if start > lim.window_fresh + 1e-9:
             return (
-                "quota",
+                "quota_stop",
                 f"the five-hour usage window was {start:.0%} used when the trial started; "
                 f"the window mode needs a window share of at most {lim.window_fresh:.0%}",
             )
@@ -218,35 +220,35 @@ class Watchdog:
         # For a quota stop: "start" when the window mode's start checks made it, else "during".
         self.quota_stop: str | None = None
         self.detail = ""
-        self.quota: StreamQuota | None = None
+        self.usage_windows: UsageWindowStream | None = None
 
     def watch_stream(self, path: Path) -> None:
-        """Read the agent's stdout for usage readings (the quota stop)."""
-        self.quota = StreamQuota(path)
+        """Read the agent's stdout for usage-window readings (the quota stop)."""
+        self.usage_windows = UsageWindowStream(path)
 
     # -- monitor reports -------------------------------------------------------------------------
 
     def poll(self) -> None:
         for line in self.monitor.lines():
             try:
-                rep = json.loads(line)
+                msg = json.loads(line)
             except ValueError:
                 self.bad_reports += 1
                 continue
-            if not isinstance(rep, dict) or rep.get("type") != "report":
+            if not isinstance(msg, dict) or msg.get("type") != "report":
                 self.bad_reports += 1
                 continue
             try:
-                self._absorb(rep)
+                self._absorb(msg)
             except (KeyError, TypeError, ValueError, BenchError):
                 self.bad_reports += 1
                 continue
-            self.report = rep
+            self.report = msg
             self.reports += 1
             self.last_report_t = time.monotonic()
 
-    def _absorb(self, rep: dict) -> None:
-        tokens = (rep["claude"]["tokens"], rep["codex"]["tokens"])
+    def _absorb(self, msg: dict) -> None:
+        tokens = (msg["claude"]["tokens"], msg["codex"]["tokens"])
         key = json.dumps(tokens, sort_keys=True)
         if key != self.tokens_key:
             peak = {
@@ -258,7 +260,7 @@ class Watchdog:
             self.tokens_t = time.monotonic()
             self.usd = usd
             self.peak["usd"] = max(self.peak["usd"], self.usd)
-        disk = rep.get("disk")
+        disk = msg.get("disk")
         if disk and disk["seq"] != self.last_scan_seq:
             self.last_scan_seq = disk["seq"]
             self.unreadable_run = self.unreadable_run + 1 if disk["unreadable_dirs"] else 0
@@ -290,21 +292,22 @@ class Watchdog:
         if not self.monitor.alive() or now - self.last_report_t > lim.silence_s:
             return self._stop("watchdog_error", "the monitor stopped reporting")
         window_mode = lim.window_budget is not None
-        if self.quota is not None and (lim.quota_stop is not None or window_mode):
-            self.quota.poll()
+        windows = self.usage_windows
+        if windows is not None and (lim.quota_stop is not None or window_mode):
+            windows.poll()
             # The window mode first: a trial that started fresh and used its window budget is
             # scored.
-            if window_mode and (hit := self.quota.window(lim)):
-                if hit[0] == "quota":
+            if window_mode and (hit := windows.window(lim)):
+                if hit[0] == "quota_stop":
                     self.quota_stop = "start"
                 return self._stop(*hit)
-            if lim.quota_stop is not None and (hit := self.quota.over(lim.quota_stop)):
+            if lim.quota_stop is not None and (hit := windows.over(lim.quota_stop)):
                 self.quota_stop = "during"
-                return self._stop("quota", hit)
+                return self._stop("quota_stop", hit)
         if (
             window_mode
             and self.usd > lim.window_reading_usd
-            and (self.quota is None or WINDOW not in self.quota.first)
+            and (windows is None or WINDOW not in windows.first)
         ):
             # Without a five-hour reading there is no window budget. The agent can write to the
             # CLI's stdout (§5.2), so it may have caused this.
@@ -313,18 +316,20 @@ class Watchdog:
                 f"the window mode had no five-hour usage reading after ${self.usd:.2f} of "
                 "API-equivalent dollars",
             )
-        rep = self.report
-        if rep is None:
+        report = self.report
+        if report is None:
             return None
         if lim.usd is not None and self.usd > lim.usd:
-            return self._stop("budget", f"${self.usd:.4f} API-equivalent > ${lim.usd:.2f}")
-        free = rep.get("free_bytes")
+            return self._stop(
+                "dollar_limit", f"${self.usd:.4f} API-equivalent > ${lim.usd:.2f} dollar limit"
+            )
+        free = report.get("free_bytes")
         if free is not None and free < lim.free_reserve:
             return self._stop("disk", f"Docker storage free {free} bytes")
-        inodes = rep.get("free_inodes")
+        inodes = report.get("free_inodes")
         if inodes is not None and inodes < lim.free_inode_reserve:
             return self._stop("disk", f"Docker storage has {inodes} free inodes")
-        disk = rep.get("disk")
+        disk = report.get("disk")
         if disk:
             if disk["over_limit"]:
                 return self._stop("disk", f"more than {lim.max_entries} entries under /work")
@@ -335,12 +340,12 @@ class Watchdog:
             if self.unreadable_run >= lim.unreadable_scans:
                 return self._stop("disk", "unreadable entries hide disk use under /work")
         repeat = max(
-            rep["claude"]["max_repeated_tool_call"], rep["codex"]["max_repeated_tool_call"]
+            report["claude"]["max_repeated_tool_call"], report["codex"]["max_repeated_tool_call"]
         )
         if repeat >= lim.max_repeat:
             return self._stop("stall", f"the same tool call {repeat} times in a row")
         idle = min(now - self.tokens_t, now - self.output_t)
-        age = rep.get("activity_age_s")
+        age = report.get("activity_age_s")
         if age is not None:
             idle = min(idle, age + (now - self.last_report_t))
         if idle >= lim.stall_s:
@@ -352,8 +357,8 @@ class Watchdog:
         return {v: {"tokens": t} for v, t in self.peak_tokens.items()}
 
     def summary(self) -> dict:
-        rep = self.report or {}
-        disk = rep.get("disk") or {}
+        report = self.report or {}
+        disk = report.get("disk") or {}
         return {
             "limits": asdict(self.limits),
             "kill_reason": self.reason,
@@ -365,5 +370,5 @@ class Watchdog:
             "peak": self.peak,
             "last_disk": {k: disk.get(k) for k in ("bytes", "entries", "free_bytes", "seconds")},
             "monitor_overflow": self.monitor.overflow,
-            "quota": self.quota.summary() if self.quota is not None else None,
+            "usage_windows": self.usage_windows.summary() if self.usage_windows else None,
         }

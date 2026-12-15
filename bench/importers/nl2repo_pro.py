@@ -57,7 +57,7 @@ SPEC_EDITS = (
     # The bench runs every arm under the same prompt; telling solo arms to fan out would
     # erase the difference the comparison measures.
     ("- Use subagents for this task.\n", ""),
-    # The bench sets its own budget and tells the agent when to stop (§6).
+    # The bench sets its own limits and tells the agent when to stop (§6).
     ("An attempt is stopped after 10 hours. ", ""),
 )
 
@@ -247,7 +247,7 @@ def convert(src: Path, *, suite: str, plugins: list[str], grade_timeout_s: int,
         "image": images["agent"],
         "env_path": ["/opt/venv/bin"],
         "base_sha256": tree_sha256(dest / "repo"),
-        "budgets": {"wall_minutes": wall_minutes},
+        "limits": {"wall_minutes": wall_minutes},
         "grade": {
             "image": images["grade"],
             "command": ["python3", "-I", "/work/hidden/run_tests.py"],

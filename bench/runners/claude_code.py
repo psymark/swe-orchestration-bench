@@ -172,7 +172,7 @@ def _result(ev: dict) -> dict:
 
 def summarize(stdout: bytes | BinaryIO, *, strict: bool = True) -> dict:
     """Audit every event. Retain only the first init, the first and latest rate, and the latest
-    result. The first and latest rate readings bracket the trial's quota use (DESIGN §5.2).
+    result. The first and latest rate readings bracket the trial's window share (DESIGN §5.2).
 
     Not strict (the command runner): output that isn't a stream event is the command's own and
     is skipped, and no init event is required. Stream events that are present are still audited."""
@@ -232,8 +232,8 @@ def summarize(stdout: bytes | BinaryIO, *, strict: bool = True) -> dict:
         "num_results": results,
         "num_init": inits,
         "num_rate_events": rates,
-        "rate_limit_first": rate_first,
-        "rate_limit": rate,
+        "usage_windows_first": rate_first,
+        "usage_windows": rate,
         "init": init_info,
         "audit": {"ok": not problems, "problems": sorted(problems), "unparseable_lines": malformed},
     }

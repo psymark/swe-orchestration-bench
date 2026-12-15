@@ -33,10 +33,10 @@ def cmd_task_check(args: argparse.Namespace) -> int:
 def cmd_validate_task(args: argparse.Namespace) -> int:
     from bench.validate import validate
 
-    report = validate(load_task(find_task(args.task)), reps=args.reps, keep_raw=args.keep_raw)
-    print(json.dumps(report["gates"]))
+    report = validate(load_task(find_task(args.task)), tries=args.tries, keep_raw=args.keep_raw)
+    print(json.dumps(report["results"]))
     print(f"report: {report['path']}")
-    return 0 if all(report["gates"].values()) else 1
+    return 0 if all(report["results"].values()) else 1
 
 
 def cmd_import_nl2repo(args: argparse.Namespace) -> int:
@@ -108,24 +108,26 @@ def cmd_run(args: argparse.Namespace) -> int:
         }
     run_id = new_run_id()
     print(
-        f"run {run_id}: arm {arm.id} ({arm.runner}) on {task.ref}, {args.reps} rep(s)", flush=True
+        f"run {run_id}: arm {arm.id} ({arm.runner}) on {task.ref}, {args.repetitions} "
+        "repetition(s)",
+        flush=True,
     )
     failures = 0
-    for rep in range(1, args.reps + 1):
+    for repetition in range(1, args.repetitions + 1):
         opts = TrialOptions(
             keep_raw=args.keep_raw,
             claude_token_file=args.claude_token_file,
             codex_master=args.codex_home / "auth.json" if args.codex_home else None,
             limits=limits,
         )
-        rec = Trial(arm, task, run_id=run_id, rep=rep, opts=opts).run()
+        rec = Trial(arm, task, run_id=run_id, repetition=repetition, opts=opts).run()
         g = rec.get("grade") or {}
         print(
             json.dumps(
                 {k: rec.get(k) for k in ("trial_id", "exit_reason", "wall_seconds")}
                 | {
                     "resolved": g.get("resolved"),
-                    "partial": g.get("partial"),
+                    "tests_passed": g.get("tests_passed"),
                     "tamper_flags": rec.get("tamper_flags"),
                     "audit": (rec.get("agent") or {}).get("audit"),
                     "usd_equiv": (rec.get("usage") or {}).get("usd_equiv"),
@@ -151,10 +153,10 @@ def window_mode_problem(runner: str, args: argparse.Namespace) -> str | None:
     """Why `bench run` can't use the window mode (DESIGN §5.2) as asked, or None."""
     if runner == "codex":
         return "the window mode reads Claude's usage windows, and a `codex` arm reports none"
-    if args.reps != 1:
+    if args.repetitions != 1:
         return (
-            "the window mode runs one trial per five-hour window: use --reps 1 and start each "
-            "run after the window resets"
+            "the window mode runs one trial per five-hour window: use --repetitions 1 and start "
+            "each run after the window resets"
         )
     if args.quota_stop < 100 and args.window_fresh + args.window_budget >= args.quota_stop:
         return (
@@ -215,10 +217,14 @@ def main(argv: list[str] | None = None) -> int:
     tc.add_argument("task")
     tc.set_defaults(fn=cmd_task_check)
     tv = task_sub.add_parser(
-        "validate", help="oracle, null and flake checks with Docker (no model calls)"
+        "validate",
+        help="validation with Docker (no model calls): the reference solution passes, the "
+        "untouched repository fails, and results don't change between tries",
     )
     tv.add_argument("task")
-    tv.add_argument("--reps", type=int, default=2, help="oracle runs for the flake check")
+    tv.add_argument(
+        "--tries", type=int, default=2, help="how many times to grade the reference solution"
+    )
     tv.add_argument("--keep-raw", action="store_true")
     tv.set_defaults(fn=cmd_validate_task)
     ti = task_sub.add_parser("import-nl2repo", help="hand-convert one extracted NL2Repo-Pro task")
@@ -255,7 +261,9 @@ def main(argv: list[str] | None = None) -> int:
     run = sub.add_parser("run", help="run trials of one arm on one task")
     run.add_argument("--arm", required=True, help="arm id or path")
     run.add_argument("--task", required=True, help="<suite>/<id> or a task directory")
-    run.add_argument("--reps", type=int, default=1)
+    run.add_argument(
+        "--repetitions", type=int, default=1, help="trials of the arm on the task (default 1)"
+    )
     run.add_argument(
         "--claude-token-file",
         type=Path,
@@ -308,14 +316,15 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument(
         "--validation",
         type=Path,
-        help="task validation reports for the oracle's lint bars (default: local/validation/)",
+        help="validation reports, for the reference solution's lint bars "
+        "(default: local/validation/)",
     )
     rp.add_argument(
         "--out", type=Path, help="the report file (default: results/report-<time>.html)"
     )
     rp.add_argument(
         "--baseline",
-        help="the arm the headline compares the others with (default: a built-in baseline that "
+        help="the arm the headline compares the others with (default: a built-in arm that "
         "ran, else the cheapest arm on the frontier)",
     )
     rp.add_argument("--bootstrap", type=int, default=2000, help="bootstrap draws (default 2000)")

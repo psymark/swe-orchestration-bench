@@ -145,7 +145,7 @@ class TestIndex:
 MAX_FAILED_FEATURES = 500
 
 
-def feature_score(task: Task, tests: dict[str, str], index: TestIndex) -> dict | None:
+def grade_features(task: Task, tests: dict[str, str], index: TestIndex) -> dict | None:
     """A feature is accepted when each of its selectors matched a test and every matched test
     passed (DESIGN §3.4, §9)."""
     if not task.grade.features:
@@ -161,14 +161,15 @@ def feature_score(task: Task, tests: dict[str, str], index: TestIndex) -> dict |
     return {
         "total": total,
         "accepted": total - len(failed),
+        # The share of features accepted: the trial's score on a feature-graded task (§9).
         "score": round((total - len(failed)) / total, 4),
         "failed": failed[:MAX_FAILED_FEATURES],
     }
 
 
-def score(task: Task, result: dict) -> dict:
-    """Resolved means every fail-to-pass and pass-to-pass selector matched at least one test and
-    every matched test passed (DESIGN §9)."""
+def grade_result(task: Task, result: dict) -> dict:
+    """The trial's grade. Resolved means every fail-to-pass and pass-to-pass selector matched at
+    least one test and every matched test passed (DESIGN §9)."""
     tests: dict[str, str] = result.get("tests") or {}
     index = TestIndex(tests)
 
@@ -206,14 +207,15 @@ def score(task: Task, result: dict) -> dict:
     graded = f2p["total"] + len(f2p["unmatched_selectors"])
     out = {
         "resolved": bool(ok),
-        # A selector that matched no test (never collected, never reached) is one failed test.
-        "partial": round(f2p["passed"] / graded, 4) if graded else 0.0,
+        # The share of fail-to-pass tests passed. A selector that matched no test (never
+        # collected, never reached) is one failed test.
+        "tests_passed": round(f2p["passed"] / graded, 4) if graded else 0.0,
         "apply": result.get("apply"),
         "timed_out": result.get("timed_out"),
         "fail_to_pass": f2p,
         "pass_to_pass": p2p,
     }
-    features = feature_score(task, tests, index)
+    features = grade_features(task, tests, index)
     if features is not None:
         out["features"] = features
     return out

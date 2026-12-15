@@ -111,7 +111,7 @@ def run_container(
     max_stdout: int = 512 << 20,
     tick: Callable[[int], str | None] | None = None,
 ) -> RunResult:
-    """Drain both pipes under one byte budget, including the collector's tar and diagnostics.
+    """Drain both pipes under one byte limit, including the collector's tar and diagnostics.
 
     `tick`, if given, runs at least every half second with the bytes captured so far. A
     returned reason stops the container (the watchdog, DESIGN §7)."""

@@ -51,11 +51,11 @@ class Rollouts:
         self.credit_events = 0
         self.credits_on = 0
         self.rate_events = 0
-        self.rate_limit: dict | None = None
+        self.usage_windows: dict | None = None
         self.cli_versions: set[str] = set()
 
     def scan(self, sessions: str, to_eof: bool = False) -> None:
-        """Read whatever is new: up to a budget per file per pass (the live monitor), or every
+        """Read whatever is new: up to a byte limit per file per pass (the live monitor), or every
         byte (the host's final accounting, `to_eof`)."""
         paths, over = _jsonl.jsonl_files(sessions, MAX_FILES)
         self.files_over_limit |= over
@@ -151,7 +151,7 @@ class Rollouts:
                     "window_minutes": _jsonl.count(w.get("window_minutes")),
                     "resets_at": _jsonl.count(w.get("resets_at")),
                 }
-        self.rate_limit = {"plan_type": plan if isinstance(plan, str) else None, **windows}
+        self.usage_windows = {"plan_type": plan if isinstance(plan, str) else None, **windows}
 
     def _tool(self, p: dict, path: str) -> None:
         kind = p.get("type")
@@ -212,7 +212,7 @@ class Rollouts:
             "files_over_limit": self.files_over_limit,
             "max_repeated_tool_call": self.repeats.max,
             "audit": self.audit(),
-            "rate_limit": self.rate_limit,
+            "usage_windows": self.usage_windows,
             "cli_versions": sorted(self.cli_versions),
         }
 

@@ -1,12 +1,12 @@
 """The report's numbers (DESIGN §9, §10), as plain data: rendering is bench/report/html.py.
 
-Scores use scored trials only. A trial that ended `quota`, `rate_limited`, `audit_failed`,
-`watchdog_error`, `harness_error`, `setup_error` or `collect_error` is left out (§5.2, §6): it is
+Scores use scored trials only. A trial that ended `quota_stop`, `window_full`, `audit_failed`,
+`watchdog_error`, `harness_error`, `setup_error` or `collect_error` is unscored (§5.2, §6): it is
 counted per arm by exit reason, with quota stops on their own, and its spend counts. The ones the
 arm's agent caused or may have caused (`TrialRow.agent_caused`) are counted apart, with the arm's
-primary success if they had failed, and flag the arm in the headline. A watchdog kill
-(`timeout`, `budget`, `window_budget`, `stall`, `disk`, `output_limit`) is scored: it cannot
-resolve (§7), and its feature and partial scores keep what the tests accepted.
+score if they had failed, and put a reliability warning on the arm in the headline. A kill
+(`timeout`, `dollar_limit`, `window_budget`, `stall`, `disk`, `output_limit`) is scored: it cannot
+resolve (§7), and its features accepted and tests passed keep what the tests accepted.
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ from bench.report import stats
 from bench.report.records import LINT_TOOLS, TrialRow
 from bench.report.timeline import Timeline
 
-# The built-in baselines (§2), in the order the report prefers one as the default baseline.
-BASELINES = ("solo-claude", "solo-codex")
+# The built-in arms (§2), in the order the report prefers one as the default baseline.
+BUILT_IN_ARMS = ("solo-claude", "solo-codex")
 
 
 @dataclass(frozen=True)
@@ -103,12 +103,12 @@ def arm_summary(
     scored = [t for t in trials if t.scored]
     per_task: dict[str, list[float]] = defaultdict(list)
     for t in scored:
-        per_task[t.task].append(t.success)
-    # Primary success weighs each task the same (§10), with a two-stage bootstrap interval.
-    success = stats.task_mean(per_task, opts.draws, opts.seed - 1 - index)
+        per_task[t.task].append(t.score)
+    # The score weighs each task the same (§10), with a two-stage bootstrap interval.
+    score = stats.task_mean(per_task, opts.draws, opts.seed - 1 - index)
     resolved = sum(t.resolved for t in scored)
     feat = [t for t in scored if t.feature_graded]
-    feat_scores = [t.feature_score or 0.0 for t in feat]
+    feat_shares = [t.features_accepted or 0.0 for t in feat]
     costs = [t.usd for t in scored if t.usd is not None]
     walls = [t.wall_s for t in scored if t.wall_s is not None]
     agent = [t.agent_s for t in scored if t.agent_s is not None]
@@ -137,14 +137,14 @@ def arm_summary(
         "scored": len(scored),
         "tasks": len({t.task for t in scored}),
         "resolved": resolved,
-        "resolve_rate": resolved / len(scored) if scored else None,
-        "resolve_ci": stats.wilson(resolved, len(scored)),
-        "success": success[0] if success else None,
-        "success_ci": (success[1], success[2]) if success and success[1] is not None else None,
+        "resolved_share": resolved / len(scored) if scored else None,
+        "resolved_ci": stats.wilson(resolved, len(scored)),
+        "score": score[0] if score else None,
+        "score_ci": (score[1], score[2]) if score and score[1] is not None else None,
         "feature_trials": len(feat),
-        "feature_score": stats.mean(feat_scores),
-        "feature_range": (min(feat_scores), max(feat_scores)) if feat_scores else None,
-        "partial": stats.mean([t.partial for t in scored if t.partial is not None]),
+        "features_accepted": stats.mean(feat_shares),
+        "features_accepted_range": (min(feat_shares), max(feat_shares)) if feat_shares else None,
+        "tests_passed": stats.mean([t.tests_passed for t in scored if t.tests_passed is not None]),
         "pass_k": pass_k(scored, k),
         "cost_mean": stats.mean(costs),
         "cost_median": stats.median(costs),
@@ -168,15 +168,15 @@ def arm_summary(
         "exits": dict(exits),
         "unscored": dict(unscored),
         # A window-mode quota stop after the start counts as agent-caused, not here.
-        "quota_stops": sum(t.exit_reason == "quota" and not t.agent_caused for t in trials),
+        "quota_stops": sum(t.exit_reason == "quota_stop" and not t.agent_caused for t in trials),
         "agent_caused": len(caused),
         "other_unscored": sum(
-            not t.scored and not t.agent_caused and t.exit_reason != "quota" for t in trials
+            not t.scored and not t.agent_caused and t.exit_reason != "quota_stop" for t in trials
         ),
-        # Primary success if those trials had failed: a bound, not a score.
-        "success_if_failed": if_failed,
-        # If every unscored trial had counted as a failure: a bound, not a score.
-        "resolve_rate_all": resolved / len(trials) if trials else None,
+        # The score if those trials had failed: a bound, not a score.
+        "score_if_failed": if_failed,
+        # The resolved share if every unscored trial had counted as a failure: a bound.
+        "resolved_share_all": resolved / len(trials) if trials else None,
         "lint": lint_summary(scored, bars),
     }
 
@@ -187,29 +187,29 @@ def grid(trials: list[TrialRow], tasks: list[str], arms: list[str]) -> dict:
         for arm in arms:
             mine = [t for t in trials if t.task == task and t.arm == arm]
             scored = [t for t in mine if t.scored]
-            feat = [t.feature_score or 0.0 for t in scored if t.feature_graded]
+            feat = [t.features_accepted or 0.0 for t in scored if t.feature_graded]
             cells[(task, arm)] = {
                 "trials": len(mine),
                 "scored": len(scored),
                 "resolved": sum(t.resolved for t in scored),
                 "unscored": len(mine) - len(scored),
-                "success": stats.mean([t.success for t in scored]),
-                "feature_score": stats.mean(feat),
+                "score": stats.mean([t.score for t in scored]),
+                "features_accepted": stats.mean(feat),
             }
     return cells
 
 
 def pareto(arms: list[dict]) -> set[str]:
-    """Arms no other arm beats: at least as successful for no more cost, better on one. An arm
-    with no success at all is never on the frontier, however cheap."""
-    pts = [(a["arm"], a["cost_mean"], a["success"]) for a in arms]
-    pts = [(n, c, s) for n, c, s in pts if c is not None and s is not None]
+    """Arms no other arm beats: at least as high a score for no more cost, better on one. An arm
+    with a score of 0 is never on the frontier, however cheap."""
+    rows = [(a["arm"], a["cost_mean"], a["score"]) for a in arms]
+    rows = [(n, c, s) for n, c, s in rows if c is not None and s is not None]
     front = set()
-    for name, c, s in pts:
+    for name, c, s in rows:
         if s <= 0:
             continue
         if not any(
-            (c2 <= c and s2 >= s) and (c2 < c or s2 > s) for n2, c2, s2 in pts if n2 != name
+            (c2 <= c and s2 >= s) and (c2 < c or s2 > s) for n2, c2, s2 in rows if n2 != name
         ):
             front.add(name)
     return front
@@ -217,8 +217,8 @@ def pareto(arms: list[dict]) -> set[str]:
 
 METRICS = (
     # key, label, how to read a trial, comparison
-    ("success", "primary success", lambda t: t.success, "difference"),
-    ("resolved", "resolve rate", lambda t: 1.0 if t.resolved else 0.0, "difference"),
+    ("score", "score", lambda t: t.score, "difference"),
+    ("resolved", "resolved share", lambda t: 1.0 if t.resolved else 0.0, "difference"),
     ("usd", "cost per trial", lambda t: t.usd, "ratio"),
     ("wall", "wall time", lambda t: t.wall_s, "ratio"),
     ("claude_usd", "Claude cost", lambda t: t.usd_vendor.get("anthropic", 0.0), "ratio"),
@@ -229,14 +229,14 @@ def pick_baseline(
     arms: list[dict], requested: str | None, front: set[str] | None = None
 ) -> tuple[str | None, str]:
     """(the arm the others are compared with, why it was picked): --baseline, else a built-in
-    baseline that ran, else the cheapest arm on the frontier (one with some success)."""
+    arm that ran, else the cheapest arm on the frontier (one with a score above 0)."""
     names = [a["arm"] for a in arms]
     if requested is not None and requested in names:
         return requested, "chosen with --baseline"
     scored = {a["arm"] for a in arms if a["scored"]}
-    for b in BASELINES:
-        if b in scored:  # a baseline with only unscored trials compares with nothing
-            return b, "a built-in baseline (§2); pick another with --baseline"
+    for b in BUILT_IN_ARMS:
+        if b in scored:  # a built-in arm with only unscored trials compares with nothing
+            return b, "a built-in arm (§2); pick another with --baseline"
     for pool, why in (
         ([a for a in arms if a["arm"] in (front or set())], "the cheapest arm on the frontier"),
         (arms, "the cheapest arm"),

@@ -1,4 +1,4 @@
-"""Exceed the output budget even when only stderr is noisy."""
+"""Exceed the output limit even when only stderr is noisy."""
 
 import os
 

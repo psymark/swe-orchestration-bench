@@ -165,7 +165,7 @@ def usage_record(
             "malformed_lines": x_sum["malformed_lines"],
             "max_repeated_tool_call": x_sum["max_repeated_tool_call"],
             "audit": x_sum["audit"],
-            "rate_limit": x_sum["rate_limit"],
+            "usage_windows": x_sum["usage_windows"],
             "cli_versions": x_sum["cli_versions"],
         },
     }
@@ -265,14 +265,20 @@ def reap_stale_trials(root: Path) -> None:
 
 class Trial:
     def __init__(
-        self, arm: Arm, task: Task, *, run_id: str, rep: int = 1, opts: TrialOptions | None = None
+        self,
+        arm: Arm,
+        task: Task,
+        *,
+        run_id: str,
+        repetition: int = 1,
+        opts: TrialOptions | None = None,
     ):
-        self.arm, self.task, self.run_id, self.rep = arm, task, run_id, rep
+        self.arm, self.task, self.run_id, self.repetition = arm, task, run_id, repetition
         self.opts = opts or TrialOptions()
         self.id = secrets.token_hex(4)
         self.label = {"bench.trial": self.id, "bench.run": run_id}
         self.raw = TRIALS_DIR / self.id
-        self.results = RESULTS_DIR / run_id / f"{task.id}--{arm.id}--r{rep}--{self.id}"
+        self.results = RESULTS_DIR / run_id / f"{task.id}--{arm.id}--r{repetition}--{self.id}"
         self.net = f"bench-egress-{self.id}"
         self.vol = f"bench-{self.id}-work"
         self.gvol = f"bench-{self.id}-grade"
@@ -335,7 +341,7 @@ class Trial:
                 "schema": 1,
                 "run_id": self.run_id,
                 "trial_id": self.id,
-                "rep": self.rep,
+                "repetition": self.repetition,
                 "task": self.task.ref,
                 "tier": self.task.tier,
                 "arm": self.arm.id,
@@ -401,7 +407,7 @@ class Trial:
                 except Exception as e:
                     rec["exit_reason"] = "collect_error"
                     rec["error"] = str(e)
-                    # Unscored either way; the report flags the arm when its agent caused it.
+                    # Unscored either way; the report warns on the arm when its agent caused it.
                     rec["collect_cause"] = "agent" if isinstance(e, CollectRefused) else "harness"
                 rec["usage"] = usage_record(
                     collected,
@@ -433,11 +439,11 @@ class Trial:
                         g["overclaim"] = rec.get("claim") == "complete" and not g["resolved"]
                         if rec["exit_reason"] in (
                             *watchdog.KILL_REASONS,
-                            *watchdog.UNSCORED_KILLS,
+                            *watchdog.QUOTA_STOPS,
                         ):
                             # Keep diagnostic results, but a watchdog kill cannot win a trial.
                             g["resolved"] = False
-                        if rec["exit_reason"] in watchdog.UNSCORED_KILLS:
+                        if rec["exit_reason"] in watchdog.QUOTA_STOPS:
                             # A quota stop is unscored (§5.2): no overclaim value either.
                             g["overclaim"] = None
                         if self.task.language == "python":
@@ -462,8 +468,8 @@ class Trial:
         return rec
 
     def grade_only(self, patch: bytes) -> dict:
-        """Grade and lint a given patch with no agent: the oracle, null and flake checks of
-        `bench validate-task` (DESIGN §3.6). Tamper flags are not computed."""
+        """Grade and lint a given patch with no agent, for validation (`bench task validate`,
+        DESIGN §3.6). Tamper flags are not computed."""
         TRIALS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.raw.mkdir(mode=0o700)
         try:
@@ -633,8 +639,8 @@ class Trial:
                 res, out, _ = self._run("agent", name, argv, limits.wall_s, tick=dog.tick)
             finally:
                 env_file.unlink(missing_ok=True)
-                if dog.quota is not None:
-                    dog.quota.close()
+                if dog.usage_windows is not None:
+                    dog.usage_windows.close()
             dog.poll()
         finally:
             monitor.stop()
@@ -650,7 +656,7 @@ class Trial:
             reason = "crash"
         with out.open("rb") as stream:
             summary = summarize(self.arm, stream)
-        if reason in (*watchdog.KILL_REASONS, *watchdog.UNSCORED_KILLS, "watchdog_error"):
+        if reason in (*watchdog.KILL_REASONS, *watchdog.QUOTA_STOPS, "watchdog_error"):
             summary["tokens_complete"] = False
         if not summary["audit"]["ok"]:
             reason = "audit_failed"
@@ -766,7 +772,7 @@ class Trial:
             raise BenchError(f"grading container failed ({res}): {_tail(err)}")
         with (collected / "patch.diff").open(errors="replace") as patch:
             flags = grade.tamper_flags(self.task, self.files, patch)
-        scored = grade.score(self.task, result)
+        scored = grade.grade_result(self.task, result)
         scored["grader_seconds"] = result.get("seconds")
         return {
             "grade": scored,

@@ -298,12 +298,12 @@ class WatchdogTests(unittest.TestCase):
         lim = watchdog.Limits(wall_s=600, usd=1.0, stall_s=60, **limits)
         return watchdog.Watchdog(lim, mon, pricing.current()), mon
 
-    def test_budget(self):
+    def test_dollar_limit(self):
         dog, mon = self.dog()
         mon.queue.append(_report(1, {HAIKU: {"base": {"output": 1_000_000}}}))
         self.assertIsNone(dog.tick(0))  # $0.50
         mon.queue.append(_report(2, {HAIKU: {"base": {"output": 3_000_000}}}))
-        self.assertEqual(dog.tick(0), "budget")
+        self.assertEqual(dog.tick(0), "dollar_limit")
 
     def test_disk_limits(self):
         for kwargs, report in (
@@ -396,19 +396,21 @@ class WatchdogTests(unittest.TestCase):
                 f.write(high[20:].replace(b"0.95", b"0.89") + huge + quoted + bad)
                 self.assertIsNone(dog.tick(0))
                 self.assertIsNone(dog.tick(0))
-                self.assertEqual(dog.quota.readings, 2)
-                self.assertEqual(dog.quota.last, {"five_hour": 0.89, "seven_day": 0.2})
+                self.assertEqual(dog.usage_windows.readings, 2)
+                self.assertEqual(dog.usage_windows.last, {"five_hour": 0.89, "seven_day": 0.2})
                 f.write(rate(0.4, seven_day=0.9))
-                self.assertEqual(dog.tick(0), "quota")
+                self.assertEqual(dog.tick(0), "quota_stop")
             self.assertIn("seven_day usage window at 90%", dog.detail)
-            self.assertEqual(dog.summary()["quota"]["peak"], {"five_hour": 0.89, "seven_day": 0.9})
-            dog.quota.close()
+            self.assertEqual(
+                dog.summary()["usage_windows"]["peak"], {"five_hour": 0.89, "seven_day": 0.9}
+            )
+            dog.usage_windows.close()
 
             off, mon = self.dog(quota_stop=None)
             off.watch_stream(out)
             mon.queue.append(_report(1))
             self.assertIsNone(off.tick(0))
-            off.quota.close()
+            off.usage_windows.close()
 
     def window_dog(self, out: Path, **limits) -> watchdog.Watchdog:
         lim = {"window_budget": 0.7, "window_fresh": 0.1} | limits
@@ -429,11 +431,11 @@ class WatchdogTests(unittest.TestCase):
                 f.write(_usage_reading(0.75))
                 self.assertEqual(dog.tick(0), "window_budget")
             self.assertIn("used 70% of the five-hour usage window", dog.detail)
-            q = dog.summary()["quota"]
+            q = dog.summary()["usage_windows"]
             self.assertEqual(q["first"]["five_hour"], 0.05)
             self.assertEqual(q["moved"]["five_hour"], 0.7)
             self.assertEqual(dog.summary()["limits"]["window_budget"], 0.7)
-            dog.quota.close()
+            dog.usage_windows.close()
 
     def test_window_mode_stops_a_trial_without_a_fresh_window_unscored(self):
         with tempfile.TemporaryDirectory() as td:
@@ -441,16 +443,16 @@ class WatchdogTests(unittest.TestCase):
             dog = self.window_dog(out)
             with out.open("wb", buffering=0) as f:
                 f.write(_usage_reading(0.11))
-                self.assertEqual(dog.tick(0), "quota")
+                self.assertEqual(dog.tick(0), "quota_stop")
             self.assertIn("was 11% used when the trial started", dog.detail)
-            self.assertIn("quota", watchdog.UNSCORED_KILLS)
-            dog.quota.close()
+            self.assertIn("quota_stop", watchdog.QUOTA_STOPS)
+            dog.usage_windows.close()
             # A later, lower reading can't make the start look fresh.
             dog = self.window_dog(out)
             with out.open("ab", buffering=0) as f:
                 f.write(_usage_reading(0.02))
-                self.assertEqual(dog.tick(0), "quota")
-            dog.quota.close()
+                self.assertEqual(dog.tick(0), "quota_stop")
+            dog.usage_windows.close()
 
     def test_window_mode_counts_across_a_reset_and_never_lowers_the_movement(self):
         with tempfile.TemporaryDirectory() as td:
@@ -462,15 +464,15 @@ class WatchdogTests(unittest.TestCase):
                 # The window resets: its new reading is all movement since the reset.
                 f.write(_usage_reading(0.1, resets_at=1797038400))
                 self.assertIsNone(dog.tick(0))
-                self.assertAlmostEqual(dog.quota.moved["five_hour"], 0.65)
+                self.assertAlmostEqual(dog.usage_windows.moved["five_hour"], 0.65)
                 # A lower reading in the same window, as a forged one would be, subtracts
                 # nothing.
                 f.write(_usage_reading(0.02, resets_at=1797038400))
                 self.assertIsNone(dog.tick(0))
-                self.assertAlmostEqual(dog.quota.moved["five_hour"], 0.65)
+                self.assertAlmostEqual(dog.usage_windows.moved["five_hour"], 0.65)
                 f.write(_usage_reading(0.07, resets_at=1797038400))
                 self.assertEqual(dog.tick(0), "window_budget")
-            dog.quota.close()
+            dog.usage_windows.close()
 
     def test_window_budget_comes_before_the_quota_stop(self):
         with tempfile.TemporaryDirectory() as td:
@@ -479,17 +481,17 @@ class WatchdogTests(unittest.TestCase):
             with out.open("wb", buffering=0) as f:
                 f.write(_usage_reading(0.05) + _usage_reading(0.95))
                 self.assertEqual(dog.tick(0), "window_budget")
-            dog.quota.close()
+            dog.usage_windows.close()
             # Without the window mode the same readings are a quota stop, and with the quota
             # stop off the window mode still works.
             dog, mon = self.dog(quota_stop=0.9)
             dog.watch_stream(out)
             mon.queue.append(_report(1))
-            self.assertEqual(dog.tick(0), "quota")
-            dog.quota.close()
+            self.assertEqual(dog.tick(0), "quota_stop")
+            dog.usage_windows.close()
             dog = self.window_dog(out, quota_stop=None)
             self.assertEqual(dog.tick(0), "window_budget")
-            dog.quota.close()
+            dog.usage_windows.close()
 
     def test_window_mode_waits_for_a_five_hour_reading(self):
         with tempfile.TemporaryDirectory() as td:
@@ -502,8 +504,8 @@ class WatchdogTests(unittest.TestCase):
                 self.assertIsNone(dog.tick(0))
                 f.write(_usage_reading(0.05))
                 self.assertIsNone(dog.tick(0))
-            self.assertEqual(dog.quota.first, {"seven_day": 0.5, "five_hour": 0.05})
-            dog.quota.close()
+            self.assertEqual(dog.usage_windows.first, {"seven_day": 0.5, "five_hour": 0.05})
+            dog.usage_windows.close()
 
     def test_window_mode_needs_room_in_the_seven_day_window_at_the_start(self):
         with tempfile.TemporaryDirectory() as td:
@@ -511,17 +513,17 @@ class WatchdogTests(unittest.TestCase):
             dog = self.window_dog(out)
             with out.open("wb", buffering=0) as f:
                 f.write(_usage_reading(0.05, seven_day=0.81))
-                self.assertEqual(dog.tick(0), "quota")
+                self.assertEqual(dog.tick(0), "quota_stop")
             self.assertIn("seven-day usage window was 81% used when the trial started", dog.detail)
             self.assertEqual(dog.summary()["quota_stop"], "start")
             self.assertEqual(dog.summary()["limits"]["seven_day_start_max"], 0.8)
-            dog.quota.close()
+            dog.usage_windows.close()
             # At 80% it starts, and the five-hour start is still checked.
             dog = self.window_dog(out)
             with out.open("wb", buffering=0) as f:
                 f.write(_usage_reading(0.05, seven_day=0.8))
                 self.assertIsNone(dog.tick(0))
-            dog.quota.close()
+            dog.usage_windows.close()
 
     def test_window_mode_marks_a_quota_stop_after_the_start(self):
         # A forged seven-day reading mid-trial (the agent can write to the CLI's stdout) is a
@@ -533,9 +535,9 @@ class WatchdogTests(unittest.TestCase):
                 f.write(_usage_reading(0.05) + _usage_reading(0.2))
                 self.assertIsNone(dog.tick(0))
                 f.write(_usage_reading(0.21, seven_day=0.95))
-                self.assertEqual(dog.tick(0), "quota")
+                self.assertEqual(dog.tick(0), "quota_stop")
             self.assertEqual(dog.summary()["quota_stop"], "during")
-            dog.quota.close()
+            dog.usage_windows.close()
 
     def test_window_mode_stops_a_trial_without_a_five_hour_reading(self):
         with tempfile.TemporaryDirectory() as td:
@@ -548,20 +550,22 @@ class WatchdogTests(unittest.TestCase):
             mon.queue.append(_report(2, {HAIKU: {"base": {"output": 1_000_000}}}))
             self.assertEqual(dog.tick(0), "watchdog_error")  # $0.50 and no reading
             self.assertIn("no five-hour usage reading after $0.50", dog.detail)
-            dog.quota.close()
+            dog.usage_windows.close()
             # With a five-hour reading the same spend goes on.
             dog, mon = self.dog(window_budget=0.7, window_reading_usd=0.4)
             dog.watch_stream(out)
             out.write_bytes(_usage_reading(0.05))
             mon.queue.append(_report(1, {HAIKU: {"base": {"output": 1_000_000}}}))
             self.assertIsNone(dog.tick(0))
-            dog.quota.close()
+            dog.usage_windows.close()
 
     def test_run_refuses_a_window_mode_it_cannot_keep(self):
-        args = argparse.Namespace(reps=1, quota_stop=90, window_budget=70, window_fresh=10)
+        args = argparse.Namespace(repetitions=1, quota_stop=90, window_budget=70, window_fresh=10)
         self.assertIsNone(cli.window_mode_problem("claude-code", args))
         self.assertIn("reports none", cli.window_mode_problem("codex", args))
-        self.assertIn("--reps 1", cli.window_mode_problem("claude-code", copy(args, reps=3)))
+        self.assertIn(
+            "--repetitions 1", cli.window_mode_problem("claude-code", copy(args, repetitions=3))
+        )
         self.assertIn(
             "meets the 90% quota stop first",
             cli.window_mode_problem("claude-code", copy(args, window_budget=80)),
@@ -683,19 +687,26 @@ class ArmAndTaskFieldTests(unittest.TestCase):
             with self.subTest(text=text[:60]), self.assertRaises(FormatError):
                 self.arm(text)
 
-    def test_task_budgets(self):
+    def test_task_limits(self):
         root = self.td / "suite" / "hello"
         shutil.copytree(REPO_ROOT / "tasks" / "starter" / "hello", root)
         y = root / "task.yaml"
         base = y.read_text()
         y.write_text(
             base.replace(
-                "budgets: { wall_minutes: 15 }",
-                "budgets: { wall_minutes: 15, usd_equiv: 2.5, stall_minutes: 5, disk_gb: 1 }",
+                "limits: { wall_minutes: 15 }",
+                "limits: { wall_minutes: 15, usd_equiv: 2.5, stall_minutes: 5, disk_gb: 1 }",
             )
         )
         lim = watchdog.Limits.for_task(load_task(root))
         self.assertEqual((lim.usd, lim.stall_s, lim.disk_bytes), (2.5, 300, 1 << 30))
+        # Task files from before the glossary call the limits `budgets`; they still load.
+        y.write_text(base.replace("limits: { wall_minutes: 15 }", "budgets: { wall_minutes: 9 }"))
+        self.assertEqual(load_task(root).wall_minutes, 9)
+        both = base.replace("limits:", "budgets: { wall_minutes: 9 }\nlimits:")
+        y.write_text(both)
+        with self.assertRaises(FormatError):
+            load_task(root)
         for bad in ("usd_equiv: 0", "stall_minutes: 0", "disk_gb: 5000", "usd_equiv: -1"):
             y.write_text(base.replace("wall_minutes: 15 }", f"wall_minutes: 15, {bad} }}"))
             with self.subTest(bad=bad), self.assertRaises(FormatError):
