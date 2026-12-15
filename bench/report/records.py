@@ -204,6 +204,8 @@ class TrialRow:
     error: str = ""
     kill_detail: str = ""
     collect_cause: str = ""  # "agent" or "harness" for a collect_error; "" before it was recorded
+    window_mode: bool = False  # run with a window budget (§5.2)
+    quota_stop: str = ""  # for a quota stop: "start" or "during"; "" before it was recorded
 
     @property
     def key(self) -> tuple[str, str]:
@@ -216,10 +218,14 @@ class TrialRow:
     @property
     def agent_caused(self) -> bool:
         """Unscored by the agent's doing, or perhaps: collection failed on what it left (a
-        collect_error the harness didn't own, so also one from before causes were recorded), or
-        the monitor, which reads the agent's files, stopped reporting (DESIGN §6, §9)."""
+        collect_error the harness didn't own, so also one from before causes were recorded), the
+        watchdog couldn't watch it (the monitor, which reads the agent's files, stopped reporting,
+        or the window mode got no five-hour reading), or a window-mode trial got a quota stop
+        after its start, which a forged usage reading can cause (DESIGN §5.2, §6, §9)."""
         if self.exit_reason == "collect_error":
             return self.collect_cause != "harness"
+        if self.exit_reason == "quota_stop":
+            return self.window_mode and self.quota_stop != "start"
         return self.exit_reason == "watchdog_error"
 
     @property
@@ -360,6 +366,9 @@ def parse_record(rec: dict, trial_dir: Path, rel: str) -> TrialRow:
         row.overclaim = oc if isinstance(oc, bool) and row.scored else None
     cause = rec.get("collect_cause")
     row.collect_cause = cause if cause in ("agent", "harness") else ""
+    row.window_mode = dig(rec, "watchdog", "limits", "window_budget") is not None
+    stop = dig(rec, "watchdog", "quota_stop")
+    row.quota_stop = stop if stop in ("start", "during") else ""
     claim = rec.get("claim")
     row.claim = claim if claim in ("complete", "incomplete", "missing") else "missing"
     usage = rec.get("usage") if isinstance(rec.get("usage"), dict) else {}

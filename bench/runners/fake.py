@@ -1,4 +1,4 @@
-"""The scripted fake runner (DESIGN §13 M1): tests the harness without model calls or quota."""
+"""The scripted fake runner (DESIGN §13 M1): tests the harness without model calls."""
 
 from __future__ import annotations
 

@@ -5,8 +5,8 @@ Scores use scored trials only. A trial that ended `quota_stop`, `window_full`, `
 counted per arm by exit reason, with quota stops on their own, and its spend counts. The ones the
 arm's agent caused or may have caused (`TrialRow.agent_caused`) are counted apart, with the arm's
 score if they had failed, and put a reliability warning on the arm in the headline. A kill
-(`timeout`, `dollar_limit`, `stall`, `disk`, `output_limit`) is scored: it cannot resolve (§7), and
-its features accepted and tests passed keep what the tests accepted.
+(`timeout`, `dollar_limit`, `window_budget`, `stall`, `disk`, `output_limit`) is scored: it cannot
+resolve (§7), and its features accepted and tests passed keep what the tests accepted.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from bench.report.records import LINT_TOOLS, TrialRow
 from bench.report.timeline import Timeline
 
 # The built-in arms (§2), in the order the report prefers one as the default baseline.
-BUILT_IN_ARMS = ("solo-claude", "claude-autonomous", "solo-codex")
+BUILT_IN_ARMS = ("solo-claude", "solo-codex")
 
 
 @dataclass(frozen=True)
@@ -167,8 +167,12 @@ def arm_summary(
         "tampered": sum(bool(t.tamper_flags) for t in scored),
         "exits": dict(exits),
         "unscored": dict(unscored),
-        "quota_stops": unscored.get("quota_stop", 0),
+        # A window-mode quota stop after the start counts as agent-caused, not here.
+        "quota_stops": sum(t.exit_reason == "quota_stop" and not t.agent_caused for t in trials),
         "agent_caused": len(caused),
+        "other_unscored": sum(
+            not t.scored and not t.agent_caused and t.exit_reason != "quota_stop" for t in trials
+        ),
         # The score if those trials had failed: a bound, not a score.
         "score_if_failed": if_failed,
         # The resolved share if every unscored trial had counted as a failure: a bound.

@@ -12,7 +12,10 @@ deleting its transcripts, but not lower a count already reported: the final acco
 the largest value seen from the monitor, the collected files and the CLI's own stream.
 
 The quota stop (DESIGN §5.2) reads the agent's stdout as it is written: the Claude CLI's
-`rate_limit_event` readings of the subscription's usage windows.
+`rate_limit_event` readings of the subscription's usage windows. The window mode (§5.2) reads
+the same readings: a trial must start on a fresh five-hour window with room left in the
+seven-day window, and it is killed (exit reason `window_budget`) and scored once it has used its
+window budget of the five-hour window.
 """
 
 from __future__ import annotations
@@ -32,13 +35,20 @@ from bench.usage import _jsonl
 GIB = 1 << 30
 # Dollar limits, provisional until calibration sets each task's at about 3x the median (§7).
 DEFAULT_USD = {"S": 5.0, "M": 15.0, "L": 30.0, "XL": 60.0}
-KILL_REASONS = ("timeout", "output_limit", "dollar_limit", "stall", "disk")
+KILL_REASONS = ("timeout", "output_limit", "dollar_limit", "window_budget", "stall", "disk")
 # The quota stop keeps a reserve in the user's usage windows. Like a vendor's limit, it is not the
 # arm's failure, so the trial is unscored (§5.2). Its usage still counts as spend.
 QUOTA_STOPS = ("quota_stop",)
 # Exit reasons as older trial records spell them, before the glossary.
 OLD_EXIT_REASONS = {"budget": "dollar_limit", "quota": "quota_stop"}
 QUOTA_STOP = 0.9  # stop when a usage window reaches this fraction (`bench run --quota-stop`)
+WINDOW = "five_hour"  # the usage window the window budget applies to
+WEEK = "seven_day"  # the usage window the window mode only checks for room at the start
+WINDOW_FRESH = 0.1  # in the window mode, the largest window share of WINDOW at the first reading
+SEVEN_DAY_START_MAX = 0.8  # in the window mode, the largest window share of WEEK at the start
+# In the window mode, the API-equivalent dollars a trial may use before its first WINDOW reading.
+# The CLI reports a reading about every 1% of the window (71 over $12.55 in the M3 calibration).
+WINDOW_READING_USD = 1.0
 READ_CHUNK = 4 << 20
 
 
@@ -57,6 +67,13 @@ class Limits:
     scan_interval_s: float = 10.0
     silence_s: float = 90.0  # no monitor report for this long stops the trial, unscored
     quota_stop: float | None = QUOTA_STOP  # None: no quota stop
+    # The window mode (§5.2): the window budget, the share of the five-hour window a trial may
+    # use before it is killed (exit reason `window_budget`); the most the five-hour and seven-day
+    # windows may be used when the trial starts; and how much it may spend without a reading.
+    window_budget: float | None = None  # None: the window mode is off
+    window_fresh: float = WINDOW_FRESH
+    seven_day_start_max: float = SEVEN_DAY_START_MAX
+    window_reading_usd: float = WINDOW_READING_USD
 
     @classmethod
     def for_task(cls, task: Task) -> Limits:
@@ -79,8 +96,14 @@ class UsageWindowStream:
         self.buf = b""
         self.skipping = False
         self.readings = 0
+        self.first: dict[str, float] = {}  # each window's first reading
         self.last: dict[str, float | None] = {}
         self.peak: dict[str, float] = {}
+        # The window share each window gained during the trial: the sum of its rises from one
+        # reading to the next, and its whole reading after a reset. A forged reading can only add
+        # to it.
+        self.moved: dict[str, float] = {}
+        self._prev: dict[str, tuple[float, object]] = {}
 
     def poll(self) -> None:
         if self.f is None:
@@ -107,9 +130,23 @@ class UsageWindowStream:
             return
         self.readings += 1
         self.last = dict(reading["utilization"])
+        resets = reading.get("resets_at") or {}
         for window, used in self.last.items():
-            if used is not None:
-                self.peak[window] = max(self.peak.get(window, 0.0), used)
+            if used is None:
+                continue
+            self.first.setdefault(window, used)
+            self.peak[window] = max(self.peak.get(window, 0.0), used)
+            reset = resets.get(window)
+            if window in self._prev:
+                before, before_reset = self._prev[window]
+                new_window = (
+                    reset is not None and before_reset is not None and reset != before_reset
+                )
+                rise = used if new_window else max(0.0, used - before)
+                self.moved[window] = self.moved.get(window, 0.0) + rise
+            else:
+                self.moved.setdefault(window, 0.0)
+            self._prev[window] = (used, reset)
 
     def over(self, limit: float) -> str | None:
         for window, used in sorted(self.peak.items()):
@@ -117,12 +154,47 @@ class UsageWindowStream:
                 return f"{window} usage window at {used:.0%}, the stop is {limit:.0%}"
         return None
 
+    def window(self, lim: Limits) -> tuple[str, str] | None:
+        """The window mode's exit reason and detail (DESIGN §5.2): `quota_stop`, unscored, when
+        the trial didn't start on a fresh five-hour window or with room in the seven-day window;
+        `window_budget`, a scored kill, when it has used its window budget. None until then."""
+        week = self.first.get(WEEK)
+        if week is not None and week > lim.seven_day_start_max + 1e-9:
+            return (
+                "quota_stop",
+                f"the seven-day usage window was {week:.0%} used when the trial started; "
+                f"the window mode needs a window share of at most {lim.seven_day_start_max:.0%}",
+            )
+        start = self.first.get(WINDOW)
+        if start is None:
+            return None
+        if start > lim.window_fresh + 1e-9:
+            return (
+                "quota_stop",
+                f"the five-hour usage window was {start:.0%} used when the trial started; "
+                f"the window mode needs a window share of at most {lim.window_fresh:.0%}",
+            )
+        moved = self.moved.get(WINDOW, 0.0)
+        if lim.window_budget is not None and moved >= lim.window_budget - 1e-9:
+            return (
+                "window_budget",
+                f"used {moved:.0%} of the five-hour usage window, "
+                f"its window budget is {lim.window_budget:.0%}",
+            )
+        return None
+
     def close(self) -> None:
         if self.f is not None:
             self.f.close()
 
     def summary(self) -> dict:
-        return {"readings": self.readings, "last": self.last, "peak": self.peak}
+        return {
+            "readings": self.readings,
+            "first": self.first,
+            "last": self.last,
+            "peak": self.peak,
+            "moved": {k: round(v, 4) for k, v in self.moved.items()},
+        }
 
 
 class Watchdog:
@@ -145,6 +217,8 @@ class Watchdog:
         self.last_scan_seq = 0
         self.peak = {"work_bytes": 0, "entries": 0, "usd": 0.0}
         self.reason: str | None = None
+        # For a quota stop: "start" when the window mode's start checks made it, else "during".
+        self.quota_stop: str | None = None
         self.detail = ""
         self.usage_windows: UsageWindowStream | None = None
 
@@ -217,10 +291,31 @@ class Watchdog:
             self.output_bytes, self.output_t = output_bytes, now
         if not self.monitor.alive() or now - self.last_report_t > lim.silence_s:
             return self._stop("watchdog_error", "the monitor stopped reporting")
-        if self.usage_windows is not None and lim.quota_stop is not None:
-            self.usage_windows.poll()
-            if hit := self.usage_windows.over(lim.quota_stop):
+        window_mode = lim.window_budget is not None
+        windows = self.usage_windows
+        if windows is not None and (lim.quota_stop is not None or window_mode):
+            windows.poll()
+            # The window mode first: a trial that started fresh and used its window budget is
+            # scored.
+            if window_mode and (hit := windows.window(lim)):
+                if hit[0] == "quota_stop":
+                    self.quota_stop = "start"
+                return self._stop(*hit)
+            if lim.quota_stop is not None and (hit := windows.over(lim.quota_stop)):
+                self.quota_stop = "during"
                 return self._stop("quota_stop", hit)
+        if (
+            window_mode
+            and self.usd > lim.window_reading_usd
+            and (windows is None or WINDOW not in windows.first)
+        ):
+            # Without a five-hour reading there is no window budget. The agent can write to the
+            # CLI's stdout (§5.2), so it may have caused this.
+            return self._stop(
+                "watchdog_error",
+                f"the window mode had no five-hour usage reading after ${self.usd:.2f} of "
+                "API-equivalent dollars",
+            )
         report = self.report
         if report is None:
             return None
@@ -268,6 +363,7 @@ class Watchdog:
             "limits": asdict(self.limits),
             "kill_reason": self.reason,
             "kill_detail": self.detail,
+            "quota_stop": self.quota_stop,
             "reports": self.reports,
             "bad_reports": self.bad_reports,
             "usd_equiv": round(self.usd, 6),

@@ -1,4 +1,4 @@
-"""Scripted fake agent (DESIGN §5.0.3, §13 M1). Makes no model calls and uses no quota.
+"""Scripted fake agent (DESIGN §5.0.3, §13 M1). Makes no model calls and uses no usage window.
 
 It runs in the same container, under the same profile, as a real agent. A script is JSON:
   {"actions": [...], "final": "message"}

@@ -211,6 +211,32 @@ class SummaryTests(unittest.TestCase):
         # A quota stop has no overclaim value, even in a record written before that rule.
         self.assertEqual((a["overclaims"], a["overclaim_judged"]), (0, 2))
 
+    def test_a_window_mode_quota_stop_after_the_start_is_agent_caused(self):
+        # In the window mode a quota stop after the start shouldn't happen, and a forged usage
+        # reading can cause one (§5.2), so the agent may have caused it. One at the start, or
+        # one without the window mode, says nothing about the arm.
+        write_trial(self.root, record(repetition=1))
+        for repetition, window_budget, stop in (
+            (2, 0.7, "start"),
+            (3, 0.7, "during"),
+            (4, 0.7, None),  # a window-mode record must say when; without it, assume the worst
+            (5, None, "during"),
+        ):
+            rec = record(repetition=repetition, exit_reason="quota_stop", resolved=False)
+            rec["watchdog"] = {"limits": {"window_budget": window_budget}}
+            if stop is not None:
+                rec["watchdog"]["quota_stop"] = stop
+            write_trial(self.root, rec)
+        write_trial(self.root, record(repetition=6, exit_reason="window_budget", resolved=False))
+        rec = record(repetition=7, exit_reason="harness_error")
+        del rec["grade"]
+        write_trial(self.root, rec)
+        a = self.summary()["arms"][0]
+        caused = {t.repetition for t in self.load() if t.agent_caused}
+        self.assertEqual(caused, {3, 4})
+        self.assertEqual((a["scored"], a["killed"]), (2, 1))  # the window_budget kill is scored
+        self.assertEqual((a["quota_stops"], a["agent_caused"], a["other_unscored"]), (2, 2, 1))
+
     def test_agent_caused_unscored_trials_are_counted_with_a_bound(self):
         write_trial(self.root, record(repetition=1))
         write_trial(self.root, record(repetition=2))
@@ -590,6 +616,17 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(tl.workers, 0)
         self.assertIsNone(tl.mean_concurrency)  # no workers: no concurrency to speak of
         self.assertEqual(tl.takeovers, 1)  # a codex-delegate worktree is product code too
+
+
+class FormatTests(unittest.TestCase):
+    def test_points_keep_one_decimal_so_a_bar_can_be_read(self):
+        # The M5 decision rule reads its bars from the page (§10.1): +9.6 is under +10, and a
+        # lower bound of +0.3 is above 0 where +0.0 isn't.
+        self.assertEqual(
+            [report_html.pts(x) for x in (0.096, 0.003, 0.0, -0.022, None)],
+            ["+9.6", "+0.3", "+0.0", "-2.2", report_html.DASH],
+        )
+        self.assertEqual(report_html.pts(0.25, 0), "+25")  # axis ticks stay whole
 
 
 class MarkupTests(unittest.TestCase):

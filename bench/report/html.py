@@ -100,8 +100,10 @@ DASH = "—"
 WARNING = "⚑"
 WARNING_TIP = (
     "Unscored trials this arm's agent caused or may have caused: collection failed on what it "
-    "left (collect_error, agent), or the monitor, which reads its files, stopped reporting "
-    "(watchdog_error). Left out of every score, like other unscored trials."
+    "left (collect_error, agent), the watchdog couldn't watch it (watchdog_error: the monitor, "
+    "which reads its files, stopped reporting, or the window mode got no usage reading), or a "
+    "window-mode trial got a quota stop after its start, which a forged usage reading can cause "
+    "(quota_stop). Left out of every score, like other unscored trials."
 )
 VENDOR = {"anthropic": "Claude", "openai": "Codex"}
 KIND_LABEL = {"main": "main agent", "subagent": "Claude subagent", "codex": "Codex worker turn"}
@@ -115,8 +117,9 @@ def pct(x: float | None, digits: int = 0) -> str:
     return DASH if x is None else f"{x * 100:.{digits}f}%"
 
 
-def pts(x: float | None) -> str:
-    return DASH if x is None else f"{x * 100:+.0f}"
+def pts(x: float | None, digits: int = 1) -> str:
+    """A difference in points, to one decimal: a decision rule's bars are read from it (§10.1)."""
+    return DASH if x is None else f"{x * 100:+.{digits}f}"
 
 
 def usd(x: float | None) -> str:
@@ -509,7 +512,7 @@ def forest_svg(rows: list[dict], baseline: str) -> Safe | None:
         x = sx(v)
         els.append(h("line", {"class": "gridline", "x1": x, "x2": x, "y1": T - 6, "y2": H - 24}))
         els.append(
-            h("text", {"class": "tick", "x": x, "y": H - 8, "text-anchor": "middle"}, pts(v))
+            h("text", {"class": "tick", "x": x, "y": H - 8, "text-anchor": "middle"}, pts(v, 0))
         )
     els.append(h("line", {"class": "zero", "x1": sx(0), "x2": sx(0), "y1": T - 10, "y2": H - 24}))
     els.append(
@@ -891,7 +894,7 @@ def headline_section(s: dict) -> Safe:
             )
         if a["quota_stops"]:
             notes.append(plural(a["quota_stops"], "quota stop"))
-        other = a["trials"] - a["scored"] - a["quota_stops"] - a["agent_caused"]
+        other = a["other_unscored"]
         if other:
             notes.append(f"{other} other unscored")
         if a["killed"]:
@@ -1174,7 +1177,7 @@ def summary_tables(s: dict) -> Safe:
     reasons = s["exit_reasons"]
     rows = []
     for a in arms:
-        other = sum(v for k, v in a["unscored"].items() if k != "quota_stop") - a["agent_caused"]
+        other = a["other_unscored"]
         rows.append(
             [
                 a["arm"],
@@ -1338,14 +1341,16 @@ def grid_section(s: dict) -> Safe:
             mark = "†" if c["unscored"] else ""
             tip = (
                 f"{arm} on {task}: resolved {c['resolved']}/{c['scored']}, score "
-                f"{pct(c['score'])}" + (f", {c['unscored']} unscored left out" if mark else "")
+                f"{pct(c['score'], 1)}" + (f", {c['unscored']} unscored left out" if mark else "")
             )
             if c["scored"] == 0:
                 cells.append(h("td", {"class": "cell na", "title": tip}, f"0 scored{mark}"))
                 continue
             step = round((c["score"] or 0.0) * 12)
             main = (
-                pct(c["features_accepted"]) if task in feats else f"{c['resolved']}/{c['scored']}"
+                pct(c["features_accepted"], 1)
+                if task in feats
+                else f"{c['resolved']}/{c['scored']}"
             )
             cells.append(h("td", {"class": f"cell q{step}", "title": tip}, main + mark))
         cells.append(h("td", {"class": "cell mean"}, pct(means[task])))
