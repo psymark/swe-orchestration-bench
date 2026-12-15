@@ -75,7 +75,7 @@ bench fetch starter
 ```
 
 ```bash
-bench run --arms solo-claude,claude-autonomous,my-workflow --suite starter --reps 3
+bench run --arms solo-claude,my-workflow --suite starter --reps 3
 ```
 
 ```bash
@@ -84,8 +84,7 @@ bench report
 
 | Built-in baseline | What it tells you |
 |---|---|
-| `solo-claude` | The floor: Claude Code with no skills. |
-| `claude-autonomous` | The bar to clear: Claude told to orchestrate freely with subagents, no skill. If your skill can't beat this, it isn't adding anything. |
+| `solo-claude` | The bar to clear: Claude Code as shipped, with no skills. On a large task it already runs its own subagents, so a skill that can't beat it isn't adding anything. |
 | `solo-codex` | `codex exec` alone, the control for Codex-based workflows. |
 
 ### 5. Make it yours

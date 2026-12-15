@@ -20,7 +20,7 @@ from bench.report.records import LINT_TOOLS, TrialRow
 from bench.report.timeline import Timeline
 
 # The built-in baselines (§2), in the order the report prefers one as the default baseline.
-BASELINES = ("solo-claude", "claude-autonomous", "solo-codex")
+BASELINES = ("solo-claude", "solo-codex")
 
 
 @dataclass(frozen=True)

@@ -6,8 +6,8 @@
 
 **Questions the first version must answer (for our own workflows):**
 
-1. Does `implementation-super-team` beat a single agent on task success? On which task sizes?
-2. Does a skill earn its keep over simply telling Claude to orchestrate freely with subagents? And does a reduced super team do as well as the full one for less?
+1. Does `implementation-super-team` score higher than Claude Code as shipped? On which task sizes? As shipped, Claude Code already runs its own subagents on a large task (§13.4), so this also asks whether a skill earns its keep over Claude's own orchestration. *(Changed 2026-12-14: it asked about a single agent, §14 item 10.)*
+2. Does a reduced super team do as well as the full one for less?
 3. What does each workflow cost in Claude tokens, Codex tokens and wall-clock time?
 4. For `implementation-super-team-codex`: does handing work to Codex keep success while cutting Claude tokens? How much orchestrator effort goes into managing Codex workers (re-briefing, fix loops, taking work back)?
 
@@ -33,17 +33,16 @@ These give every user something to compare against.
 
 | Arm | What runs | Why it's there |
 |---|---|---|
-| `solo-claude` | Claude Code, no skills, plain task prompt | Floor. Every workflow must beat this to justify itself. |
-| `claude-autonomous` | Claude Code, no skills, but the prompt explicitly encourages orchestration: *"Feel free to spin up subagents for building, validation and review, and to use them to manage your context. Don't be shy about delegating."* | **The bar a skill has to clear.** If a skill can't beat "just tell Claude to orchestrate", the skill isn't adding anything. |
-| `solo-codex` | `codex exec` alone (for example `gpt-6.2-sol`, `high`) | Control for any Codex-based workflow. If Codex alone does as well for less, the orchestration layer adds nothing. |
+| `solo-claude` | Claude Code as shipped, no skills, plain task prompt | The bar every workflow must clear. As shipped, it runs its own subagents on a large task (§13.4, §14 item 10). |
+| `solo-codex` | `codex exec` alone (for example `gpt-6.2-sol`, `high`) | The baseline for any Codex-based workflow. If Codex alone does as well for less, the orchestration layer adds nothing. Not run in M5, which has no Codex arm. |
 
 ### Our first workflows under test
 
 | Arm | What runs | Status |
 |---|---|---|
 | `super-team` | Claude + `implementation-super-team` (Claude subagents) | Exists. |
-| `super-team-lite` | Claude + a reduced super team skill: lanes, verification and integration, with lighter or no specialist review and checkpointing. | **To write.** Measured against both `super-team` (is the extra ceremony worth it?) and `claude-autonomous` (is any structure worth it?). |
-| `super-team-codex` | Claude orchestrator + `implementation-super-team-codex` + `codex-delegate` (Codex workers) | Exists. |
+| `super-team-lite` | Claude + a reduced super team skill: lanes, verification and integration, with lighter or no specialist review and checkpointing. | **To write.** Measured against `super-team`: is the extra ceremony worth it? Not in M5 (user's decision, 2026-12-14): what it drops isn't settled (§14 item 3). |
+| `super-team-codex` | Claude orchestrator + `implementation-super-team-codex` + `codex-delegate` (Codex workers) | Exists. Not in M5 (user's decision, 2026-12-14). |
 
 All arms get **the same spec text** and the same non-interactive preamble. The only differences are the arm's invocation line and whatever it installs. Shared preamble, roughly:
 
@@ -282,7 +281,7 @@ A task only enters a suite after three gates:
 
 1. **Mechanical** (`bench validate-task`): the oracle passes, the untouched base fails, and the oracle passes three runs in a row.
 2. **Spec and test consistency:** a fresh model, from a different family than the task's author, reads `spec.md` and the hidden tests. It lists every assertion that can't be derived from the spec. Each item it finds either becomes a spec sentence or gets the assertion removed.
-3. **Pilot:** run `solo-claude` and `claude-autonomous` three times each.
+3. **Calibration:** run `solo-claude` three times.
    - A task that **every** pilot run solves can't separate workflows on success. It stays only as an S-tier cost and overhead control.
    - A task that **no** run solves gets its failed transcripts read first. If the agents all fail on the same spec ambiguity, the spec is wrong, not the agents.
    - The pilot also sets the task's real budgets: about 3× the median (§7).
@@ -636,12 +635,94 @@ These are parsed from transcripts, Codex rollouts and the super team's `state.ya
 
 *As built in M4* (`bench/report/`, §13.5):
 - **Per arm**, primary success is averaged per task first and its 95% interval is the same two-stage bootstrap as the paired comparisons (below): it is the headline number. Resolve rate's interval is the Wilson score interval over the arm's scored trials; it treats trials as independent, so with few tasks it is narrower than the task-level uncertainty. pass@k (Chen et al.'s unbiased estimator) and pass^k use **one k for every arm**, the median number of scored trials per task and arm, averaged over the tasks with at least k; the table says how many tasks fall short. (A per-arm k made one arm's pass@k incomparable when a single task lost trials to quota stops.)
-- **The baseline** is `--baseline <arm>`, else the first built-in baseline with scored trials (`solo-claude`, `claude-autonomous`, `solo-codex`, §2), else the cheapest arm on the Pareto frontier. On the M3 records `solo-claude`'s only trial is a quota stop, so the default falls through to `solo-claude-sonnet`. The page leads with a **headline**: one row per arm, the baseline first and the rest by primary success, with its interval, the difference from the baseline and a plain verdict ("clearly better", "no clear difference", "clearly worse", or "too few tasks to tell" below two tasks), cost per trial and its ratio to the baseline's, wall time and unscored counts; and one sentence naming the arm with the highest primary success. An arm with agent-caused unscored trials (§9) carries ⚑ by its name, in its success cell with its primary success if they had failed, and in the lead, which names every such arm.
+- **The baseline** is `--baseline <arm>`, else the first built-in arm with scored trials (`solo-claude`, then `solo-codex`, §2), else the cheapest arm on the Pareto frontier. On the M3 records `solo-claude`'s only trial is a quota stop, so the default falls through to `solo-claude-sonnet`. The page leads with a **headline**: one row per arm, the baseline first and the rest by score (the page still labels it "primary success"), with its interval, the difference from the baseline and a plain verdict ("clearly better", "no clear difference", "clearly worse", or "too few tasks to tell" below two tasks), cost per trial and its ratio to the baseline's, wall time and unscored counts; and one sentence naming the arm with the highest score. An arm with agent-caused unscored trials (§9) carries the reliability warning ⚑ by its name, in its score cell with its score if they had failed, and in the lead, which names every such arm. *M5:* differences in points, and the grid's scores on feature-graded tasks, show one decimal, so the bars of §10.1 can be read from the page.
 - **Paired comparisons** are computed for every pair. The page shows each arm against the baseline as a forest plot of Δ primary success with a zero line, and a table; every other pair is folded below, the cheaper arm as A. They use only the tasks both arms have scored trials on. Each task's mean counts once, however many trials it has. Differences (primary success, resolve rate) are B − A; cost, wall time and, when either arm used Codex, Claude cost are ratios B ÷ A of the task-averaged means. The 95% interval is a **two-stage percentile bootstrap**: draw tasks with replacement, then each arm's trials within each drawn task. It still resamples over tasks, as above. The second stage adds the spread between repetitions, which a task-only bootstrap ignores and which is the only spread there is with one task. 2,000 draws with a fixed seed, so a report is reproducible. A difference whose interval excludes zero is set in bold, with two or more tasks only; ratios aren't bolded, since cost and time nearly always differ.
 - **Pareto plot:** primary success against mean cost per scored trial, log scale when costs span more than 20×, with each arm's 95% interval as a whisker. Arms are named on the plot; each label takes the first spot near its point that hits no point, whisker, frontier segment or other label, else the least crowded one with a leader line. The frontier (no other arm at least as successful for no more cost) is drawn in blue and dominated arms in grey, so identity never rests on colour. An arm with no success at all is never on the frontier, however cheap.
 - **Cost:** cost per trial is the mean over scored trials. Spend sums every trial, unscored ones included (§5.2), and cost per resolved task divides spend by resolved trials.
 
 LLM-as-judge code review (spec adherence, code quality) is an *optional later* secondary signal. Use a different model family and keep it blind to the arm. Hidden tests remain the ground truth.
+
+### 10.1 The M5 decision rule
+
+*Drafted 2026-12-13, before any M5 trial, and confirmed by the user on 2026-12-14 with every number as drafted. Amended twice on 2026-12-14, still before any M5 trial: amendments 1 and 2 at the end of this section list what changed and why. The changes marked as the user's are their decisions. Every other change is awaiting the user's confirmation: each is an open decision in §14 (items 11 to 19), with the options considered, and this section gives the more conservative option, which is in force until the user answers. No counted trial runs until the user has answered all of them, and no usage window is spent on M5 except in calibration batches the user approves one at a time. Numbers in bold are the rule's bars. The rule is fixed for M5: a change made after seeing results is recorded as such and doesn't decide this comparison. Its wording uses the terms of [GLOSSARY.md](../GLOSSARY.md), at the user's request.*
+
+**What decides.** M5 compares two arms on a Pro plan: B is `super-team` and A is `solo-claude`. The decision reads the report (§10, *As built in M4*) over the large tasks that pass the 10% minimum (below):
+- Δ score, B − A in points, with its 95% two-stage bootstrap interval over tasks (the report still labels the score "primary success")
+- the task-averaged cost ratio B ÷ A with its interval
+
+The control task decides nothing on score, because every arm is expected to solve it (§3.6). Its cost and wall-time ratios are reported as each workflow's orchestration overhead.
+
+**Before the first counted trial.** A local list, `local/m5/runs.yaml` (gitignored), fixes three things:
+- **The order.** Task by task: PyG 2.7.0, then cubed, then pdm, then the control task. PyG goes first because it is the large task most likely to pass the 10% minimum, so a comparison cut short still has a task to decide on. On each task the arms take turns, one trial at a time, and the arm that goes first alternates from task to task.
+- **The stopping rule.** The comparison runs every trial on the list. It stops early only when the seven-day usage window can't fit the next trial before the end date set by the quota decision (§14 item 4), and that stop is recorded with the window share that forced it. Results are never a reason to stop or to go on.
+- **The model and effort** of each arm: those its arm file names, Opus 5.5 at high effort for both. Another model or effort is the user's choice after calibration (gate 3). Either way it is then frozen (gate 2).
+
+Each run gets a line as it is made: its id, arm and task, whether it counts and, if not, which rule here left it out. Each counted trial is its own `bench run --reps 1`, so a single trial can be left out without its siblings. Every exclusion follows a rule written here; none is a judgement made with a trial's score in view.
+
+**How the reports for the decision are built.** After the last counted trial, two reports are built once each, with A as `--baseline`, at the default 2,000 draws and seed:
+- **The large-task report**, over the two arms' counted large-task runs. The 10% minimum and gate 5 are read from it.
+- **The decision report**, over the counted runs of the large tasks that pass the 10% minimum. The decision is read from it. With only the two arms in it, the pair's seed and its A and B are fixed. With other arms in the report they would depend on which ones, and near a bar that can flip the decision (below).
+
+The control task's report is built the same way, for the overhead. A report rebuilt after a fix is recorded with its reason, and the earlier one is kept. The page shows differences in points, and the grid's scores on feature-graded tasks, to one decimal (§10). The bars are read from those numbers, not from the verdict word, which says "too few tasks to tell" when one task is left.
+
+**Gates before the decision.** Each gate says what failing it means.
+1. **Complete.** Both arms have k = 3 scored trials on every large task. The first three by start time count; later ones are listed and left out. A quota stop at a trial's start, a harness fault and an unscored trial with a reliability warning (gate 4) are re-run until each cell has three; the warning stays with its arm. In the large-task report the comparison table's "Tasks (trials A / B)" reads 3 (9 / 9), and the grid's hover text gives each cell's count; the pass@k column doesn't show a task with no scored trial at all. *If the comparison stops early* under the stopping rule, the decision is read over the large tasks whose cells are complete. With none complete, it is undecided.
+2. **Frozen.** Every counted trial runs with what was recorded before the first one, and its record shows it: the arm files; the installed skills' hashes and commits (`arm_install`, `arm_install_sha256`); the models that ran (`usage`, and for Claude Code the model and CLI version in `agent.init`) and the effort; the prompt (`prompt.md`); the task files with their dollar limits, and each task's base (`task_base_sha256`); the limits (`watchdog.limits`); the bench's commit, which must be clean (`versions.bench`); and the image ids (`versions`). *To build before the first counted trial:* the record doesn't yet keep the effort, a hash of the arm file or a hash of the task file. It gains them, and the report lists each arm's distinct values. *If it fails:* a counted trial that ran with anything else doesn't count, and is re-run as frozen. If the frozen setup can't be had again (say, its CLI version is withdrawn), the decision is undecided.
+3. **Not peeked.** Calibration is every trial of either arm before the first counted trial, and `runs.yaml` lists those trials as calibration. It shows whether each arm's model and effort fit its window budget, tests the window mode on the real CLI (§5.2: whether the first usage reading comes before the agent can act) and shows what one trial costs. A change of model or effort it suggests is the user's to make. Calibration trials, and any trial run before this rule was confirmed as amended, don't count.
+4. **No reliability warning (⚑).** An arm with unscored trials its agent caused or may have caused (§9) isn't adopted in this comparison. Read those trials first: a harness fault is fixed and re-run, its run is left out (above), and the warning goes with it; otherwise the arm has a reliability problem its score hides. If A carries the warning, the trials behind it are read the same way. Until they are, B isn't rejected, because A's score may be too high.
+5. **No more overclaiming.** B overclaims (§9: claimed complete, tests disagree) in at most **one** more of its counted large-task trials than A. Every counted trial is judged, whatever its exit: a killed trial keeps the claim its last result made (§6, §9), and a trial with no claim line doesn't overclaim. Read it from the large-task report's per-arm Overclaims column, which counts over the report's scored trials. On the greenfield tasks a trial almost never passes every test, so there almost any `complete` claim is an overclaim. That is intended: the work isn't done. A workflow that says it's done when it isn't can't be left to run alone. *If it fails:* B isn't adopted.
+6. **Fits in a window.** On a subscription, the quota stop must not be what ends a counted trial. A trial bigger than one five-hour window gets a quota stop every time it runs, so re-running it until it scores would keep only each arm's cheapest trials. *M3 calibration (§13.4):* on Pro with Opus, a whole five-hour window holds about $15 of API-equivalent dollars, so a window that starts at 5% holds about $13 before a 90% stop. Both are under every large task's dollar limit ($30 and $60). So every counted trial runs in the **window mode** (§5.2):
+   - It starts with room: a five-hour window share of at most **10%** and a seven-day window share of at most **80%** at its first reading. Otherwise it gets a quota stop at once, unscored, and is re-run once the window has room.
+   - It is killed (exit reason `window_budget`) and scored like any other kill (§9) once it has used its window budget: **70%** of the five-hour window. Requests already in flight can take it about 7% further, so a trial that starts at 10% ends near 87%, under the 90% quota stop.
+   - A quota stop after the start, or no five-hour reading after **$1** of API-equivalent dollars, is an unscored trial its agent may have caused (§5.2, gate 4).
+   - A trial not run in the window mode doesn't count, and is re-run in it.
+
+   **One user of the account.** Each arm gets the same window budget. Nothing else may use the account while a counted trial runs, the operator's own Claude sessions included, because any use moves the same window. A counted trial whose window share per API-equivalent dollar (`watchdog.quota.moved.five_hour` over `usage.usd_equiv`) is more than **1.5×** the median of its arm's counted large-task trials doesn't count: it is treated as an unscored trial its agent may have caused (gate 4) and re-run. A forged five-hour reading can only raise that share, so an agent can't use this to have a bad trial re-run without its arm carrying the warning.
+
+**The decision.** "Above X" means the interval's lower bound is above X; "below X" means its upper bound is below X. A ratio stated without "interval" is the point estimate.
+
+| B vs A | Question | Adopt B when | Reject B when | Otherwise |
+|---|---|---|---|---|
+| `super-team` vs `solo-claude` | 1 | Δ above 0 with a point estimate of at least **+10** pts, and a cost ratio of at most **5×** | Δ below **+10** pts | Undecided: keep `solo-claude` |
+
+- **Cost is a tolerance**, judged on the point estimate, since cost varies little (§10). The window budget is the real cost control: B can use at most its window budget, 70% of a window, so the 5× can bind only if A uses under a fifth of that.
+- **A small gain isn't a win.** A gain that is real but under 10 points is rejected: a team isn't worth that much. The +10 in the adopt condition keeps adopt and reject apart.
+- **The 10% minimum, per task.** A large task on which neither arm averages a score of at least **10%** can't tell the arms apart within one window budget. It is left out of the decision report, by rule, before that report is built; the large-task report's grid shows each cell's mean score. If every large task is left out, the decision is undecided. Without this, a task where every trial of both arms scores 0 has Δ = 0 in every resample, and a resample made only of such tasks has odds of at least 1 in 27, more than the 2.5% tail. The interval's lower bound would then be exactly 0, so adopt could never hold while reject still could. In M3's calibration `solo-claude` scored 0 of 56 features on pdm, so M5 will likely be decided on PyG alone.
+- **How the bars behave.** These cases were checked with the report's own bootstrap (2,000 draws) on made-up scores, three tasks × three repetitions:
+  - B ahead by 15 points on every task gives Δ +15 [+11, +19]: adopted.
+  - B ahead by 5 points on every task gives [+1, +9]: rejected as too small.
+  - B ahead by 30 on two tasks and behind by 10 on the third gives [−8, +32]: undecided. Behind by only 2 on the third, it clears zero for 2 of 50 seeds. So "Δ above 0" needs B ahead on every task. A resample of only the task B lost has odds of 1 in 27, more than the interval's 2.5% tail. That is deliberate for so small a suite.
+  - *Checked for amendment 1:* over 3,000 random three-task cases, adopt and reject never both held. Near a bar, the draws decide. B was ahead by 30 on two tasks and behind by 2 on the third, with repetitions ±10 points apart. Over 200 seeds, the lower bound ranged from −2.0 to +1.3 and cleared zero for 45 of them. Swapping A and B, as a different `--baseline` does, moved one lower bound by 1.1 points. That is why the decision has one fixed report.
+  - *Checked for amendment 2*, at the report seed. On PyG, A scores 20%, 20% and 40% and B 80%, 80% and 100%, a gain of 60 points. With cubed and pdm at 0 for both arms, Δ is +20.0 [+0.0, +60.0]: undecided, however large the gain. On PyG alone, after the 10% minimum, it is +60.0 [+46.7, +73.3]: adopted. With B at 20%, 40% and 40% instead, a gain of 6.7 points, the three tasks give [−2.2, +8.9]: rejected.
+
+**What a decision means.**
+- **Adopt:** `super-team` becomes the default for large tasks within one window budget (70% of a five-hour window on a Pro plan). The decision is provisional, because every M5 task is a tuning task (§13.4). A comparison on reserved tasks, M5's second half, confirms it.
+- **Reject:** `super-team` isn't worth pursuing on large tasks within one window budget, as it stands. A changed skill is a new arm and starts over.
+- **Undecided:** keep `solo-claude`. More tasks narrow the interval, not more repetitions, because it resamples tasks.
+- **Scope.** A decision holds for the model and effort frozen in gate 2, and for gate 6's window budget. If the user chooses Sonnet after calibration, the arms are their Sonnet copies and the decision is about Sonnet; pass `--baseline` by name. With fewer large tasks, after the 10% minimum or an early stop, the decision is read over those with the same bars. With one task the interval reflects only the spread between repetitions (§10), so the decision is about that task.
+- **The baseline.** `solo-claude` is Claude Code as shipped, with its built-in subagents (§14 item 10, decided 2026-12-14). On a large task it fans out to subagents on its own (§13.4). So the decision asks whether the skill beats Claude Code's own orchestration.
+- **Not in M5.** The rows drafted for `super-team-lite` (question 2) and `super-team-codex` (question 4) are in this section's history (PR #8), for a later comparison.
+
+**Amendment 1 (2026-12-14, before any M5 trial).** It followed a review of the rule against the report's code.
+1. *The user's decision:* M5 compares only `super-team` with `solo-claude` ("solo claude vs. super team claude"). `super-team-lite` is out because what it drops isn't settled (§14 item 3), and the Codex arms are out too. The rule as confirmed had five rows; the others are in PR #8's history. M5 is 18 large-task trials plus the control task, down from 54.
+2. *The user's request:* a mode that fits a trial into one five-hour window on a Pro plan. Gate 6 is new and uses it. On Pro, one large-task trial is bigger than a window, so quota stops would have decided which trials count. The mode is the user's request; its numbers (10%, 70%, 90%) are *awaiting the user's confirmation* (§14 item 12).
+3. §14 item 10 is decided: `solo-claude` keeps its subagents. No single-agent arm runs in M5.
+4. Gate 5 counted only trials that ended by themselves, on the premise that a killed trial writes no claim. *Replaced by amendment 2, item 3.*
+5. How the report for the decision is built (one trial per run, the run list, one two-arm report) is new, because the decision could depend on the report's other arms and on the seed. *Awaiting the user's confirmation* (§14 item 19).
+6. Gate 2 now freezes the task files and their dollar limits. cubed's dollar limit is the L default of $30, pdm's is $60. It names what the records show and what they don't yet keep. *Awaiting the user's confirmation* (§14 item 18).
+7. Smaller changes: gate 1 says where to read completeness and which trials count; gate 4 covers a reliability warning on A; too hard isn't a reject; the decision can be read over fewer tasks. *Awaiting the user's confirmation* (§14 items 11 and 15).
+
+**Amendment 2 (2026-12-14, before any M5 trial).** An independent review of amendment 1 (posted on PRs #9 and #10) found that the rule could probably never adopt, and that gate 6 left the seven-day window open. The user asked for its findings to be fixed as judged best ("Do whatever you think is best"). Every item is *awaiting the user's confirmation*, as the §14 item it names; until the user answers, the option written here is in force. New or changed bars are in bold.
+1. *The 10% minimum applies per task.* A large task on which neither arm averages **10%** is left out of the decision report, and the decision is read over the rest. Read over all tasks, one task at 0 for both arms pinned the lower bound at 0, so adopt was out of reach while reject wasn't, and "on any large task" could be read two ways. The 10% bar is the one confirmed. (§14 item 11.)
+2. *Gate 6 covers the seven-day window.* A counted trial starts with the seven-day window share at most **80%**. A quota stop after the start, and a trial with no five-hour reading after **$1**, are unscored trials the agent may have caused: the agent can forge a reading, and an unscored stop would have earned its trial a re-run. The window kill has its own exit reason, `window_budget`, so the report counts it apart from the dollar limit's `budget`. The window mode builds all of this (§5.2). (§14 item 13.)
+3. *Gate 5 goes back to the confirmed count:* at most **one** more overclaim than A over all counted large-task trials, whatever their exit. Amendment 1's premise was wrong (a killed trial keeps the claim its last result made), and in the window mode almost every large-task trial is killed, so it would have counted almost nothing. Its **15**-point share is dropped: both arms have nine counted trials, so the count is enough. (§14 item 14.)
+4. *Every gate says what failing it means*, and gate 1 re-runs trials with a reliability warning, so a cell can still fill. (§14 item 15.)
+5. *Other use of the account* has a bar, **1.5×** the arm's median window share per dollar, and an outcome. (§14 item 16.)
+6. *Exclusions follow rules only.* `runs.yaml` fixes the task order, the stopping rule and the models before the first counted trial, so neither when to stop nor which tasks decide can follow the results. (§14 item 17.)
+7. *Gate 2 also freezes the harness:* a clean bench commit, the image ids, and the hashes the record already keeps. The model and effort are the arm files' unless the user chooses others. (§14 item 18.)
+8. *Calibration is defined for M5* (gate 3). (§14 item 17.)
+9. *The decision's reach:* adopt and reject say "within one window budget", and the model is the arm files' rather than whatever quota allows. The report shows points to one decimal so the bars can be read from it (§10). (§14 items 18 and 19.)
+10. *Smaller:* gate 6 says how $13 and $15 relate and states the overshoot. (§14 item 12.)
 
 ## 11. Repository layout
 
@@ -664,7 +745,7 @@ swe-orchestration-bench/
     security/seccomp/        # vendored Docker default seccomp profile, pinned by sha256
     usage/claude.py usage/codex.py   # stdlib only: shared by the host and the monitor container
     probes/super_team.py     # optional per-workflow process metrics (reads state.yaml)
-  arms/                      # built-in baselines: solo-claude, claude-autonomous, solo-codex
+  arms/                      # built-in arms: solo-claude, solo-codex
   examples/arms/             # worked examples: super-team, super-team-lite, super-team-codex
   tasks/starter.yaml         # starter-suite manifest (§3.3)
   tasks/security/            # adversarial self-test tasks (§5.0.3)
@@ -708,7 +789,7 @@ The first thing a visitor reads is how to benchmark *their* workflow. The target
 1. **Check prerequisites.** `bench doctor` checks Docker, the CLIs and credentials, and explains how to create headless tokens.
 2. **Describe the workflow.** `bench arm new my-workflow --skill ~/path/to/my-skill` writes `local/arms/my-workflow.yaml`. You edit the invocation line and models.
 3. **Smoke test it.** `bench run --arm my-workflow --task starter/hello --reps 1` runs one cheap task to prove the skill loads and the run completes.
-4. **Compare it.** `bench run --arms solo-claude,claude-autonomous,my-workflow --suite starter --reps 3` runs the comparison, then `bench report` produces the report.
+4. **Compare it.** `bench run --arms solo-claude,my-workflow --suite starter --reps 3` runs the comparison, then `bench report` produces the report.
 5. **Make it yours.** Pull in more public tasks (`bench task import`) or tasks from your own repos (`bench task from-commit`), set a holdout split, write your decision rule, and re-run every time the skill changes.
 
 The README must be honest about status. Until the harness exists, it presents this flow as the target interface.
@@ -722,7 +803,7 @@ The README must be honest about status. Until the harness exists, it presents th
 | **M2: Watchdog and accounting** | Budgets, timeouts, stall detection, Claude and Codex usage parsers, the `codex` and `command` runners, the `super_team` probe. **Built 2026-12-11** in two changes: the watchdog, accounting, `command` runner and probe, then the `codex` runner with the TLS server-name check and the Codex login rules. Results in §13.3. |
 | **M3: Minimum useful task set** | The smallest task set that can start answering question 1 (does `super-team` beat `solo-claude`?). (1) Scout candidates **from metadata only** (no image pulls, no model calls), Python first, with image sizes and the total download shown to the user before any pull. The large tasks must be orchestration-shaped (§3.1: separable lanes with written contracts), **recent and at least 5,000 lines**: NL2Repo-Pro cubed and pdm (greenfield) and RoadmapBench PyG 2.7.0 (existing code), with the Terminal-Bench 2.1 `cancel-async-tasks` task as the small control. (2) **Three grading additions** before any pilot: the feature score (§3.4, §9), the completion claim and overclaim rate (§6, §9), and new `ruff` and `mypy` findings (§6 step 4b). (3) **Hand-convert** the tasks into the §3.4 format: images pinned by digest, no container flags taken from task data, and oracle, null and flake checks run with Docker. (4) A pilot within a quota budget the user sets, starting with **one capped `solo-claude` trial** to measure what a large task costs, then one `super-team` trial per task as the budget allows. Measure tokens, API-equivalent dollars and the change in 5-hour and 7-day utilization. (5) A recommendation for the first comparison, with what the set can and can't detect (§10). **Built 2026-12-12, results in §13.4.** |
 | **M4: Report** | Summary table, Pareto plot, task × arm grid and per-trial Gantt chart. **Built 2026-12-13, results in §13.5.** |
-| **M5: First comparison** | Our six arms (three baselines, `super-team`, `super-team-lite`, `super-team-codex`) on three tasks with three repetitions (54 trials), on the M3 task set as §13.4 recommends. Then grow our private suite with a holdout split. |
+| **M5: First comparison** | `super-team` against `solo-claude` on the M3 task set as §13.4 recommends: the three large tasks with three repetitions (18 trials), plus the control task for overhead, in the window mode on a Pro plan, with the decision rule of §10.1. Then grow our private suite with reserved tasks. *Changed 2026-12-14 (user's decisions):* it was six arms (54 trials). `super-team-lite` and the Codex arms aren't run (§10.1, amendment 1). |
 | **M6: Starter suite and onboarding** (moved from M3) | The general Harbor-format importer, then a general FeatureBench converter. A starter manifest of about 12 tasks (§3.3) that pass `validate-task` (oracle, null and flake checks) and the pilot. `bench doctor`, `bench arm new`, `bench fetch` and a README that walks a new user through §12. |
 
 *Changed 2026-12-11 (user's decision):* M3 was "Starter suite and onboarding". It is now the minimum useful task set, so the first evidence about the user's own skills doesn't wait for a general importer, a 12-task manifest or onboarding commands. Those moved to M6. SWE-bench Pro's dataset grants no licence while this repo is public (§14 #9). CooperBench was scouted first and set aside, because its PRs are too narrow for L, then FeatureBench Fast lv1, whose removed code is too tangled to split into lanes (§3.3). *Changed 2026-12-12 (user's decisions):* the large tasks must be recent and at least 5,000 lines, so they come from NL2Repo-Pro and RoadmapBench. The feature score, overclaim rate and static checks are built before the pilot, and the LLM code-quality judge waits until the pilot shows what a trial costs. *Found in conversion (2026-12-12):* PyG 2.7.0's reference diff (15,771 added lines) is the whole release, and only about 2,800 lines of it belong to the five targets its tests check. It stays as the existing-code task, but it is medium-sized, not 5,000+ (§13.4).
@@ -871,11 +952,68 @@ Same host as §13.2. M4 adds `bench report`. It made no model calls: it was buil
 
 1. **Public or private repo?** Designing for other users (starter suite, `local/` split) makes sense either way, but if it will be public, the starter tasks must be ones we can license and publish. *Decided:* public, Apache-2.0 (`psymark/swe-orchestration-bench`).
 2. **Starter-suite language and mix.** The proposal is Python-only first (§3.3), adding TypeScript later from CooperBench. Should one XL LoLBench task be in the suite from the start, or kept for occasional stress tests?
-3. **What `super-team-lite` drops.** Specialist review? Checkpointing? Separate verifiers per lane? Each choice can be its own ablation arm, which tells us which piece of the super team is actually paying for itself.
-4. **Quota split.** Decided: runs use subscriptions only (§5.1). Still open: how much of each week's quota the bench may use, and whether a bigger plan for the benchmark period is worth it once the pilot shows tokens per trial. On the smallest paid tiers, quota will be tight. *M3 pilot (§13.4):* on Pro, one five-hour window holds about $15 of API-equivalent usage and a week about $180, so a single capped trial on a large greenfield task needs about four windows.
+3. **What `super-team-lite` drops.** Specialist review? Checkpointing? Separate verifiers per lane? Each choice can be its own ablation arm, which tells us which piece of the super team is actually paying for itself. *2026-12-14:* not in M5 (§10.1); settled when the skill is written.
+4. **Quota split.** Decided: runs use subscriptions only (§5.1). Still open: how much of each week's quota the bench may use, and whether a bigger plan for the benchmark period is worth it once calibration shows tokens per trial. On the smallest paid tiers, quota will be tight. *M3 calibration (§13.4):* on Pro, one five-hour window holds about $15 of API-equivalent dollars and a week about $180, so a single trial that uses its whole dollar limit on a large greenfield task needs about four windows. *2026-12-14 (user):* the bench needs a mode that fits a trial into one five-hour window on a Pro plan, and M5 runs in it (§5.2, §10.1 gate 6). How much of each week the bench may use is still open. *2026-12-14:* M5's stopping rule (item 17) takes its end date from this decision. A counted trial that uses its whole window budget moves the seven-day window by about 6%, so M5's 18 large-task trials need a little more than one week's window, before calibration and the control task.
 5. **Network policy during runs:** a strict allowlist (recommended) or open access.
 6. **Bench budget:** how many trials per week you're willing to spend quota on. This sets k and the suite size.
-7. **Decision rules:** the adoption thresholds per comparison, written down before the first real run.
+7. **Decision rules:** the adoption thresholds per comparison, written down before the first counted trial. *Decided 2026-12-14 for M5:* §10.1, confirmed by the user as drafted, then amended before any trial (amendments 1 and 2). What the amendments change beyond the user's own decisions is *awaiting the user's confirmation*, as items 11 to 19.
 8. **Codex sandbox relaxation (from M0, §5.0.1).** Decided 2026-12-10: the 5-syscall seccomp addition, for Codex arms only.
 9. **SWE-bench Pro licence.** Its dataset card grants no licence (§3.3.1). Fine for private use; for a public starter manifest, ask Scale or use only the other sources. *Decided 2026-12-11:* SWE-bench Pro is out of the public task set. The large tasks come from NL2Repo-Pro (Apache-2.0) and RoadmapBench (MIT), after FeatureBench Fast lv1 was set aside (§3.3, changed 2026-12-12). A user may still convert it for private use under `local/tasks/`, and M3 may scout its V2 Python tasks for that.
-10. **Does `solo-claude` keep Claude Code's built-in subagents?** In the M3 pilot it fanned out to 8 of them unprompted (§13.4). Keeping them makes the baseline what a user gets out of the box; disallowing the Agent tool makes it a single agent. Proposed: keep `solo-claude` as shipped, and add a single-agent arm to measure what the built-in fan-out buys.
+10. **Does `solo-claude` keep Claude Code's built-in subagents?** In M3's calibration it fanned out to 8 of them unprompted (§13.4). Keeping them makes the baseline what a user gets out of the box; disallowing the Agent tool makes it a single agent. Proposed: keep `solo-claude` as shipped, and add a single-agent arm to measure what the built-in fan-out buys. *Decided 2026-12-14 (§10.1, amendment 1):* `solo-claude` stays as shipped and is the only Claude baseline in M5. No single-agent arm runs in M5.
+
+*Items 11 to 19 (2026-12-14) are the changes §10.1's amendments 1 and 2 make to the confirmed M5 decision rule, beyond the user's own decisions. Each is awaiting the user's confirmation. Until the user answers, the option marked "in force" is the one §10.1 states, and no counted M5 trial runs on it.*
+
+11. **Which large tasks decide (the 10% minimum).** As confirmed, the decision is undecided "if neither arm scores at least 10% on any large task". Read over all three tasks, one task where both arms score 0 pins the interval's lower bound at 0: B could be rejected but never adopted. The options considered:
+    - (a) the confirmed reading, over all tasks;
+    - (b) the 10% applies per task: a large task on which neither arm averages 10% is left out of the decision;
+    - (c) as (b), but undecided when fewer than two tasks are left;
+    - (d) drop cubed and pdm before the comparison, saving about 12 window budgets (item 4).
+
+    *In force:* (b), with all three tasks run. It decides nothing on a task that can't tell the arms apart, in either direction: under (a), B 7 points ahead on PyG with the other two tasks at 0 is rejected, while on PyG alone it is undecided. An adopt over one task holds for that task, and like every M5 decision it is provisional until the reserved tasks (§13.4). (c) is stricter, but M3's calibration makes PyG the likely only task left, so it would leave M5 undecided by design.
+12. **The window mode's numbers for counted trials (§10.1 gate 6).** A five-hour window share of at most 10% at the start, a window budget of 70% and the 90% quota stop as the backstop. The options considered:
+    - (a) these numbers;
+    - (b) a 60% window budget, with more room for requests in flight but less work per trial, so more tasks fall under the 10% minimum;
+    - (c) no window mode, on a plan whose window holds a whole trial (item 4).
+
+    *In force:* (a). A kill at 80% at the latest leaves 10% of the window before the quota stop, the headroom M3's calibration advised for requests in flight (§13.4). Calibration measures the overshoot; if it is larger, (b) is the fallback.
+13. **Gate 6's other conditions.** A seven-day window share of at most 80% at the start. A quota stop after the start, or $1 of API-equivalent dollars with no five-hour reading, counts as an unscored trial its agent may have caused (⚑). The window kill has its own exit reason, `window_budget` (§5.2). The options considered:
+    - (a) check only the five-hour window, as amendment 1 drafted;
+    - (b) these conditions.
+
+    *In force:* (b). Without them, a trial that starts near the weekly limit, or an agent that forges a usage reading, can turn a bad trial into a quiet re-run.
+14. **Overclaiming (§10.1 gate 5).** The options considered:
+    - (a) B overclaims in at most one more counted large-task trial than A, whatever their exit, as confirmed;
+    - (b) amendment 1's count, over trials that ended by themselves, with a 15-point share.
+
+    *In force:* (a), the stricter. (b) rested on a wrong premise, since a killed trial keeps its claim. Almost every window-mode trial is killed, so it would have counted almost nothing.
+15. **What failing each gate means.** The options considered:
+    - (a) as confirmed, the gates don't say;
+    - (b) the outcomes in §10.1.
+
+    *In force:* (b). Under it, quota stops at the start, harness faults and trials with a reliability warning are re-run to fill their cells, and the warning stays with its arm. A comparison stopped early is read over its complete tasks, and with none complete it is undecided. A trial run off the frozen setup is re-run, and if that setup can't be had again the decision is undecided. Failing gate 4 or 5 means B isn't adopted; a warning on A blocks rejecting B until it is read. A trial not in the window mode is re-run in it. Every failure ends in a re-run, "not adopted" or undecided, never in an adopt.
+16. **Other use of the account during a counted trial.** The options considered:
+    - (a) rely on the operator, as amendment 1 drafted;
+    - (b) a counted trial whose window share per API-equivalent dollar is more than 1.5× its arm's median is treated as one its agent may have caused, and re-run;
+    - (c) the same at 1.25×.
+
+    *In force:* (b). (c) would re-run more trials whose share is only noisy. Calibration shows how much the share varies, and the user may set the bar from that.
+17. **How M5 is run: order, stopping and calibration.** The options considered:
+    - (a) as confirmed: the operator chooses the order and when to stop, and "the calibration run" isn't defined;
+    - (b) `local/m5/runs.yaml` fixes the task order (PyG 2.7.0, cubed, pdm, then the control task), and the arms take turns. The comparison stops early only when the seven-day window can't fit the next trial before the end date set by item 4. Calibration is every trial before the first counted one.
+
+    *In force:* (b). It leaves no choice to make once results are in view. Its end date waits on item 4.
+18. **What is frozen, and which model runs.** For what is frozen, the options considered:
+    - (a) as confirmed: the arm files, skill commits, models and effort;
+    - (b) also the task files and their dollar limits, a clean bench commit, the image ids, and the install and task-base hashes. Before the first counted trial, the record gains the effort and hashes of the arm and task files.
+
+    For the model:
+    - (c) the arm files' Opus 5.5 at high effort;
+    - (d) a model chosen in calibration;
+    - (e) Sonnet if quota is short, as the confirmed draft allowed.
+
+    *In force:* (b) with (c). Any other model or effort is the user's choice after calibration.
+19. **How the decision is read.** The options considered:
+    - (a) as confirmed: `bench report` over the large tasks' runs;
+    - (b) one trial per `bench run` and a run list. A report over all large tasks gives the 10% minimum and gate 5, and a decision report over the tasks that pass. Both are two-arm reports with A as `--baseline`, at 2,000 draws and the default seed, built once each. The decision is read from the numbers at one decimal, not from the verdict word, and adopt and reject hold "within one window budget".
+
+    *In force:* (b). Under (a), a decision near a bar could change with the report's other arms or its seed.

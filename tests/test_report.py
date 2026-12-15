@@ -581,6 +581,17 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(tl.takeovers, 1)  # a codex-delegate worktree is product code too
 
 
+class FormatTests(unittest.TestCase):
+    def test_points_keep_one_decimal_so_a_bar_can_be_read(self):
+        # The M5 decision rule reads its bars from the page (§10.1): +9.6 is under +10, and a
+        # lower bound of +0.3 is above 0 where +0.0 isn't.
+        self.assertEqual(
+            [report_html.pts(x) for x in (0.096, 0.003, 0.0, -0.022, None)],
+            ["+9.6", "+0.3", "+0.0", "-2.2", report_html.DASH],
+        )
+        self.assertEqual(report_html.pts(0.25, 0), "+25")  # axis ticks stay whole
+
+
 class MarkupTests(unittest.TestCase):
     def test_builder_escapes_and_refuses_unknown_names(self):
         page = markup.h("p", {"class": HOSTILE}, HOSTILE, markup.h("code", None, "a&b"))
