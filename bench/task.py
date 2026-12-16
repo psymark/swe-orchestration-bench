@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from bench.arm import ID_RE
-from bench.data import Fields, load_json, load_yaml_mapping
+from bench.data import Fields, load_json, load_yaml_hashed
 from bench.errors import FormatError, UnsafePathError
 from bench.paths import REPO_ROOT, check_relative, safe_join, tree_files, tree_sha256
 
@@ -61,6 +61,8 @@ class Task:
     split: str
     image: str
     base_sha256: str
+    file_sha256: str  # of task.yaml as parsed
+    hidden_sha256: str  # of hidden/, taken before its features file is read (see Trial._grade)
     wall_minutes: int
     grade: GradeCfg
     protected_paths: tuple[str, ...]
@@ -97,7 +99,8 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
             raise UnsafePathError(f"symlinked task entry: {entry}")
         if name in ("task.yaml", "spec.md") and not entry.is_file():
             raise FormatError(f"{entry}: expected a regular file")
-    f = Fields(str(root / "task.yaml"), load_yaml_mapping(safe_join(root, "task.yaml")))
+    doc, file_sha256 = load_yaml_hashed(safe_join(root, "task.yaml"))
+    f = Fields(str(root / "task.yaml"), doc)
     task_id = f.str("id")
     if not ID_RE.match(task_id):
         raise FormatError(f"{f.where}: id must match {ID_RE.pattern}")
@@ -167,6 +170,7 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
         if not p.is_dir():
             raise FormatError(f"{root}: missing {d}/")
         tree_files(p)  # refuses symlinks and special files
+    hidden_sha256 = tree_sha256(root / "hidden")
     features = _load_features(root, features_rel) if features_rel is not None else ()
     spec_path = safe_join(root, "spec.md")
     if spec_path.stat().st_size > MAX_SPEC_BYTES:
@@ -188,6 +192,8 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
         split,
         image,
         base_sha256,
+        file_sha256,
+        hidden_sha256,
         wall,
         GradeCfg(tuple(command), timeout_s, tuple(f2p), tuple(p2p), features, grade_image),
         protected,

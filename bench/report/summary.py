@@ -12,6 +12,7 @@ resolve (§7), and its features accepted and tests passed keep what the tests ac
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import combinations
 
@@ -349,6 +350,104 @@ def process_by_arm(rows: list[dict]) -> dict[str, dict]:
     return out
 
 
+# What gate 2 of the decision rule freezes (§10.1): {key in TrialRow.setup: label}. The limits are
+# compared with the task's items, each limit on its own.
+ARM_SETUP = {
+    "arm_file": "Arm file",
+    "effort": "Effort in the arm file",
+    "install": "Installed files",
+    "install_commits": "Installed files' commits",
+    "claude_model": "Claude Code's model",
+    "claude_cli": "Claude Code version",
+    "codex_cli": "Codex version",
+    "models": "Models that ran",
+    "bench": "Bench commit",
+}
+TASK_SETUP = {
+    "task_file": "Task file",
+    "hidden": "Hidden tests",
+    "base": "Repository base",
+    "image": "Task image",
+    "grade_image": "Grading image",
+}
+MAIN_LIMITS = ("usd", "wall_s", "window_budget", "quota_stop")  # shown first
+
+
+def distinct(
+    label: str, trials: list[TrialRow], read: Callable[[TrialRow], str | None]
+) -> dict | None:
+    """One setup item's distinct values over some trials, the most common first, and the trials
+    whose record doesn't hold it. A value that isn't recorded is never a difference."""
+    if not trials:
+        return None
+    values: dict[str, list[TrialRow]] = defaultdict(list)
+    missing = []
+    for t in trials:
+        v = read(t)
+        if v is None:
+            missing.append(t)
+        else:
+            values[v].append(t)
+    return {
+        "label": label,
+        "values": sorted(values.items(), key=lambda kv: (-len(kv[1]), kv[0])),
+        "missing": missing,
+        "differs": len(values) > 1,
+    }
+
+
+def setup_items(trials: list[TrialRow], items: dict[str, str]) -> list[dict]:
+    found = (
+        distinct(label, [t for t in trials if key in t.setup], lambda t, k=key: t.setup[k])
+        for key, label in items.items()
+    )
+    return [x for x in found if x is not None]
+
+
+def limit_items(trials: list[TrialRow]) -> list[dict]:
+    """The limits that every trial recorded with one value, as one item, then each of the others.
+    An older record lacks the limits added since: not recorded, so not a difference."""
+    names = {name for t in trials for name in t.limits or {}}
+    order = [n for n in MAIN_LIMITS if n in names] + sorted(names - set(MAIN_LIMITS))
+    none = sum(t.limits is None for t in trials)
+    same, apart = [], []
+    for n in order:
+        x = distinct(f"Limit {n}", trials, lambda t, n=n: (t.limits or {}).get(n))
+        if x["differs"] or len(x["missing"]) > none:
+            apart.append(x)
+        else:
+            same.append(f"{n} {x['values'][0][0]}")
+    text = ", ".join(same)
+    return [distinct("Limits", trials, lambda t: text if t.limits is not None else None), *apart]
+
+
+def setup_summary(by_arm: dict[str, list[TrialRow]], tasks: list[str]) -> dict:
+    """Did an arm's trials all run the same setup (§10.1, gate 2)? The arm's own items are
+    compared over all its trials, and a task's items, the prompt included, only among the arm's
+    trials on that task. `across` then compares each task's items and the bench commit over every
+    arm's trials on the task, because two arms that each kept to one setup may have had two."""
+    arms = {}
+    across: dict[str, list[dict]] = {}
+    for arm, mine in by_arm.items():
+        per_task = {}
+        for task in tasks:
+            on = [t for t in mine if t.task == task]
+            if on:
+                items = setup_items(on, TASK_SETUP | {"prompt": "Prompt"})
+                per_task[task] = items + limit_items(on)
+        arms[arm] = {
+            "items": setup_items(mine, ARM_SETUP),
+            "tasks": per_task,
+            "bench_dirty": sum(t.bench_dirty for t in mine),
+        }
+    for task in tasks:
+        on = [t for mine in by_arm.values() for t in mine if t.task == task]
+        if len({t.arm for t in on}) > 1:
+            items = setup_items(on, {"bench": ARM_SETUP["bench"]} | TASK_SETUP) + limit_items(on)
+            across[task] = [x for x in items if x["differs"]]
+    return {"arms": arms, "across": {task: x for task, x in across.items() if x}}
+
+
 def summarize(
     trials: list[TrialRow],
     bars: dict[str, dict[str, int]],
@@ -377,6 +476,7 @@ def summarize(
         "baseline_why": why,
         "k": k,
         "comparisons": comparisons(by_arm, opts, baseline, cost),
+        "setup": setup_summary(by_arm, tasks),
         "process": proc,
         "process_by_arm": process_by_arm(proc),
         "to_read": [t for t in trials if t.failed or t.overclaim is True or not t.scored],

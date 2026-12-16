@@ -33,7 +33,7 @@ from typing import BinaryIO
 from bench import codex_auth, grade, images, pricing, provenance, sandbox, watchdog
 from bench.arm import INSTALL_SKIP, Arm
 from bench.errors import BenchError, CollectRefused, SetupError, UnsafePathError
-from bench.paths import REPO_ROOT, tree_files
+from bench.paths import REPO_ROOT, tree_files, tree_sha256
 from bench.probes import super_team
 from bench.runners import claude_code, codex, command, fake
 from bench.runners.base import RunnerSpec
@@ -347,6 +347,14 @@ class Trial:
                 "arm": self.arm.id,
                 "runner": self.arm.runner,
                 "started_at": started,
+                # The setup as loaded, so even a trial that fails to start names it (DESIGN §4,
+                # §10.1 gate 2). Hashes only: results may be shared, and a personal arm file
+                # names private paths. An effort of null means the arm file sets none.
+                "arm_effort": self.arm.effort,
+                "arm_file_sha256": self.arm.file_sha256,
+                "task_file_sha256": self.task.file_sha256,
+                "task_base_sha256": self.task.base_sha256,
+                "task_hidden_sha256": self.task.hidden_sha256,
             }
         )
         spec: RunnerSpec | None = None
@@ -389,7 +397,6 @@ class Trial:
             }
             rec["arm_install_sha256"] = self.arm.install_hash()
             rec["arm_install"] = provenance.install_record(self.arm.install.items())
-            rec["task_base_sha256"] = self.task.base_sha256
             self._prepare(spec)
             self._start_proxy(spec)
             rec.update(self._preflight(spec, seccomp_path))
@@ -748,6 +755,10 @@ class Trial:
         return dest
 
     def _grade(self, collected: Path) -> dict:
+        # The task may have been loaded hours ago. Its hidden tests must still be the ones the
+        # record names, and the ones its features file was read from.
+        if tree_sha256(self.task.hidden_dir) != self.task.hidden_sha256:
+            raise BenchError("the hidden tests changed after the task was loaded")
         cfg = {
             "command": list(self.task.grade.command),
             "timeout_s": self.task.grade.timeout_s,

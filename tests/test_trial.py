@@ -1,7 +1,10 @@
 """Exercise the trial state transitions without Docker, credentials or a real agent."""
 
+import dataclasses
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -10,9 +13,9 @@ from pathlib import Path
 from unittest import mock
 
 from bench import sandbox, selftest, trial
-from bench.arm import load_arm
-from bench.errors import BenchError, UnsafePathError
-from bench.paths import REPO_ROOT
+from bench.arm import ModelCfg, load_arm
+from bench.errors import BenchError, SetupError, UnsafePathError
+from bench.paths import REPO_ROOT, tree_sha256
 from bench.task import load_task
 
 
@@ -51,6 +54,40 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(rec["exit_reason"], "completed")
         self.trial._grade.assert_called_once()
         self.cleanup.assert_called_once_with(f"bench.trial={self.trial.id}")
+
+    def test_record_names_the_setup_by_hash_even_when_the_trial_never_starts(self):
+        arm, task = self.trial.arm, self.trial.task
+        self.trial.arm = dataclasses.replace(
+            arm, claude=ModelCfg("m", "high"), codex=ModelCfg("m", None)
+        )
+        trial.images.resolve.side_effect = SetupError("no image")
+        rec = self.assert_unscored("setup_error")
+        self.assertEqual(rec["arm_effort"], {"claude": "high", "codex": None})
+        self.assertEqual(
+            {k: rec[k] for k in rec if k.endswith("_sha256")},
+            {
+                "arm_file_sha256": hashlib.sha256(arm.source.read_bytes()).hexdigest(),
+                "task_file_sha256": hashlib.sha256(
+                    (task.root / "task.yaml").read_bytes()
+                ).hexdigest(),
+                "task_base_sha256": tree_sha256(task.repo_dir),
+                "task_hidden_sha256": tree_sha256(task.hidden_dir),
+            },
+        )
+        # Results may be shared, and a personal arm file's path is private.
+        self.assertNotIn(str(REPO_ROOT), json.dumps(rec))
+        self.assertNotIn(arm.source.name, json.dumps(rec))
+
+    def test_hidden_tests_that_changed_since_loading_do_not_grade(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "suite" / "hello"
+        shutil.copytree(REPO_ROOT / "tasks" / "starter" / "hello", root)
+        self.trial.task = load_task(root)
+        (root / "hidden" / "extra.py").write_text("assert True\n")
+        with (
+            mock.patch.object(sandbox, "volume_create", side_effect=AssertionError("graded")),
+            self.assertRaisesRegex(BenchError, "hidden tests changed"),
+        ):
+            trial.Trial._grade(self.trial, self.trial.raw)
 
     def assert_unscored(self, reason):
         rec = self.trial.run()

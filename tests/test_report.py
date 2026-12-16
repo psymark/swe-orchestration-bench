@@ -100,6 +100,37 @@ def record(
     return rec
 
 
+def with_setup(rec: dict, task_mark: str = "a", **changes) -> dict:
+    """A record that names its whole setup, as trials write it since M5. `task_mark` makes the
+    values that belong to the task; `changes` replace top-level fields."""
+    rec.update(
+        {
+            "arm_effort": {"claude": "high"},
+            "arm_file_sha256": "1" * 64,
+            "arm_install_sha256": "2" * 64,
+            "arm_install": [
+                {
+                    "name": "skills/s",
+                    "sha256": "3" * 64,
+                    "git": {"commit": "4" * 40, "dirty": False},
+                }
+            ],
+            "task_file_sha256": task_mark * 64,
+            "task_base_sha256": task_mark * 64,
+            "task_hidden_sha256": task_mark * 64,
+            "versions": {
+                "bench": {"commit": "5" * 40, "dirty": False},
+                "image_id": "sha256:" + task_mark * 64,
+                "grade_image_id": "sha256:" + task_mark * 64,
+            },
+            "agent": {"init": {"model": "claude-opus-5-5", "claude_code_version": "2.1.340"}},
+            "watchdog": {"limits": {"usd": 30.0, "wall_s": 900, "window_budget": None}},
+        }
+    )
+    rec.update(changes)
+    return rec
+
+
 def write_trial(root: Path, rec: dict, run: str = "run1", name: str | None = None) -> Path:
     d = (
         root
@@ -469,6 +500,227 @@ class SummaryTests(unittest.TestCase):
         self.assertFalse(stopped.scored)
 
 
+class SetupTests(unittest.TestCase):
+    """What each arm's trials ran with (§10.1, gate 2): a change shows, and nothing else does."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "results"
+
+    def write(self, rec: dict, prompt: str = "do it") -> None:
+        d = write_trial(self.root, rec)
+        (d / "prompt.md").write_text(prompt)
+
+    def setup_of(self) -> dict:
+        trials, problems = records.load_trials(self.root, records.find_runs(self.root, []))
+        self.assertEqual(problems, [])
+        return summary.summarize(trials, {}, {}, summary.Options(draws=20))["setup"]
+
+    @staticmethod
+    def differing(setup: dict, arm: str = "solo") -> dict[tuple[str | None, str], dict]:
+        """{(task or None, item): {value: [trial ids]}} for what differed in one arm."""
+        groups = [(None, setup["arms"][arm]["items"]), *setup["arms"][arm]["tasks"].items()]
+        return {
+            (task, x["label"]): {v: [t.trial_id for t in ts] for v, ts in x["values"]}
+            for task, items in groups
+            for x in items
+            if x["differs"]
+        }
+
+    @staticmethod
+    def missing(setup: dict, arm: str = "solo") -> dict[str, int]:
+        groups = [setup["arms"][arm]["items"], *setup["arms"][arm]["tasks"].values()]
+        return {x["label"]: len(x["missing"]) for g in groups for x in g if x["missing"]}
+
+    def test_one_setup_has_no_differences_and_no_gaps(self):
+        for repetition in (1, 2, 3):
+            self.write(with_setup(record(repetition=repetition)))
+        s = self.setup_of()
+        self.assertEqual((self.differing(s), self.missing(s), s["across"]), ({}, {}, {}))
+        arm = {x["label"]: x["values"][0][0] for x in s["arms"]["solo"]["items"]}
+        self.assertEqual(arm["Effort in the arm file"], "claude: high")
+        self.assertEqual(arm["Installed files' commits"], "skills/s: " + "4" * 40)
+        self.assertEqual(arm["Claude Code version"], "2.1.340")
+        self.assertEqual(arm["Models that ran"], "claude-sonnet-5-5")
+        task = {x["label"]: x["values"][0][0] for x in s["arms"]["solo"]["tasks"]["suite/a"]}
+        self.assertEqual(task["Limits"], "usd 30, wall_s 900, window_budget none")
+
+    def test_every_frozen_item_shows_a_change_and_the_trials_that_had_it(self):
+        bench = {"commit": "5" * 40, "dirty": False}
+        a = "sha256:" + "a" * 64
+        images = {"bench": bench, "image_id": a, "grade_image_id": a}
+        skill = {"name": "skills/s", "sha256": "3" * 64}
+        init = {"model": "claude-opus-5-5", "claude_code_version": "2.1.340"}
+        limits = {"usd": 30.0, "wall_s": 900, "window_budget": None}
+        other_model = record()["usage"]
+        other_model["claude"]["tokens"] = {
+            "claude-opus-5-5": other_model["claude"]["tokens"]["claude-sonnet-5-5"]
+        }
+        cases = [
+            (None, "Arm file", {"arm_file_sha256": "9" * 64}),
+            (None, "Effort in the arm file", {"arm_effort": {"claude": None}}),
+            (None, "Installed files", {"arm_install_sha256": "9" * 64}),
+            (
+                None,
+                "Installed files' commits",
+                {"arm_install": [skill | {"git": {"commit": "9" * 40, "dirty": False}}]},
+            ),
+            (
+                None,
+                "Installed files' commits",
+                {"arm_install": [skill | {"git": {"commit": "4" * 40, "dirty": True}}]},
+            ),
+            (None, "Claude Code's model", {"agent": {"init": init | {"model": "other"}}}),
+            (
+                None,
+                "Claude Code version",
+                {"agent": {"init": init | {"claude_code_version": "2.1.341"}}},
+            ),
+            (None, "Models that ran", {"usage": other_model}),
+            (None, "Bench commit", {"versions": images | {"bench": bench | {"commit": "9" * 40}}}),
+            (None, "Bench commit", {"versions": images | {"bench": bench | {"dirty": True}}}),
+            ("suite/a", "Task file", {"task_file_sha256": "9" * 64}),
+            ("suite/a", "Hidden tests", {"task_hidden_sha256": "9" * 64}),
+            ("suite/a", "Repository base", {"task_base_sha256": "9" * 64}),
+            ("suite/a", "Task image", {"versions": images | {"image_id": "sha256:" + "9" * 64}}),
+            (
+                "suite/a",
+                "Grading image",
+                {"versions": images | {"grade_image_id": "sha256:" + "9" * 64}},
+            ),
+            ("suite/a", "Limit usd", {"watchdog": {"limits": limits | {"usd": 60}}}),
+            (
+                "suite/a",
+                "Limit window_budget",
+                {"watchdog": {"limits": limits | {"window_budget": 0.7}}},
+            ),
+            ("suite/a", "Prompt", {}),
+        ]
+        for task, label, change in cases:
+            with self.subTest(label=label, change=change):
+                self.setUp()
+                for repetition in (1, 2):
+                    self.write(with_setup(record(repetition=repetition)))
+                changed = with_setup(record(repetition=3), **change)
+                self.write(changed, "do it now" if label == "Prompt" else "do it")
+                s = self.setup_of()
+                found = self.differing(s)
+                self.assertEqual(list(found), [(task, label)])
+                self.assertEqual(
+                    list(found[(task, label)].values()),
+                    [["solo-suite-a-1", "solo-suite-a-2"], ["solo-suite-a-3"]],
+                )
+                self.assertEqual(self.missing(s), {})
+
+    def test_two_tasks_are_not_a_changed_setup(self):
+        for arm in ("solo", "team"):
+            for task, mark, usd in (("suite/a", "a", 30), ("suite/b", "b", 60)):
+                rec = with_setup(record(arm=arm, task=task), mark)
+                rec["watchdog"]["limits"]["usd"] = usd
+                self.write(rec, f"{arm}: do {task}")
+        s = self.setup_of()
+        self.assertEqual((self.differing(s), self.differing(s, "team"), s["across"]), ({}, {}, {}))
+        # The same change on one of the tasks does show, on that task only.
+        rec = with_setup(record(task="suite/b", repetition=2), "b", task_hidden_sha256="9" * 64)
+        rec["watchdog"]["limits"]["usd"] = 60
+        self.write(rec, "solo: do suite/b")
+        self.assertEqual(list(self.differing(self.setup_of())), [("suite/b", "Hidden tests")])
+
+    def test_arms_that_each_kept_to_a_different_setup_show_across_arms(self):
+        for arm in ("solo", "team"):
+            for repetition in (1, 2):
+                rec = with_setup(record(arm=arm, repetition=repetition))
+                if arm == "team":
+                    rec["arm_file_sha256"] = "8" * 64  # its own arm file and prompt: expected
+                    rec["task_hidden_sha256"] = "9" * 64
+                    rec["versions"]["bench"]["commit"] = "9" * 40
+                    rec["watchdog"]["limits"]["usd"] = 60
+                self.write(rec, arm)
+        s = self.setup_of()
+        self.assertEqual((self.differing(s), self.differing(s, "team")), ({}, {}))
+        self.assertEqual(
+            {task: [x["label"] for x in items] for task, items in s["across"].items()},
+            {"suite/a": ["Bench commit", "Hidden tests", "Limit usd"]},
+        )
+
+    def test_an_older_record_loads_as_not_recorded_never_as_a_difference(self):
+        self.write(with_setup(record(repetition=1)))
+        old = with_setup(record(repetition=2))
+        for key in ("arm_effort", "arm_file_sha256", "task_file_sha256", "task_hidden_sha256"):
+            del old[key]
+        del old["watchdog"]["limits"]["window_budget"]  # as before the window mode
+        self.write(old)
+        write_trial(self.root, record(repetition=3))  # no setup at all, and no prompt.md
+        s = self.setup_of()
+        self.assertEqual(self.differing(s), {})
+        self.assertEqual(
+            self.missing(s),
+            {
+                "Arm file": 2,
+                "Effort in the arm file": 2,
+                "Installed files": 1,
+                "Installed files' commits": 1,
+                "Claude Code's model": 1,
+                "Claude Code version": 1,
+                "Bench commit": 1,
+                "Task file": 2,
+                "Hidden tests": 2,
+                "Repository base": 1,
+                "Task image": 1,
+                "Grading image": 1,
+                "Prompt": 1,
+                "Limits": 1,
+                "Limit window_budget": 2,
+            },
+        )
+
+    def test_an_unset_effort_is_not_an_unrecorded_one(self):
+        self.write(with_setup(record(repetition=1), arm_effort={"claude": None, "codex": "low"}))
+        self.write(with_setup(record(arm="fake"), arm_effort={}))
+        arms = self.setup_of()["arms"]
+        for arm, want in (
+            ("solo", "claude: not set, codex: low"),
+            ("fake", "no model in the arm file"),
+        ):
+            (x,) = [x for x in arms[arm]["items"] if x["label"] == "Effort in the arm file"]
+            self.assertEqual([v for v, _ in x["values"]], [want])
+            self.assertEqual(x["missing"], [])
+
+    def test_items_a_runner_never_records_are_not_gaps(self):
+        rec = with_setup(record(runner="codex"), agent={})
+        rec["usage"]["codex"]["cli_versions"] = ["0.174.0"]
+        self.write(rec)
+        s = self.setup_of()
+        self.assertEqual(self.missing(s), {})
+        labels = [x["label"] for x in s["arms"]["solo"]["items"]]
+        self.assertIn("Codex version", labels)
+        self.assertNotIn("Claude Code version", labels)
+
+    def test_setup_fields_are_type_checked(self):
+        self.write(
+            with_setup(
+                record(),
+                arm_effort={"claude": ["high"]},
+                arm_file_sha256="/home/me/arm.yaml",
+                arm_install=[{"name": 7, "git": {"commit": "x", "dirty": []}}, 3],
+                task_hidden_sha256="A" * 64,
+                versions={"bench": {"commit": "5" * 40, "dirty": "no"}, "image_id": 1},
+                watchdog={"limits": {"usd": float("nan"), "wall_s": [1], "n": True}},
+            )
+        )
+        trials, _ = records.load_trials(self.root, records.find_runs(self.root, []))
+        (t,) = trials
+        for key in ("effort", "arm_file", "hidden", "bench", "image", "grade_image"):
+            self.assertIsNone(t.setup[key], key)
+        self.assertEqual(t.setup["install_commits"], "?: no known commit; ?: no known commit")
+        self.assertEqual(t.limits, {"usd": "nan", "wall_s": "?", "n": "True"})
+
+    def test_a_linked_prompt_is_not_read(self):
+        d = write_trial(self.root, with_setup(record()))
+        (self.root / "elsewhere.md").write_text("secret")
+        (d / "prompt.md").symlink_to(self.root / "elsewhere.md")
+        self.assertEqual(self.missing(self.setup_of()), {"Prompt": 1})
+
+
 class TimelineTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -708,6 +960,50 @@ class ReportTests(unittest.TestCase):
         self.assertIn("⚑ collect_error (agent), unscored", rest)  # the trial table
         self.assertIn("unscored: collect_error (harness)", rest)
 
+    def section_text(self, page: str, ident: str, after: str) -> str:
+        part = page[page.index(f'<section id="{ident}">') : page.index(f'<section id="{after}">')]
+        return markup.audit(part)[1]
+
+    def test_page_says_which_trials_ran_a_changed_setup(self):
+        for arm in ("solo", "team"):
+            for repetition in (1, 2, 3):
+                rec = with_setup(record(arm=arm, repetition=repetition))
+                if (arm, repetition) == ("team", 3):
+                    rec["arm_file_sha256"] = "abcdef" + "9" * 58
+                    rec["task_hidden_sha256"] = "9" * 64
+                    rec["versions"]["bench"]["dirty"] = True
+                if (arm, repetition) == ("solo", 1):
+                    del rec["arm_effort"]
+                write_trial(self.root, rec)
+        out = self.root / "r.html"
+        build(results_root=self.root, validation=self.tmp / "none", out=out)
+        page = out.read_text()
+        self.assertEqual(markup.audit(page)[0], [])
+        self.assertIn(
+            "The setup differed between trials: team (arm file, bench commit, hidden tests on "
+            "suite/a); across arms (bench commit on suite/a, hidden tests on suite/a). See Setup.",
+            self.section_text(page, "headline", "pareto"),
+        )
+        text = self.section_text(page, "setup", "grid")
+        self.assertIn("solo3the same in every trial, where recorded—effort in the arm file", text)
+        self.assertIn("team3differsthe bench had uncommitted changes in 1 trial", text)
+        self.assertIn("teamArm fileabcdef999999team-suite-a-3", text)
+        self.assertIn("teamArm file111111111111team-suite-a-1, team-suite-a-2", text)
+        self.assertIn('title="abcdef' + "9" * 58 + '"', page)  # the whole hash, on hover
+        ident = page.index('href="#t-5" title="team on suite/a')  # links to the trial's row
+        self.assertGreater(page.index('id="t-5"'), ident)
+
+    def test_page_says_nothing_of_the_setup_when_it_was_one(self):
+        for repetition in (1, 2):
+            write_trial(self.root, with_setup(record(repetition=repetition)))
+        out = self.root / "r.html"
+        build(results_root=self.root, validation=self.tmp / "none", out=out)
+        page = out.read_text()
+        self.assertNotIn("The setup differed", page)
+        text = self.section_text(page, "setup", "grid")
+        self.assertIn("solo2the same in every trial, where recorded—prompt (2 trials)", text)
+        self.assertNotIn("Differences", text)
+
     def test_hostile_strings_render_as_text(self):
         lint = {
             "status": "ok",
@@ -745,7 +1041,13 @@ class ReportTests(unittest.TestCase):
                     error=HOSTILE,
                 )
                 rec["trial_id"] = f"{HOSTILE[:12]}{len(arm)}-{repetition}"
-                rec["agent"] = {"final_message": HOSTILE + "\nBENCH-CLAIM: complete"}
+                rec["agent"] = {
+                    "final_message": HOSTILE + "\nBENCH-CLAIM: complete",
+                    "init": {"model": HOSTILE, "claude_code_version": f"{HOSTILE}{repetition}"},
+                }
+                rec["arm_effort"] = {"claude": HOSTILE}
+                rec["arm_install"] = [{"name": HOSTILE}]
+                rec["watchdog"] = {"limits": {HOSTILE: f"{repetition}{HOSTILE}"}}
                 rec["grade"]["features"] = {
                     "total": 2,
                     "accepted": 1,
