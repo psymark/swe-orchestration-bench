@@ -877,6 +877,12 @@ def headline_section(s: dict) -> Safe:
                 ".",
             )
         )
+    dirty = sum(arm["bench_dirty"] for arm in s["setup"]["arms"].values())
+    if dirty:
+        lead.append(
+            f" The bench had uncommitted changes in {plural(dirty, 'trial')}, which no hash "
+            "covers, so their setup may have differed unseen."
+        )
     rows = []
     for a in arms:
         m = vs.get(a["arm"], {})
@@ -1241,10 +1247,10 @@ HEX = re.compile(r"\b[0-9a-f]{40,64}\b")
 MAX_LISTED = 30  # trials named per value; the rest are counted
 
 
-def _short_hashes(value: str) -> str:
-    """For reading: hashes and commits cut to 12 digits. Values are compared whole, and the
-    page gives the whole value on hover."""
-    return HEX.sub(lambda m: m[0][:12], value)
+def _setup_value(value: str) -> Safe:
+    """A setup value with its hashes and commits cut to 12 digits for reading. Values are compared
+    whole, and the whole value shows on hover."""
+    return h("code", {"title": value}, HEX.sub(lambda m: m[0][:12], value))
 
 
 def _lower(label: str) -> str:
@@ -1256,12 +1262,13 @@ def _setup_groups(arm: dict) -> list[tuple[str | None, list[dict]]]:
     return [(None, arm["items"]), *arm["tasks"].items()]
 
 
-def _differing(groups: list[tuple[str | None, list[dict]]]) -> list[str]:
-    """What differed, one phrase per item: `arm file`, `task file on a/b`, `prompt on 3 tasks`."""
+def _differing(groups: list[tuple[str | None, list[dict]]], agent_chosen=False) -> list[str]:
+    """What differed, one phrase per item: `arm file`, `task file on a/b`, `prompt on 3 tasks`.
+    What an agent may have chosen itself is asked for apart: it isn't a changed setup."""
     where: dict[str, list[str]] = {}
     for task, items in groups:
         for x in items:
-            if x["differs"]:
+            if x["differs"] and x["agent_chosen"] == agent_chosen:
                 where.setdefault(_lower(x["label"]), []).extend([task] if task else [])
     out = []
     for label, on in where.items():
@@ -1284,14 +1291,16 @@ def _setup_changes(s: dict) -> list[str]:
 
 def _values_cell(x: dict) -> Safe:
     """An item's distinct values, with how many trials had each unless they all had the one."""
-    total = sum(len(ts) for _, ts in x["values"]) + len(x["missing"])
-    lines: list = []
-    for value, ts in x["values"]:
-        n = f" ({plural(len(ts), 'trial')})" if len(ts) < total else ""
-        lines.append(join(h("code", {"title": value}, short(_short_hashes(value), 160)), n))
-    if x["missing"]:
-        n = f" ({plural(len(x['missing']), 'trial')})" if len(x["missing"]) < total else ""
-        lines.append(h("span", {"class": "dim"}, f"not recorded{n}"))
+    groups = [(_setup_value(value), ts) for value, ts in x["values"]]
+    groups += [
+        (h("span", {"class": "dim"}, word), x[key])
+        for key, word in (("missing", "not recorded"), ("none", "none"))
+        if x[key]
+    ]
+    lines = [
+        join(what, f" ({plural(len(ts), 'trial')})" if len(groups) > 1 else "")
+        for what, ts in groups
+    ]
     return join(
         *[part for i, line in enumerate(lines) for part in ((h("br"), line) if i else (line,))]
     )
@@ -1318,6 +1327,7 @@ def setup_section(s: dict, ids: dict) -> Safe:
     for a in arm_order(s):
         arm = setup["arms"][a["arm"]]
         differing = _differing(_setup_groups(arm))
+        chosen = _differing(_setup_groups(arm), agent_chosen=True)
         missing: dict[str, set] = {}
         for task, items in _setup_groups(arm):
             where = f" on {task}" if task else ""
@@ -1328,12 +1338,15 @@ def setup_section(s: dict, ids: dict) -> Safe:
                     )
                 if x["differs"]:
                     for value, ts in x["values"]:
-                        cell = h("code", {"title": value}, short(_short_hashes(value), 160))
-                        changes.append([a["arm"] + where, x["label"], cell, _trial_list(ts, ids)])
+                        row = [a["arm"] + where, x["label"], _setup_value(value)]
+                        changes.append([*row, _trial_list(ts, ids)])
         if differing:
             word: object = h("strong", None, "differs")
+        elif arm["bench_dirty"]:
+            word = h("strong", None, "can't tell")
         else:
-            word = "the same in every trial" + (", where recorded" if missing else "")
+            word = "the same in every trial" + (f", except the {chosen[0]}" if chosen else "")
+            word += ", where recorded" if missing else ""
         if arm["bench_dirty"]:
             n = plural(arm["bench_dirty"], "trial")
             word = join(
@@ -1341,7 +1354,13 @@ def setup_section(s: dict, ids: dict) -> Safe:
             )
         gaps = [f"{label} ({plural(len(keys), 'trial')})" for label, keys in missing.items()]
         overview.append(
-            [a["arm"], a["trials"], word, ", ".join(differing) or DASH, ", ".join(gaps) or DASH]
+            [
+                a["arm"],
+                a["trials"],
+                word,
+                ", ".join(differing + chosen) or DASH,
+                ", ".join(gaps) or DASH,
+            ]
         )
         own = table(["What", "Value"], [[x["label"], _values_cell(x)] for x in arm["items"]])
         # One column per item; a limit that differs, or that some records lack, adds its own.
@@ -1355,23 +1374,25 @@ def setup_section(s: dict, ids: dict) -> Safe:
     for task, items in setup["across"].items():
         for x in items:
             for value, ts in x["values"]:
-                cell = h("code", {"title": value}, short(_short_hashes(value), 160))
                 arms = ", ".join(dict.fromkeys(t.arm for t in ts))
                 trials = join(f"{arms}: ", _trial_list(ts, ids))
-                changes.append([f"{task}, across arms", x["label"], cell, trials])
+                changes.append([f"{task}, across arms", x["label"], _setup_value(value), trials])
     return section(
         "Setup",
         h(
             "p",
             None,
             "What each trial ran with, from its record: the values the decision rule freezes "
-            "(§10.1, gate 2). Unscored trials are included. A task's files, images, limits and "
-            "prompt are compared task by task, so running two tasks is not a difference. Across "
-            "arms, the trials on a task are compared on its files, images and limits, and on the "
-            "bench commit. An agent can choose its subagents' models, so a difference in the "
-            "models that ran may be its own doing. Not recorded means that the record doesn't "
-            "hold the value, because it is older than the field or the trial ended before it was "
-            "known: it is never counted as a difference. Hover over a value to see it whole.",
+            "(§10.1, gate 2). Unscored trials are included. A task's files, images, own limits "
+            "and prompt are compared task by task, so running two tasks is not a difference. "
+            "Across arms, the trials on a task are compared on its files, images and limits, and "
+            "on the bench commit. The models that ran can differ with no change to the setup, "
+            "because an agent picks its subagents' models and a trial can end before it has used "
+            "them all, so that difference is listed but not counted. No hash covers a bench with "
+            "uncommitted changes, so its trials can't be called the same. Not recorded means "
+            "that the record doesn't hold the value, usually because it is older than the field "
+            "or the trial ended before the value was known: it is never counted as a difference. "
+            "Hover over a value to see its hashes whole.",
         ),
         table(
             ["Arm", "Trials", "Setup", "Differs between its trials", "Not recorded"],

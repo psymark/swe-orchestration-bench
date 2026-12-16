@@ -11,7 +11,7 @@ import math
 import os
 import re
 import stat
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 
@@ -44,6 +44,7 @@ UNSCORED = (
 )
 SCORED = ("completed", "crash", *KILLED)
 LINT_TOOLS = ("ruff", "mypy")
+LIMITS = tuple(f.name for f in fields(watchdog.Limits))
 WINDOWS = ("five_hour", "seven_day")
 
 
@@ -75,7 +76,10 @@ def dig(doc: object, *keys: str) -> object:
 def num(value: object, lo: float = 0.0, hi: float = 1e12) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    v = float(value)
+    try:
+        v = float(value)
+    except OverflowError:  # JSON integers have no size limit
+        return None
     return v if math.isfinite(v) and lo <= v <= hi else None
 
 
@@ -213,7 +217,7 @@ class TrialRow:
     # What the trial ran with (§10.1, gate 2), as {item: value}. None: the record doesn't hold it.
     # An item that can't apply to the trial is left out.
     setup: dict[str, str | None] = field(default_factory=dict)
-    limits: dict[str, str] | None = None  # the watchdog's limits, under their own names
+    limits: dict[str, str] | None = None  # the watchdog's limits, by name
     bench_dirty: bool = False  # the bench had uncommitted changes, which no hash covers
 
     @property
@@ -368,16 +372,20 @@ def _install_commits(value: object) -> str | None:
 
 
 def _limits(value: object) -> dict[str, str] | None:
+    """The watchdog's limits, by the names it gives them: any other name is ignored."""
     if not isinstance(value, dict):
         return None
     out = {}
-    for k, v in list(value.items())[:60]:
+    for k in LIMITS:
+        if k not in value:
+            continue
+        v = value[k]
         x = num(v, -1e15, 1e15)
         if x is not None:
-            out[clean(k, 40)] = str(int(x)) if x.is_integer() else repr(x)
+            out[k] = str(int(x)) if x.is_integer() else repr(x)
         else:
             scalar = isinstance(v, str | bool | int | float)
-            out[clean(k, 40)] = "none" if v is None else clean(v, 40) if scalar else "?"
+            out[k] = "none" if v is None else clean(v, 40) if scalar else "?"
     return out
 
 
@@ -394,6 +402,7 @@ def _setup(rec: dict, row: TrialRow) -> dict[str, str | None]:
         "install_commits": _install_commits(rec.get("arm_install")),
         "bench": f"{commit}{' (uncommitted changes)' if dirty else ''}" if known else None,
         "task_file": _sha256(rec.get("task_file_sha256")),
+        "spec": _sha256(rec.get("task_spec_sha256")),
         "hidden": _sha256(rec.get("task_hidden_sha256")),
         "base": _sha256(rec.get("task_base_sha256")),
         "image": _sha256(dig(versions, "image_id")),

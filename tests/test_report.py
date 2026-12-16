@@ -1,5 +1,6 @@
 """M4: `bench report` from synthetic records (no Docker, no model calls)."""
 
+import dataclasses
 import html
 import json
 import os
@@ -9,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bench import cli
+from bench import cli, watchdog
 from bench.report import build, markup, records, stats, summary, timeline
 from bench.report import html as report_html
 from bench.report.records import ReportError
@@ -116,6 +117,7 @@ def with_setup(rec: dict, task_mark: str = "a", **changes) -> dict:
                 }
             ],
             "task_file_sha256": task_mark * 64,
+            "task_spec_sha256": task_mark * 64,
             "task_base_sha256": task_mark * 64,
             "task_hidden_sha256": task_mark * 64,
             "versions": {
@@ -542,7 +544,8 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(arm["Claude Code version"], "2.1.340")
         self.assertEqual(arm["Models that ran"], "claude-sonnet-5-5")
         task = {x["label"]: x["values"][0][0] for x in s["arms"]["solo"]["tasks"]["suite/a"]}
-        self.assertEqual(task["Limits"], "usd 30, wall_s 900, window_budget none")
+        self.assertEqual(task["Task's limits"], "usd 30, wall_s 900")
+        self.assertEqual(arm["Run's limits"], "window_budget none")
 
     def test_every_frozen_item_shows_a_change_and_the_trials_that_had_it(self):
         bench = {"commit": "5" * 40, "dirty": False}
@@ -579,6 +582,7 @@ class SetupTests(unittest.TestCase):
             (None, "Bench commit", {"versions": images | {"bench": bench | {"commit": "9" * 40}}}),
             (None, "Bench commit", {"versions": images | {"bench": bench | {"dirty": True}}}),
             ("suite/a", "Task file", {"task_file_sha256": "9" * 64}),
+            ("suite/a", "Spec", {"task_spec_sha256": "9" * 64}),
             ("suite/a", "Hidden tests", {"task_hidden_sha256": "9" * 64}),
             ("suite/a", "Repository base", {"task_base_sha256": "9" * 64}),
             ("suite/a", "Task image", {"versions": images | {"image_id": "sha256:" + "9" * 64}}),
@@ -589,7 +593,7 @@ class SetupTests(unittest.TestCase):
             ),
             ("suite/a", "Limit usd", {"watchdog": {"limits": limits | {"usd": 60}}}),
             (
-                "suite/a",
+                None,
                 "Limit window_budget",
                 {"watchdog": {"limits": limits | {"window_budget": 0.7}}},
             ),
@@ -631,7 +635,7 @@ class SetupTests(unittest.TestCase):
                 rec = with_setup(record(arm=arm, repetition=repetition))
                 if arm == "team":
                     rec["arm_file_sha256"] = "8" * 64  # its own arm file and prompt: expected
-                    rec["task_hidden_sha256"] = "9" * 64
+                    rec["task_hidden_sha256"] = rec["task_spec_sha256"] = "9" * 64
                     rec["versions"]["bench"]["commit"] = "9" * 40
                     rec["watchdog"]["limits"]["usd"] = 60
                 self.write(rec, arm)
@@ -639,13 +643,76 @@ class SetupTests(unittest.TestCase):
         self.assertEqual((self.differing(s), self.differing(s, "team")), ({}, {}))
         self.assertEqual(
             {task: [x["label"] for x in items] for task, items in s["across"].items()},
-            {"suite/a": ["Bench commit", "Hidden tests", "Limit usd"]},
+            {"suite/a": ["Bench commit", "Spec", "Hidden tests", "Limit usd"]},
         )
+
+    def test_a_run_option_that_changed_between_tasks_shows(self):
+        # One command is typed per counted trial, task by task: a slip hides at a task boundary.
+        for task, mark, budget in (("suite/a", "a", 0.7), ("suite/b", "b", 0.5)):
+            rec = with_setup(record(task=task), mark)
+            rec["watchdog"]["limits"]["window_budget"] = budget
+            self.write(rec)
+        self.assertEqual(
+            self.differing(self.setup_of()),
+            {(None, "Limit window_budget"): {"0.5": ["solo-suite-b-1"], "0.7": ["solo-suite-a-1"]}},
+        )
+
+    def test_every_limit_the_watchdog_records_is_compared(self):
+        real = dataclasses.asdict(watchdog.Limits(wall_s=900, usd=30.0, stall_s=900))
+        for name, value in real.items():
+            with self.subTest(limit=name):
+                self.setUp()
+                self.write(with_setup(record(repetition=1), watchdog={"limits": real}))
+                other = real | {name: (value or 0) + 1}
+                self.write(with_setup(record(repetition=2), watchdog={"limits": other}))
+                labels = [label for _, label in self.differing(self.setup_of())]
+                self.assertEqual(labels, [f"Limit {name}"])
+
+    def test_codex_versions_are_compared_and_counted_against_every_trial(self):
+        def write(repetition: int, versions: list[str]) -> None:
+            rec = with_setup(record(repetition=repetition))
+            rec["usage"]["codex"]["cli_versions"] = versions
+            self.write(rec)
+
+        write(1, ["0.174.0"])
+        write(2, [])
+        (x,) = [
+            x for x in self.setup_of()["arms"]["solo"]["items"] if x["label"] == "Codex version"
+        ]
+        self.assertEqual((x["differs"], len(x["none"]), x["missing"]), (False, 1, []))
+        write(3, ["0.175.0"])
+        found = self.differing(self.setup_of())
+        self.assertEqual(
+            found,
+            {
+                (None, "Codex version"): {
+                    "0.174.0": ["solo-suite-a-1"],
+                    "0.175.0": ["solo-suite-a-3"],
+                }
+            },
+        )
+
+    def test_a_trial_without_usage_has_no_recorded_models(self):
+        rec = with_setup(record())
+        rec["usage"]["claude"]["tokens"] = {}
+        self.write(rec)
+        self.assertEqual(self.missing(self.setup_of()), {"Models that ran": 1})
+
+    def test_hostile_limits_neither_stop_the_report_nor_grow_it(self):
+        names = {f"x{i}": i for i in range(60)}
+        self.write(with_setup(record(), watchdog={"limits": {"usd": 10**400, "wall_s": 9} | names}))
+        rec = with_setup(record(repetition=2), wall_seconds=10**400)
+        self.write(rec)
+        trials, _ = records.load_trials(self.root, records.find_runs(self.root, []))
+        self.assertEqual(sorted(trials[0].limits), ["usd", "wall_s"])
+        self.assertIsNone(trials[1].wall_s)
 
     def test_an_older_record_loads_as_not_recorded_never_as_a_difference(self):
         self.write(with_setup(record(repetition=1)))
         old = with_setup(record(repetition=2))
-        for key in ("arm_effort", "arm_file_sha256", "task_file_sha256", "task_hidden_sha256"):
+        for key in ("arm_effort", "arm_file_sha256"):
+            del old[key]
+        for key in ("task_file_sha256", "task_spec_sha256", "task_hidden_sha256"):
             del old[key]
         del old["watchdog"]["limits"]["window_budget"]  # as before the window mode
         self.write(old)
@@ -663,12 +730,14 @@ class SetupTests(unittest.TestCase):
                 "Claude Code version": 1,
                 "Bench commit": 1,
                 "Task file": 2,
+                "Spec": 2,
                 "Hidden tests": 2,
                 "Repository base": 1,
                 "Task image": 1,
                 "Grading image": 1,
                 "Prompt": 1,
-                "Limits": 1,
+                "Task's limits": 1,
+                "Run's limits": 1,
                 "Limit window_budget": 2,
             },
         )
@@ -701,7 +770,10 @@ class SetupTests(unittest.TestCase):
                 record(),
                 arm_effort={"claude": ["high"]},
                 arm_file_sha256="/home/me/arm.yaml",
-                arm_install=[{"name": 7, "git": {"commit": "x", "dirty": []}}, 3],
+                arm_install=[
+                    {"name": 7, "git": {"commit": "x", "dirty": []}},
+                    {"name": "s", "git": {"commit": "4" * 40, "dirty": None}},
+                ],
                 task_hidden_sha256="A" * 64,
                 versions={"bench": {"commit": "5" * 40, "dirty": "no"}, "image_id": 1},
                 watchdog={"limits": {"usd": float("nan"), "wall_s": [1], "n": True}},
@@ -711,8 +783,11 @@ class SetupTests(unittest.TestCase):
         (t,) = trials
         for key in ("effort", "arm_file", "hidden", "bench", "image", "grade_image"):
             self.assertIsNone(t.setup[key], key)
-        self.assertEqual(t.setup["install_commits"], "?: no known commit; ?: no known commit")
-        self.assertEqual(t.limits, {"usd": "nan", "wall_s": "?", "n": "True"})
+        self.assertEqual(
+            t.setup["install_commits"],
+            "?: no known commit; s: " + "4" * 40 + " (clean or not: unknown)",
+        )
+        self.assertEqual(t.limits, {"usd": "nan", "wall_s": "?"})
 
     def test_a_linked_prompt_is_not_read(self):
         d = write_trial(self.root, with_setup(record()))
@@ -992,6 +1067,58 @@ class ReportTests(unittest.TestCase):
         self.assertIn('title="abcdef' + "9" * 58 + '"', page)  # the whole hash, on hover
         ident = page.index('href="#t-5" title="team on suite/a')  # links to the trial's row
         self.assertGreater(page.index('id="t-5"'), ident)
+
+    def page(self) -> str:
+        out = self.root / "r.html"
+        build(results_root=self.root, validation=self.tmp / "none", out=out)
+        page = out.read_text()
+        self.assertEqual(markup.audit(page)[0], [])
+        return page
+
+    def test_uncommitted_bench_changes_are_never_called_the_same(self):
+        for repetition in (1, 2):
+            rec = with_setup(record(repetition=repetition))
+            rec["versions"]["bench"]["dirty"] = True
+            write_trial(self.root, rec)
+        page = self.page()
+        self.assertIn(
+            "The bench had uncommitted changes in 2 trials, which no hash covers",
+            self.section_text(page, "headline", "pareto"),
+        )
+        text = self.section_text(page, "setup", "grid")
+        self.assertIn("solo2can't tellthe bench had uncommitted changes in 2 trials", text)
+        self.assertNotIn("solo2the same", text)
+
+    def test_models_the_agent_may_have_chosen_stay_out_of_the_headline(self):
+        for repetition in (1, 2):
+            rec = with_setup(record(repetition=repetition))
+            if repetition == 2:
+                toks = rec["usage"]["claude"]["tokens"]
+                toks["claude-haiku-5-5"] = toks["claude-sonnet-5-5"]
+            write_trial(self.root, rec)
+        page = self.page()
+        self.assertNotIn("setup differed", self.section_text(page, "headline", "pareto"))
+        text = self.section_text(page, "setup", "grid")
+        self.assertIn("the same in every trial, except the models that ran", text)
+        self.assertIn("soloModels that ranclaude-haiku-5-5, claude-sonnet-5-5solo-suite-a-2", text)
+
+    def test_differing_values_can_be_told_apart_on_the_page(self):
+        def skills(last: str) -> list[dict]:
+            names = ("skills/implementation-super-team", "skills/implementation-super-team-codex")
+            git = {"dirty": True}
+            return [
+                *({"name": n, "git": git | {"commit": "4" * 40}} for n in names),
+                {"name": "skills/codex-delegate", "git": git | {"commit": last * 40}},
+            ]
+
+        for repetition, last in ((1, "a"), (2, "b")):
+            write_trial(
+                self.root, with_setup(record(repetition=repetition), arm_install=skills(last))
+            )
+        text = self.section_text(self.page(), "setup", "grid")
+        for last in "ab":
+            self.assertIn(f"skills/codex-delegate: {last * 12} (uncommitted changes)solo-", text)
+        self.assertIn(f"{'a' * 12} (uncommitted changes) (1 trial)", text)  # in "every value"
 
     def test_page_says_nothing_of_the_setup_when_it_was_one(self):
         for repetition in (1, 2):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,7 +63,8 @@ class Task:
     image: str
     base_sha256: str
     file_sha256: str  # of task.yaml as parsed
-    hidden_sha256: str  # of hidden/, taken before its features file is read (see Trial._grade)
+    hidden_sha256: str  # of hidden/, taken before its features file is read
+    spec_sha256: str  # of spec.md as read
     wall_minutes: int
     grade: GradeCfg
     protected_paths: tuple[str, ...]
@@ -175,7 +177,8 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
     spec_path = safe_join(root, "spec.md")
     if spec_path.stat().st_size > MAX_SPEC_BYTES:
         raise FormatError(f"{spec_path}: larger than {MAX_SPEC_BYTES} bytes")
-    spec = spec_path.read_text(encoding="utf-8")
+    spec_bytes = spec_path.read_bytes()  # read once, so the hash is of the spec the agent gets
+    spec = spec_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     if verify_hash:
         actual = tree_sha256(root / "repo")
         if actual != base_sha256:
@@ -194,6 +197,7 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
         base_sha256,
         file_sha256,
         hidden_sha256,
+        hashlib.sha256(spec_bytes).hexdigest(),
         wall,
         GradeCfg(tuple(command), timeout_s, tuple(f2p), tuple(p2p), features, grade_image),
         protected,

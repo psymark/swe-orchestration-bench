@@ -353,6 +353,7 @@ class Trial:
                 "arm_effort": self.arm.effort,
                 "arm_file_sha256": self.arm.file_sha256,
                 "task_file_sha256": self.task.file_sha256,
+                "task_spec_sha256": self.task.spec_sha256,
                 "task_base_sha256": self.task.base_sha256,
                 "task_hidden_sha256": self.task.hidden_sha256,
             }
@@ -397,6 +398,9 @@ class Trial:
             }
             rec["arm_install_sha256"] = self.arm.install_hash()
             rec["arm_install"] = provenance.install_record(self.arm.install.items())
+            changed = self._changed_since_loading()
+            if changed:  # before the agent spends anything
+                raise SetupError(changed)
             self._prepare(spec)
             self._start_proxy(spec)
             rec.update(self._preflight(spec, seccomp_path))
@@ -496,6 +500,17 @@ class Trial:
             sandbox.cleanup(f"bench.trial={self.id}")
             if not self.opts.keep_raw:
                 shutil.rmtree(self.raw, ignore_errors=True)
+
+    def _changed_since_loading(self) -> str | None:
+        """Why the task's files are no longer the ones the record names, or None. One load serves
+        every trial of a run, so it may be hours old by the time repo/ and hidden/ are mounted."""
+        for d, loaded in (
+            (self.task.repo_dir, self.task.base_sha256),
+            (self.task.hidden_dir, self.task.hidden_sha256),
+        ):
+            if tree_sha256(d) != loaded:
+                return f"the task's {d.name}/ changed after the task was loaded"
+        return None
 
     def _prepare(self, spec: RunnerSpec) -> None:
         seed = self.raw / "seed"
@@ -755,10 +770,9 @@ class Trial:
         return dest
 
     def _grade(self, collected: Path) -> dict:
-        # The task may have been loaded hours ago. Its hidden tests must still be the ones the
-        # record names, and the ones its features file was read from.
-        if tree_sha256(self.task.hidden_dir) != self.task.hidden_sha256:
-            raise BenchError("the hidden tests changed after the task was loaded")
+        changed = self._changed_since_loading()
+        if changed:
+            raise BenchError(changed)
         cfg = {
             "command": list(self.task.grade.command),
             "timeout_s": self.task.grade.timeout_s,

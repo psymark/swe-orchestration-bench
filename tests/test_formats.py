@@ -242,6 +242,13 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(
             (after.file_sha256, after.base_sha256), (before.file_sha256, before.base_sha256)
         )
+        spec = (root / "spec.md").read_bytes()
+        self.assertEqual(before.spec_sha256, hashlib.sha256(spec).hexdigest())
+        (root / "spec.md").write_bytes(b"One.\r\nTwo.\n")
+        changed = load_task(root)
+        self.assertEqual(changed.spec, "One.\nTwo.\n")
+        self.assertEqual(changed.spec_sha256, hashlib.sha256(b"One.\r\nTwo.\n").hexdigest())
+        (root / "spec.md").write_bytes(spec)
         edited = data.replace(b"wall_minutes: 15", b"wall_minutes: 16")
         with mock.patch("bench.data._read_bytes", side_effect=[edited, data]):
             t = load_task(root)

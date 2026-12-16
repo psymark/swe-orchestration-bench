@@ -70,6 +70,9 @@ class TrialTests(unittest.TestCase):
                 "task_file_sha256": hashlib.sha256(
                     (task.root / "task.yaml").read_bytes()
                 ).hexdigest(),
+                "task_spec_sha256": hashlib.sha256(
+                    (task.root / "spec.md").read_bytes()
+                ).hexdigest(),
                 "task_base_sha256": tree_sha256(task.repo_dir),
                 "task_hidden_sha256": tree_sha256(task.hidden_dir),
             },
@@ -78,16 +81,55 @@ class TrialTests(unittest.TestCase):
         self.assertNotIn(str(REPO_ROOT), json.dumps(rec))
         self.assertNotIn(arm.source.name, json.dumps(rec))
 
-    def test_hidden_tests_that_changed_since_loading_do_not_grade(self):
+    def copied_task(self) -> Path:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "suite" / "hello"
         shutil.copytree(REPO_ROOT / "tasks" / "starter" / "hello", root)
         self.trial.task = load_task(root)
-        (root / "hidden" / "extra.py").write_text("assert True\n")
+        return root
+
+    def test_a_task_that_changed_since_loading_is_not_graded(self):
+        for part in ("hidden", "repo"):
+            with self.subTest(part=part):
+                root = self.copied_task()
+                (root / part / "extra.py").write_text("assert True\n")
+                with (
+                    mock.patch.object(
+                        sandbox, "volume_create", side_effect=AssertionError("graded")
+                    ),
+                    self.assertRaisesRegex(BenchError, f"{part}/ changed"),
+                ):
+                    trial.Trial._grade(self.trial, self.trial.raw)
+
+    def test_an_unchanged_task_is_graded(self):
+        self.copied_task()
+        self.trial.raw.mkdir()
+        (self.trial.raw / "patch.diff").write_text("")
+        self.trial.image_ref = self.trial.grade_ref = "img"
+        self.trial.files = ""
+        out = self.trial.raw / "stdout"
+        out.write_text(json.dumps({"tests": [], "seconds": 1}))
+        ran = (sandbox.RunResult(0, False, 1.0, 0, False), out, out)
         with (
-            mock.patch.object(sandbox, "volume_create", side_effect=AssertionError("graded")),
-            self.assertRaisesRegex(BenchError, "hidden tests changed"),
+            mock.patch.object(sandbox, "volume_create"),
+            mock.patch.object(self.trial, "_offline", return_value=("n", [])),
+            mock.patch.object(self.trial, "_run", return_value=ran) as run,
+            mock.patch.object(trial.grade, "grade_result", return_value={"resolved": False}),
         ):
-            trial.Trial._grade(self.trial, self.trial.raw)
+            graded = trial.Trial._grade(self.trial, self.trial.raw)
+        run.assert_called_once()
+        self.assertEqual(graded["grade"], {"resolved": False, "grader_seconds": 1})
+
+    def test_a_task_that_changed_before_the_trial_costs_no_agent_usage(self):
+        # `--repetitions 3` loads the task once: an edit during the first trial reaches the rest.
+        for part in ("hidden", "repo"):
+            with self.subTest(part=part):
+                self.setUp()
+                root = self.copied_task()
+                (root / part / "extra.py").write_text("assert True\n")
+                rec = self.assert_unscored("setup_error")
+                self.assertIn(f"{part}/ changed", rec["error"])
+                self.trial._prepare.assert_not_called()
+                self.trial._agent.assert_not_called()
 
     def assert_unscored(self, reason):
         rec = self.trial.run()
