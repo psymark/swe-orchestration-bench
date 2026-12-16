@@ -1,7 +1,10 @@
 """Exercise the trial state transitions without Docker, credentials or a real agent."""
 
+import dataclasses
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -10,9 +13,9 @@ from pathlib import Path
 from unittest import mock
 
 from bench import sandbox, selftest, trial
-from bench.arm import load_arm
-from bench.errors import BenchError, UnsafePathError
-from bench.paths import REPO_ROOT
+from bench.arm import ModelCfg, load_arm
+from bench.errors import BenchError, SetupError, UnsafePathError
+from bench.paths import REPO_ROOT, tree_sha256
 from bench.task import load_task
 
 
@@ -51,6 +54,82 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(rec["exit_reason"], "completed")
         self.trial._grade.assert_called_once()
         self.cleanup.assert_called_once_with(f"bench.trial={self.trial.id}")
+
+    def test_record_names_the_setup_by_hash_even_when_the_trial_never_starts(self):
+        arm, task = self.trial.arm, self.trial.task
+        self.trial.arm = dataclasses.replace(
+            arm, claude=ModelCfg("m", "high"), codex=ModelCfg("m", None)
+        )
+        trial.images.resolve.side_effect = SetupError("no image")
+        rec = self.assert_unscored("setup_error")
+        self.assertEqual(rec["arm_effort"], {"claude": "high", "codex": None})
+        self.assertEqual(
+            {k: rec[k] for k in rec if k.endswith("_sha256")},
+            {
+                "arm_file_sha256": hashlib.sha256(arm.source.read_bytes()).hexdigest(),
+                "task_file_sha256": hashlib.sha256(
+                    (task.root / "task.yaml").read_bytes()
+                ).hexdigest(),
+                "task_spec_sha256": hashlib.sha256(
+                    (task.root / "spec.md").read_bytes()
+                ).hexdigest(),
+                "task_base_sha256": tree_sha256(task.repo_dir),
+                "task_hidden_sha256": tree_sha256(task.hidden_dir),
+            },
+        )
+        # Results may be shared, and a personal arm file's path is private.
+        self.assertNotIn(str(REPO_ROOT), json.dumps(rec))
+        self.assertNotIn(arm.source.name, json.dumps(rec))
+
+    def copied_task(self) -> Path:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "suite" / "hello"
+        shutil.copytree(REPO_ROOT / "tasks" / "starter" / "hello", root)
+        self.trial.task = load_task(root)
+        return root
+
+    def test_a_task_that_changed_since_loading_is_not_graded(self):
+        for part in ("hidden", "repo"):
+            with self.subTest(part=part):
+                root = self.copied_task()
+                (root / part / "extra.py").write_text("assert True\n")
+                with (
+                    mock.patch.object(
+                        sandbox, "volume_create", side_effect=AssertionError("graded")
+                    ),
+                    self.assertRaisesRegex(BenchError, f"{part}/ changed"),
+                ):
+                    trial.Trial._grade(self.trial, self.trial.raw)
+
+    def test_an_unchanged_task_is_graded(self):
+        self.copied_task()
+        self.trial.raw.mkdir()
+        (self.trial.raw / "patch.diff").write_text("")
+        self.trial.image_ref = self.trial.grade_ref = "img"
+        self.trial.files = ""
+        out = self.trial.raw / "stdout"
+        out.write_text(json.dumps({"tests": [], "seconds": 1}))
+        ran = (sandbox.RunResult(0, False, 1.0, 0, False), out, out)
+        with (
+            mock.patch.object(sandbox, "volume_create"),
+            mock.patch.object(self.trial, "_offline", return_value=("n", [])),
+            mock.patch.object(self.trial, "_run", return_value=ran) as run,
+            mock.patch.object(trial.grade, "grade_result", return_value={"resolved": False}),
+        ):
+            graded = trial.Trial._grade(self.trial, self.trial.raw)
+        run.assert_called_once()
+        self.assertEqual(graded["grade"], {"resolved": False, "grader_seconds": 1})
+
+    def test_a_task_that_changed_before_the_trial_costs_no_agent_usage(self):
+        # `--repetitions 3` loads the task once: an edit during the first trial reaches the rest.
+        for part in ("hidden", "repo"):
+            with self.subTest(part=part):
+                self.setUp()
+                root = self.copied_task()
+                (root / part / "extra.py").write_text("assert True\n")
+                rec = self.assert_unscored("setup_error")
+                self.assertIn(f"{part}/ changed", rec["error"])
+                self.trial._prepare.assert_not_called()
+                self.trial._agent.assert_not_called()
 
     def assert_unscored(self, reason):
         rec = self.trial.run()

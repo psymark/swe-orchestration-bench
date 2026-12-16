@@ -33,7 +33,7 @@ from typing import BinaryIO
 from bench import codex_auth, grade, images, pricing, provenance, sandbox, watchdog
 from bench.arm import INSTALL_SKIP, Arm
 from bench.errors import BenchError, CollectRefused, SetupError, UnsafePathError
-from bench.paths import REPO_ROOT, tree_files
+from bench.paths import REPO_ROOT, tree_files, tree_sha256
 from bench.probes import super_team
 from bench.runners import claude_code, codex, command, fake
 from bench.runners.base import RunnerSpec
@@ -347,6 +347,15 @@ class Trial:
                 "arm": self.arm.id,
                 "runner": self.arm.runner,
                 "started_at": started,
+                # The setup as loaded, so even a trial that fails to start names it (DESIGN §4,
+                # §10.1 gate 2). Hashes only: results may be shared, and a personal arm file
+                # names private paths. An effort of null means the arm file sets none.
+                "arm_effort": self.arm.effort,
+                "arm_file_sha256": self.arm.file_sha256,
+                "task_file_sha256": self.task.file_sha256,
+                "task_spec_sha256": self.task.spec_sha256,
+                "task_base_sha256": self.task.base_sha256,
+                "task_hidden_sha256": self.task.hidden_sha256,
             }
         )
         spec: RunnerSpec | None = None
@@ -389,7 +398,9 @@ class Trial:
             }
             rec["arm_install_sha256"] = self.arm.install_hash()
             rec["arm_install"] = provenance.install_record(self.arm.install.items())
-            rec["task_base_sha256"] = self.task.base_sha256
+            changed = self._changed_since_loading()
+            if changed:  # before the agent spends anything
+                raise SetupError(changed)
             self._prepare(spec)
             self._start_proxy(spec)
             rec.update(self._preflight(spec, seccomp_path))
@@ -489,6 +500,17 @@ class Trial:
             sandbox.cleanup(f"bench.trial={self.id}")
             if not self.opts.keep_raw:
                 shutil.rmtree(self.raw, ignore_errors=True)
+
+    def _changed_since_loading(self) -> str | None:
+        """Why the task's files are no longer the ones the record names, or None. One load serves
+        every trial of a run, so it may be hours old by the time repo/ and hidden/ are mounted."""
+        for d, loaded in (
+            (self.task.repo_dir, self.task.base_sha256),
+            (self.task.hidden_dir, self.task.hidden_sha256),
+        ):
+            if tree_sha256(d) != loaded:
+                return f"the task's {d.name}/ changed after the task was loaded"
+        return None
 
     def _prepare(self, spec: RunnerSpec) -> None:
         seed = self.raw / "seed"
@@ -748,6 +770,9 @@ class Trial:
         return dest
 
     def _grade(self, collected: Path) -> dict:
+        changed = self._changed_since_loading()
+        if changed:
+            raise BenchError(changed)
         cfg = {
             "command": list(self.task.grade.command),
             "timeout_s": self.task.grade.timeout_s,

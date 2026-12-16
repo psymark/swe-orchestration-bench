@@ -112,6 +112,33 @@ class ArmTests(unittest.TestCase):
         )
         self.assertTrue(arm.uses_codex)
 
+    def test_effort_says_when_the_arm_file_sets_none(self):
+        head = "id: a\nrunner: claude-code\n"
+        for blocks, want in (
+            ("claude: {model: m, effort: high}\n", {"claude": "high"}),
+            ("claude: {model: m}\n", {"claude": None}),
+            (
+                "claude: {model: m, effort: max}\ncodex: {model: m}\n",
+                {"claude": "max", "codex": None},
+            ),
+        ):
+            with self.subTest(blocks=blocks):
+                self.assertEqual(load_arm(self.write(head + blocks)).effort, want)
+        noop = load_arm(REPO_ROOT / "tasks" / "security" / "arms" / "fake-noop.yaml")
+        self.assertEqual(noop.effort, {})
+
+    def test_file_hash_covers_the_bytes_that_were_parsed(self):
+        text = "id: a\nrunner: claude-code\nclaude: {model: m}\n"
+        path = self.write(text)
+        self.assertEqual(load_arm(path).file_sha256, hashlib.sha256(text.encode()).hexdigest())
+        self.write(text + "# only a comment\n")
+        self.assertNotEqual(load_arm(path).file_sha256, hashlib.sha256(text.encode()).hexdigest())
+        # An edit during loading: whichever version was parsed is the one the hash names.
+        first = text.replace("id: a", "id: first").encode()
+        with mock.patch("bench.data._read_bytes", side_effect=[first, b"id: second\n"]):
+            arm = load_arm(path)
+        self.assertEqual((arm.id, arm.file_sha256), ("first", hashlib.sha256(first).hexdigest()))
+
     def test_rejections(self):
         for text in (
             "id: a\nrunner: nope\n",
@@ -202,6 +229,30 @@ class TaskTests(unittest.TestCase):
         t = load_task(REPO_ROOT / "tasks" / "starter" / "hello")
         self.assertEqual(t.ref, "starter/hello")
         self.assertEqual(t.protected_paths, ("tests",))
+
+    def test_task_file_and_hidden_tests_are_hashed_apart_from_the_base(self):
+        root = self.copy_hello()
+        before = load_task(root)
+        data = (root / "task.yaml").read_bytes()
+        self.assertEqual(before.file_sha256, hashlib.sha256(data).hexdigest())
+        self.assertEqual(before.hidden_sha256, tree_sha256(root / "hidden"))
+        (root / "hidden" / "extra.py").write_text("assert True\n")
+        after = load_task(root)
+        self.assertNotEqual(after.hidden_sha256, before.hidden_sha256)
+        self.assertEqual(
+            (after.file_sha256, after.base_sha256), (before.file_sha256, before.base_sha256)
+        )
+        spec = (root / "spec.md").read_bytes()
+        self.assertEqual(before.spec_sha256, hashlib.sha256(spec).hexdigest())
+        (root / "spec.md").write_bytes(b"One.\r\nTwo.\n")
+        changed = load_task(root)
+        self.assertEqual(changed.spec, "One.\nTwo.\n")
+        self.assertEqual(changed.spec_sha256, hashlib.sha256(b"One.\r\nTwo.\n").hexdigest())
+        (root / "spec.md").write_bytes(spec)
+        edited = data.replace(b"wall_minutes: 15", b"wall_minutes: 16")
+        with mock.patch("bench.data._read_bytes", side_effect=[edited, data]):
+            t = load_task(root)
+        self.assertEqual((t.wall_minutes, t.file_sha256), (16, hashlib.sha256(edited).hexdigest()))
 
     def test_hash_mismatch_refused(self):
         root = self.copy_hello()

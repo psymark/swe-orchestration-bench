@@ -5,12 +5,13 @@ the results directory without following links, never through a path a record nam
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import math
 import os
 import re
 import stat
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 
@@ -20,7 +21,10 @@ from bench.usage import _jsonl
 
 RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
 VERSION_RE = re.compile(r"[0-9]{4}-[0-9]{2}")
+SHA256_RE = re.compile(r"(sha256:)?[0-9a-f]{64}")
+COMMIT_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 MAX_RECORD = 16 << 20
+MAX_PROMPT = 4 << 20  # a spec (256 KiB) and an arm file's `invoke` (1 MiB) at most
 MAX_TRIALS = 20_000
 # Runs the self-test and task validation write: not comparisons, so not reported by default.
 SKIP_PREFIXES = ("selftest-", "validate-")
@@ -40,6 +44,7 @@ UNSCORED = (
 )
 SCORED = ("completed", "crash", *KILLED)
 LINT_TOOLS = ("ruff", "mypy")
+LIMITS = tuple(f.name for f in fields(watchdog.Limits))
 WINDOWS = ("five_hour", "seven_day")
 
 
@@ -71,7 +76,10 @@ def dig(doc: object, *keys: str) -> object:
 def num(value: object, lo: float = 0.0, hi: float = 1e12) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    v = float(value)
+    try:
+        v = float(value)
+    except OverflowError:  # JSON integers have no size limit
+        return None
     return v if math.isfinite(v) and lo <= v <= hi else None
 
 
@@ -206,6 +214,11 @@ class TrialRow:
     collect_cause: str = ""  # "agent" or "harness" for a collect_error; "" before it was recorded
     window_mode: bool = False  # run with a window budget (§5.2)
     quota_stop: str = ""  # for a quota stop: "start" or "during"; "" before it was recorded
+    # What the trial ran with (§10.1, gate 2), as {item: value}. None: the record doesn't hold it.
+    # An item that can't apply to the trial is left out.
+    setup: dict[str, str | None] = field(default_factory=dict)
+    limits: dict[str, str] | None = None  # the watchdog's limits, by name
+    bench_dirty: bool = False  # the bench had uncommitted changes, which no hash covers
 
     @property
     def key(self) -> tuple[str, str]:
@@ -324,6 +337,97 @@ def _probe(rec: dict) -> dict | None:
     return {"runs": runs, "unreadable": count(st.get("unreadable")) or 0}
 
 
+def _sha256(value: object) -> str | None:
+    return value if isinstance(value, str) and SHA256_RE.fullmatch(value) else None
+
+
+def _effort(value: object) -> str | None:
+    """The arm file's effort per model block. A block without one says so, which an older record,
+    with no `arm_effort` at all, can't."""
+    if not isinstance(value, dict):
+        return None
+    out = []
+    for block in ("claude", "codex"):
+        if block in value:
+            effort = value[block]
+            if effort is not None and not isinstance(effort, str):
+                return None
+            out.append(f"{block}: {'not set' if effort is None else clean(effort, 20)}")
+    return ", ".join(out) or "no model in the arm file"
+
+
+def _install_commits(value: object) -> str | None:
+    if not isinstance(value, list):
+        return None
+    out = []
+    for item in value[:100]:
+        commit, dirty = dig(item, "git", "commit"), dig(item, "git", "dirty")
+        known = isinstance(commit, str) and COMMIT_RE.fullmatch(commit)
+        state = " (uncommitted changes)" if dirty is True else ""
+        if not isinstance(dirty, bool):
+            state = " (clean or not: unknown)"
+        name = text(dig(item, "name"), 120) or "?"
+        out.append(f"{name}: {commit + state if known else 'no known commit'}")
+    return "; ".join(out) or "nothing installed"
+
+
+def _limits(value: object) -> dict[str, str] | None:
+    """The watchdog's limits, by the names it gives them: any other name is ignored."""
+    if not isinstance(value, dict):
+        return None
+    out = {}
+    for k in LIMITS:
+        if k not in value:
+            continue
+        v = value[k]
+        x = num(v, -1e15, 1e15)
+        if x is not None:
+            out[k] = str(int(x)) if x.is_integer() else repr(x)
+        else:
+            scalar = isinstance(v, str | bool | int | float)
+            out[k] = "none" if v is None else clean(v, 40) if scalar else "?"
+    return out
+
+
+def _setup(rec: dict, row: TrialRow) -> dict[str, str | None]:
+    """What gate 2 of the decision rule freezes (§10.1), but for the limits."""
+    versions = rec.get("versions")
+    commit, dirty = dig(versions, "bench", "commit"), dig(versions, "bench", "dirty")
+    known = isinstance(commit, str) and COMMIT_RE.fullmatch(commit) and isinstance(dirty, bool)
+    prompt = read_file(row.dir / "prompt.md", MAX_PROMPT)
+    out = {
+        "arm_file": _sha256(rec.get("arm_file_sha256")),
+        "effort": _effort(rec.get("arm_effort")),
+        "install": _sha256(rec.get("arm_install_sha256")),
+        "install_commits": _install_commits(rec.get("arm_install")),
+        "bench": f"{commit}{' (uncommitted changes)' if dirty else ''}" if known else None,
+        "task_file": _sha256(rec.get("task_file_sha256")),
+        "spec": _sha256(rec.get("task_spec_sha256")),
+        "hidden": _sha256(rec.get("task_hidden_sha256")),
+        "base": _sha256(rec.get("task_base_sha256")),
+        "image": _sha256(dig(versions, "image_id")),
+        "grade_image": _sha256(dig(versions, "grade_image_id")),
+        "prompt": hashlib.sha256(prompt).hexdigest() if prompt is not None else None,
+    }
+    # Only Claude Code names its model and version at the start, and only a trial that used Codex
+    # names a Codex version. Elsewhere their absence isn't a gap in the record.
+    codex_versions = strings(dig(rec, "usage", "codex", "cli_versions"), 40, 20)
+    models = sorted({m for toks in row.tokens.values() for m in toks})
+    for key, value, expected_of in (
+        ("claude_model", text(dig(rec, "agent", "init", "model"), 100), ("claude-code",)),
+        (
+            "claude_cli",
+            text(dig(rec, "agent", "init", "claude_code_version"), 40),
+            ("claude-code",),
+        ),
+        ("codex_cli", ", ".join(sorted(codex_versions)) or None, ("codex",)),
+        ("models", ", ".join(models) or None, ("claude-code", "codex")),
+    ):
+        if value is not None or row.runner in expected_of:
+            out[key] = value
+    return out
+
+
 def _exit_reason(value: object) -> str:
     reason = text(value, 40) or "unknown"
     return watchdog.OLD_EXIT_REASONS.get(reason, reason)
@@ -414,6 +518,9 @@ def parse_record(rec: dict, trial_dir: Path, rel: str) -> TrialRow:
     row.final_message = text(dig(rec, "agent", "final_message"), 2000) or ""
     row.error = text(rec.get("error"), 500) or ""
     row.kill_detail = text(dig(rec, "watchdog", "kill_detail"), 200) or ""
+    row.setup = _setup(rec, row)
+    row.limits = _limits(dig(rec, "watchdog", "limits"))
+    row.bench_dirty = dig(rec, "versions", "bench", "dirty") is True
     return row
 
 
@@ -463,8 +570,8 @@ def find_runs(root: Path, names: list[str]) -> list[Path]:
     )
 
 
-def read_json(path: Path, limit: int = MAX_RECORD) -> object:
-    """A small regular file's JSON, opened without following a link."""
+def read_file(path: Path, limit: int) -> bytes | None:
+    """A small regular file's bytes, opened without following a link."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -473,7 +580,13 @@ def read_json(path: Path, limit: int = MAX_RECORD) -> object:
         st = os.fstat(f.fileno())
         if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
             return None
-        data = f.read(limit + 1)
+        return f.read(limit)
+
+
+def read_json(path: Path, limit: int = MAX_RECORD) -> object:
+    data = read_file(path, limit)
+    if data is None:
+        return None
     try:
         return json.loads(data)
     except (ValueError, RecursionError):

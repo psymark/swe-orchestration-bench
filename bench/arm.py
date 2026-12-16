@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from bench.data import Fields, load_yaml_mapping
+from bench.data import Fields, load_yaml_hashed
 from bench.errors import FormatError, UnsafePathError
 from bench.paths import REPO_ROOT, tree_files, tree_sha256, tree_size
 
@@ -73,11 +73,18 @@ class Arm:
     fake_script: Path | None = None
     probes: tuple[str, ...] = ()
     command: tuple[str, ...] = ()  # runner command: argv run in /work/repo, prompt on stdin
+    file_sha256: str | None = None  # of the arm file as parsed; None for an arm made in code
 
     @property
     def uses_codex(self) -> bool:
         """True if `codex` is usable in the trial: such arms get the Codex seccomp profile."""
         return self.runner == "codex" or self.codex is not None
+
+    @property
+    def effort(self) -> dict[str, str | None]:
+        """The effort of each model block in the arm file, None where the block sets none."""
+        blocks = {"claude": self.claude, "codex": self.codex}
+        return {name: cfg.effort for name, cfg in blocks.items() if cfg is not None}
 
     def install_hash(self) -> str:
         h = hashlib.sha256()
@@ -141,7 +148,8 @@ def _install_path(where: str, arm_dir: Path, raw: str) -> Path:
 
 def load_arm(path: Path) -> Arm:
     path = path.resolve()
-    f = Fields(str(path), load_yaml_mapping(path))
+    doc, file_sha256 = load_yaml_hashed(path)
+    f = Fields(str(path), doc)
     arm_id = f.str("id")
     runner = f.str("runner")
     if not ID_RE.match(arm_id):
@@ -218,7 +226,19 @@ def load_arm(path: Path) -> Arm:
         raise FormatError(f"{path}: fake: is only for runner fake")
     if (runner == "command") != bool(command):
         raise FormatError(f"{path}: runner command needs command: [argv…], and only it takes one")
-    return Arm(arm_id, runner, path, claude, codex, install, invoke, fake_script, probes, command)
+    return Arm(
+        arm_id,
+        runner,
+        path,
+        claude,
+        codex,
+        install,
+        invoke,
+        fake_script,
+        probes,
+        command,
+        file_sha256,
+    )
 
 
 def find_arm(ref: str) -> Path:

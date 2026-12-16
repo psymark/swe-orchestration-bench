@@ -12,11 +12,12 @@ resolve (§7), and its features accepted and tests passed keep what the tests ac
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import combinations
 
 from bench.report import stats
-from bench.report.records import LINT_TOOLS, TrialRow
+from bench.report.records import LIMITS, LINT_TOOLS, TrialRow
 from bench.report.timeline import Timeline
 
 # The built-in arms (§2), in the order the report prefers one as the default baseline.
@@ -349,6 +350,119 @@ def process_by_arm(rows: list[dict]) -> dict[str, dict]:
     return out
 
 
+# What gate 2 of the decision rule freezes (§10.1): {key in TrialRow.setup: label}. The limits are
+# compared besides these, each on its own.
+ARM_SETUP = {
+    "arm_file": "Arm file",
+    "effort": "Effort in the arm file",
+    "install": "Installed files",
+    "install_commits": "Installed files' commits",
+    "claude_model": "Claude Code's model",
+    "claude_cli": "Claude Code version",
+    "codex_cli": "Codex version",
+    "models": "Models that ran",
+    "bench": "Bench commit",
+}
+TASK_SETUP = {
+    "task_file": "Task file",
+    "spec": "Spec",
+    "hidden": "Hidden tests",
+    "base": "Repository base",
+    "image": "Task image",
+    "grade_image": "Grading image",
+}
+# The models that ran can differ with no change to the setup: an agent picks its subagents' models,
+# and a trial that ends early may not have used them all yet.
+AGENT_CHOSEN = "models"
+# The limits a task file sets (watchdog.Limits.for_task). The others come from the options of
+# `bench run` or from the bench itself, so they are the same for every task.
+TASK_LIMITS = ("usd", "wall_s", "stall_s", "disk_bytes")
+
+
+def distinct(
+    label: str,
+    trials: list[TrialRow],
+    read: Callable[[TrialRow], str | None],
+    none: list[TrialRow] | None = None,
+) -> dict:
+    """One setup item's distinct values over some trials, the most common first, the trials whose
+    record doesn't hold it (never a difference), and the ones it doesn't apply to (`none`)."""
+    values: dict[str, list[TrialRow]] = defaultdict(list)
+    missing = []
+    for t in trials:
+        v = read(t)
+        if v is None:
+            missing.append(t)
+        else:
+            values[v].append(t)
+    return {
+        "label": label,
+        "values": sorted(values.items(), key=lambda kv: (-len(kv[1]), kv[0])),
+        "missing": missing,
+        "none": none or [],
+        "differs": len(values) > 1,
+        "agent_chosen": False,
+    }
+
+
+def setup_items(trials: list[TrialRow], items: dict[str, str]) -> list[dict]:
+    out = []
+    for key, label in items.items():
+        on = [t for t in trials if key in t.setup]
+        if on:
+            none = [t for t in trials if key not in t.setup]
+            x = distinct(label, on, lambda t, k=key: t.setup[k], none)
+            out.append(x | {"agent_chosen": key == AGENT_CHOSEN})
+    return out
+
+
+def limit_items(trials: list[TrialRow], label: str, names: list[str]) -> list[dict]:
+    """The named limits that every trial recorded with one value, as one item, then each of the
+    others. An older record lacks the limits added since: not recorded, so not a difference."""
+    unrecorded = sum(t.limits is None for t in trials)
+    same, apart = [], []
+    for n in names:
+        if not any(n in (t.limits or {}) for t in trials):
+            continue
+        x = distinct(f"Limit {n}", trials, lambda t, n=n: (t.limits or {}).get(n))
+        if x["differs"] or len(x["missing"]) > unrecorded:
+            apart.append(x)
+        else:
+            same.append(f"{n} {x['values'][0][0]}")
+    text = ", ".join(same) or "none the same in every trial"
+    return [distinct(label, trials, lambda t: text if t.limits is not None else None), *apart]
+
+
+def setup_summary(by_arm: dict[str, list[TrialRow]], tasks: list[str]) -> dict:
+    """Did an arm's trials all run the same setup (§10.1, gate 2)? The arm's own items and the
+    run's limits are compared over all its trials, and a task's items, the prompt included, only
+    among the arm's trials on that task. `across` then compares each task's items, every limit and
+    the bench commit over every arm's trials on the task, because two arms that each kept to one
+    setup may have had two."""
+    run_limits = [n for n in LIMITS if n not in TASK_LIMITS]
+    arms = {}
+    across: dict[str, list[dict]] = {}
+    for arm, mine in by_arm.items():
+        per_task = {}
+        for task in tasks:
+            on = [t for t in mine if t.task == task]
+            if on:
+                items = setup_items(on, TASK_SETUP | {"prompt": "Prompt"})
+                per_task[task] = items + limit_items(on, "Task's limits", list(TASK_LIMITS))
+        arms[arm] = {
+            "items": setup_items(mine, ARM_SETUP) + limit_items(mine, "Run's limits", run_limits),
+            "tasks": per_task,
+            "bench_dirty": sum(t.bench_dirty for t in mine),
+        }
+    for task in tasks:
+        on = [t for mine in by_arm.values() for t in mine if t.task == task]
+        if len({t.arm for t in on}) > 1:
+            items = setup_items(on, {"bench": ARM_SETUP["bench"]} | TASK_SETUP)
+            items += limit_items(on, "Limits", list(LIMITS))
+            across[task] = [x for x in items if x["differs"]]
+    return {"arms": arms, "across": {task: x for task, x in across.items() if x}}
+
+
 def summarize(
     trials: list[TrialRow],
     bars: dict[str, dict[str, int]],
@@ -377,6 +491,7 @@ def summarize(
         "baseline_why": why,
         "k": k,
         "comparisons": comparisons(by_arm, opts, baseline, cost),
+        "setup": setup_summary(by_arm, tasks),
         "process": proc,
         "process_by_arm": process_by_arm(proc),
         "to_read": [t for t in trials if t.failed or t.overclaim is True or not t.scored],

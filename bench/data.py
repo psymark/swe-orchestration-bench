@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -13,26 +14,33 @@ from bench.errors import FormatError
 MAX_DOC_BYTES = 1 << 20  # task.yaml and arm files are small; refuse anything huge
 
 
-def _read_text(path: Path, limit: int = MAX_DOC_BYTES) -> str:
+def _read_bytes(path: Path, limit: int = MAX_DOC_BYTES) -> bytes:
     size = path.stat().st_size
     if size > limit:
         raise FormatError(f"{path}: {size} bytes is larger than the {limit}-byte limit")
-    return path.read_text(encoding="utf-8")
+    return path.read_bytes()
 
 
-def load_yaml_mapping(path: Path) -> dict[str, Any]:
+def load_yaml_hashed(path: Path) -> tuple[dict[str, Any], str]:
+    """A YAML mapping and the SHA-256 of the bytes it was parsed from. The file is read once, so
+    the hash can't describe a version the bench didn't parse."""
+    data = _read_bytes(path)
     try:
-        doc = yaml.safe_load(_read_text(path))
+        doc = yaml.safe_load(data.decode("utf-8"))
     except yaml.YAMLError as e:
         raise FormatError(f"{path}: invalid YAML: {e}") from None
     if not isinstance(doc, dict):
         raise FormatError(f"{path}: expected a mapping at the top level")
-    return doc
+    return doc, hashlib.sha256(data).hexdigest()
+
+
+def load_yaml_mapping(path: Path) -> dict[str, Any]:
+    return load_yaml_hashed(path)[0]
 
 
 def load_json(path: Path, limit: int = MAX_DOC_BYTES) -> Any:
     try:
-        return json.loads(_read_text(path, limit))
+        return json.loads(_read_bytes(path, limit).decode("utf-8"))
     except json.JSONDecodeError as e:
         raise FormatError(f"{path}: invalid JSON: {e}") from None
 
