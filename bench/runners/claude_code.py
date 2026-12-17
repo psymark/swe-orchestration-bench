@@ -73,6 +73,13 @@ TOKEN_FIELDS = (
 )
 
 
+# The tools bench/container/agent_entry.py disallows for every Claude arm (DESIGN §2). That
+# script runs alone in the container, so it keeps its own copy; a unit test keeps them equal.
+DISALLOWED_TOOLS = frozenset(
+    ("AskUserQuestion", "ScheduleWakeup", "CronCreate", "CronDelete", "CronList", "RemoteTrigger")
+)
+
+
 def _field(obj: dict, key: str, expected: type):
     value = obj.get(key)
     if value is not None and not isinstance(value, expected):
@@ -91,7 +98,8 @@ def _number(value, *, integer: bool = False):
 
 def _init(ev: dict) -> dict:
     info = {k: _field(ev, k, str) for k in ("claude_code_version", "model", "permissionMode")}
-    for key in ("skills", "agents"):
+    # `tools` shows which tools the agent was offered, so a disallowed one shows if it slips back.
+    for key in ("skills", "agents", "tools"):
         info[key] = _field(ev, key, list)
         if not all(isinstance(v, str) for v in info[key] or []):
             raise ValueError(key)
@@ -203,6 +211,10 @@ def summarize(stdout: bytes | BinaryIO, *, strict: bool = True) -> dict:
                 info = _init(ev)
                 if _field(ev, "apiKeySource", str) != "none":
                     problems.add("init event without apiKeySource=none")
+                offered = sorted(DISALLOWED_TOOLS.intersection(info["tools"] or ()))
+                if offered and strict:
+                    # The CLI ignored --disallowedTools, so the trial didn't run the frozen setup.
+                    problems.add(f"init event offers disallowed tools: {', '.join(offered)}")
                 inits += 1
                 if inits == 1:
                     init_info = info

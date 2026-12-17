@@ -447,6 +447,7 @@ class ClaudeRunnerTests(unittest.TestCase):
             {"type": 42},
             {"type": "system", "subtype": "init", "plugins": 1},
             {"type": "system", "subtype": "init", "skills": [{}]},
+            {"type": "system", "subtype": "init", "tools": ["Bash", 1]},
             {"type": "rate_limit_event", "rate_limit_info": "wrong"},
             {"type": "rate_limit_event", "unifiedWindows": {"five_hour": []}},
             {"type": "rate_limit_event", "isUsingOverage": 0},
@@ -472,6 +473,7 @@ class ClaudeRunnerTests(unittest.TestCase):
             "apiKeySource": "none",
             "skills": ["s"],
             "plugins": [{"name": "p"}],
+            "tools": ["Bash", "Read"],
             "claude_code_version": "2.1.340",
         }
         rl = {
@@ -489,6 +491,7 @@ class ClaudeRunnerTests(unittest.TestCase):
         self.assertEqual(s["final_message"], "final")
         self.assertEqual(s["tokens"]["by_model"]["m"]["inputTokens"], 5)
         self.assertEqual(s["init"]["plugins"], ["p"])
+        self.assertEqual(s["init"]["tools"], ["Bash", "Read"])
         bad = claude_code.summarize(
             self._stream(
                 init,
@@ -962,3 +965,46 @@ class TerminalBenchImporterTests(unittest.TestCase):
         for bad in bad_sources:
             with self.assertRaises(BenchError):
                 tb.convert(bad, **kw)
+
+
+class AgentEntryTest(unittest.TestCase):
+    """The argv the container's launcher starts each CLI with (DESIGN §2, §6 step 2)."""
+
+    def _argv(self, runner: str, env: dict[str, str]) -> list[str]:
+        mod = _load_container_script("agent_entry")
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(sys, "argv", ["agent_entry.py", runner]),
+            mock.patch.object(mod.os, "chdir"),
+            mock.patch.object(mod.os, "open", return_value=99),
+            mock.patch.object(mod.os, "dup2"),
+            mock.patch.object(mod.os, "close"),
+            mock.patch.object(mod.os, "execvp") as execvp,
+        ):
+            mod.main()
+        return execvp.call_args.args[1]
+
+    def test_claude_gets_no_interactive_or_scheduling_tools(self):
+        argv = self._argv("claude-code", {"BENCH_MODEL": "claude-opus-5-5"})
+        self.assertEqual(argv.count("--disallowedTools"), 1)
+        names = argv[argv.index("--disallowedTools") + 1].split(",")
+        # A ScheduleWakeup longer than the stall limit left a finished trial's CLI idle (§13.7).
+        expected = {"AskUserQuestion", "ScheduleWakeup", "CronCreate", "CronDelete", "CronList"}
+        self.assertEqual(set(names), expected | {"RemoteTrigger"})
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-5")
+
+    def test_the_runner_audits_the_same_tools_the_launcher_disallows(self):
+        mod = _load_container_script("agent_entry")
+        self.assertEqual(set(mod.CLAUDE_DISALLOWED_TOOLS), claude_code.DISALLOWED_TOOLS)
+
+    def test_an_offered_disallowed_tool_fails_the_audit(self):
+        init = {"type": "system", "subtype": "init", "apiKeySource": "none"}
+        ok = claude_code.summarize(json.dumps({**init, "tools": ["Bash", "Monitor"]}).encode())
+        self.assertTrue(ok["audit"]["ok"], ok["audit"])
+        bad = claude_code.summarize(json.dumps({**init, "tools": ["Bash", "CronList"]}).encode())
+        self.assertEqual(bad["audit"]["problems"], ["init event offers disallowed tools: CronList"])
+        # The command runner starts its own argv, so its stream isn't held to the list.
+        cmd = claude_code.summarize(
+            json.dumps({**init, "tools": ["CronList"]}).encode(), strict=False
+        )
+        self.assertTrue(cmd["audit"]["ok"], cmd["audit"])
