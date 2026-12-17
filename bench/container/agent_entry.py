@@ -11,9 +11,10 @@ import sys
 
 PROMPT = "/work/.bench/prompt.md"
 COMMAND = "/work/.bench/command.json"
-# Claude Code tools no Claude arm gets (DESIGN §2). A trial is headless and runs once: nobody
-# answers a question, and nothing comes back for a timer or schedule. A pending ScheduleWakeup
-# kept a finished agent's CLI open until the watchdog killed it as a stall (§13.7).
+# Claude Code tools no Claude arm gets (DESIGN §2). A trial is headless: nobody answers a
+# question, and a timer or schedule longer than the stall limit leaves the CLI idle, which the
+# watchdog can't tell from a hang. A 25-minute ScheduleWakeup did that in M5's first calibration
+# trial, and the trial was killed as a stall (§13.7). bench/runners/claude_code.py keeps a copy.
 CLAUDE_DISALLOWED_TOOLS = (
     "AskUserQuestion",
     "ScheduleWakeup",

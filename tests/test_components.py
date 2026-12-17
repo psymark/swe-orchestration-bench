@@ -988,8 +988,23 @@ class AgentEntryTest(unittest.TestCase):
         argv = self._argv("claude-code", {"BENCH_MODEL": "claude-opus-5-5"})
         self.assertEqual(argv.count("--disallowedTools"), 1)
         names = argv[argv.index("--disallowedTools") + 1].split(",")
-        # A pending ScheduleWakeup kept a finished trial's CLI open until the stall kill (§13.7).
-        for tool in ("AskUserQuestion", "ScheduleWakeup", "CronCreate", "RemoteTrigger"):
-            self.assertIn(tool, names)
-        self.assertNotIn("Monitor", names)  # it watches the agent's own work, and then ends
+        # A ScheduleWakeup longer than the stall limit left a finished trial's CLI idle (§13.7).
+        expected = {"AskUserQuestion", "ScheduleWakeup", "CronCreate", "CronDelete", "CronList"}
+        self.assertEqual(set(names), expected | {"RemoteTrigger"})
         self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-5")
+
+    def test_the_runner_audits_the_same_tools_the_launcher_disallows(self):
+        mod = _load_container_script("agent_entry")
+        self.assertEqual(set(mod.CLAUDE_DISALLOWED_TOOLS), claude_code.DISALLOWED_TOOLS)
+
+    def test_an_offered_disallowed_tool_fails_the_audit(self):
+        init = {"type": "system", "subtype": "init", "apiKeySource": "none"}
+        ok = claude_code.summarize(json.dumps({**init, "tools": ["Bash", "Monitor"]}).encode())
+        self.assertTrue(ok["audit"]["ok"], ok["audit"])
+        bad = claude_code.summarize(json.dumps({**init, "tools": ["Bash", "CronList"]}).encode())
+        self.assertEqual(bad["audit"]["problems"], ["init event offers disallowed tools: CronList"])
+        # The command runner starts its own argv, so its stream isn't held to the list.
+        cmd = claude_code.summarize(
+            json.dumps({**init, "tools": ["CronList"]}).encode(), strict=False
+        )
+        self.assertTrue(cmd["audit"]["ok"], cmd["audit"])
