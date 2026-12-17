@@ -558,11 +558,19 @@ def cleanup_probe(log: SelftestLog, workdir: Path, run_id: str) -> None:
         fcntl.flock(lock, fcntl.LOCK_EX)
         lock.write(b"1")
         sandbox.volume_create(volume, {"bench.run": run_id, "bench.trial": trial_id})
+        env_files = [d / f"env-{role}" for role in ("preflight", "window-probe", "agent")]
+        for env_file in env_files:
+            env_file.write_text("CLAUDE_CODE_OAUTH_TOKEN=selftest\n")
         reap_stale_trials(workdir)
         held = sandbox.docker("volume", "inspect", volume, check=False).returncode == 0
+        held = held and all(f.exists() for f in env_files)
     reap_stale_trials(workdir)
     gone = sandbox.docker("volume", "inspect", volume, check=False).returncode != 0
-    log.add("cleanup preserves active trials and reaps abandoned resources", held and gone)
+    gone = gone and not any(f.exists() for f in env_files)
+    log.add(
+        "cleanup preserves active trials and reaps abandoned resources and env files",
+        held and gone,
+    )
 
 
 def preflight_selftests(log: SelftestLog, workdir: Path, image: str, run_id: str) -> None:
@@ -1350,14 +1358,16 @@ def watchdog_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
         and (rec.get("agent") or {}).get("tokens_complete") is False,
         _brief(rec) + f" finished={wd.get('finished')}",
     )
-    # The agent can forge that reply through the CLI's stdout (§5.2), but not escape a kill.
+    # The agent can forge that reply through the CLI's stdout (§5.2), but not escape a kill. This
+    # one is the repeat kill, which falls due before the stall limit; the unit tests check the
+    # order of a kill and the finish rule falling due together.
     actions = [{"emit": reply}, {"transcript": {"tool": loop, "count": 6, "interval": 0.2}}]
     limits = {"stall_s": 15, "max_repeat": 5}
     rec = _watch_trial(
         run_id, workdir, "finished-forged", [*actions, {"emit": reply}, idle], limits
     )
     log.add(
-        "a forged final reply doesn't turn a kill into a finish",
+        "a forged final reply doesn't stop a repeat kill",
         _killed(rec, "stall", "same tool call")
         and (rec.get("watchdog") or {}).get("finished") is None,
         _brief(rec),

@@ -237,6 +237,34 @@ class TrialTests(unittest.TestCase):
     def test_timeout_cannot_resolve(self):
         self.check_watchdog_failure("timeout")
 
+    def test_the_finish_rule_covers_claude_code_arms_only(self):
+        # DESIGN §7: a command arm's stdout may relay a worker's final reply while the arm still
+        # works; Codex writes no Claude reply. The fake runner stands in for Claude Code.
+        for runner, want in (
+            ("claude-code", True),
+            ("fake", True),
+            ("command", False),
+            ("codex", False),
+        ):
+            arm = dataclasses.replace(self.trial.arm, runner=runner)
+            self.assertIs(trial.finish_rule(arm), want, runner)
+
+    def test_the_reaper_deletes_every_env_file_of_an_abandoned_trial(self):
+        # Each role's env file holds the login, the window probe's too (DESIGN §5.0.1). A harness
+        # killed mid-trial leaves them; the next run's reaper must not.
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "0123abcd"
+            d.mkdir()
+            (d / ".active").write_bytes(b"1")
+            roles = ("preflight", "window-probe", "agent")
+            for role in roles:
+                (d / f"env-{role}").write_text("CLAUDE_CODE_OAUTH_TOKEN=x\n")
+            (d / "env-dir").mkdir()  # not an env file: left alone, and no crash
+            with mock.patch.object(trial.sandbox, "cleanup") as cleanup:
+                trial.reap_stale_trials(Path(td))
+            cleanup.assert_called_once_with("bench.trial=0123abcd")
+            self.assertEqual(sorted(p.name for p in d.iterdir()), ["env-dir"])
+
     def test_the_finish_rule_ends_a_trial_as_completed_not_killed(self):
         # DESIGN §7: the watchdog stopped a CLI that had given its final reply and stayed open,
         # idle, on background work. Every other stop keeps its own exit reason.

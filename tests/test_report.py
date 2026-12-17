@@ -481,6 +481,22 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(list(t.tokens["anthropic"]), ["invalid-model"])
         self.assertEqual(t.tokens["anthropic"]["invalid-model"]["base"]["input"], 0)
 
+    def test_the_window_mode_counts_the_window_share_from_its_probe(self):
+        # §5.2: the agent can write its stream's first reading, not the probe's. The share the
+        # report shows is the one the window budget counted, from the probe.
+        first = {"utilization": {"five_hour": 0.09}, "resets_at": {"five_hour": 7}}
+        last = {"utilization": {"five_hour": 0.74}, "resets_at": {"five_hour": 7}}
+        for repetition, moved in ((1, {"five_hour": 0.69}), (2, None)):
+            rec = record(repetition=repetition, exit_reason="window_budget", resolved=False)
+            rec["watchdog"] = {"limits": {"window_budget": 0.7}, "usage_windows": {}}
+            if moved is not None:
+                rec["watchdog"]["usage_windows"]["moved"] = moved
+            rec["agent"] = {"usage_windows_first": first, "usage_windows": last}
+            write_trial(self.root, rec)
+        probed, unprobed = sorted(self.load(), key=lambda t: t.repetition)
+        self.assertAlmostEqual(probed.window_moved["five_hour"], 0.69)
+        self.assertNotIn("five_hour", unprobed.window_moved)  # not the stream's +65
+
     def test_records_from_before_the_glossary_still_load(self):
         old = record(repetition=2, exit_reason="budget", resolved=False)
         del old["repetition"]

@@ -515,6 +515,14 @@ def parse_record(rec: dict, trial_dir: Path, rel: str) -> TrialRow:
         same_window = dig(first_doc, "resets_at", window) == dig(last_doc, "resets_at", window)
         if first is not None and last is not None and same_window:
             row.window_moved[window] = last - first
+        if row.window_mode:
+            # The window mode counts the share from its window probe's reading, which the
+            # agent can't write, as the window budget did (§5.2).
+            moved = num(dig(readings, "moved", window), 0.0, 2.0)
+            if moved is not None:
+                row.window_moved[window] = moved
+            else:
+                row.window_moved.pop(window, None)
     row.final_message = text(dig(rec, "agent", "final_message"), 2000) or ""
     row.error = text(rec.get("error"), 500) or ""
     row.kill_detail = text(dig(rec, "watchdog", "kill_detail"), 200) or ""

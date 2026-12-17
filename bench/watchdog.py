@@ -261,6 +261,7 @@ class Watchdog:
         self.finished: str | None = None
         self.detail = ""
         self.usage_windows: UsageWindowStream | None = None
+        self.finish_rule = False
         self.start: dict | None = None  # the window mode's start reading (DESIGN §5.2)
 
     def window_start(self, reading: dict) -> str | None:
@@ -272,11 +273,12 @@ class Watchdog:
             return self._stop("quota_stop", why)
         return None
 
-    def watch_stream(self, path: Path) -> None:
+    def watch_stream(self, path: Path, *, finish_rule: bool = False) -> None:
         """Read the agent's stdout for usage-window readings (the quota stop and the window
-        budget), counting from the window mode's start reading, and for the CLI's final reply
-        (the finish rule)."""
+        budget), counting from the window mode's start reading, and, with `finish_rule`, for
+        the CLI's final reply (the finish rule, Claude Code arms only)."""
         self.usage_windows = UsageWindowStream(path, self.start)
+        self.finish_rule = finish_rule
 
     # -- monitor reports -------------------------------------------------------------------------
 
@@ -401,7 +403,7 @@ class Watchdog:
             idle = min(idle, age + (now - self.last_report_t))
         if idle >= lim.stall_s:
             detail = f"no new tokens, output or file changes for {idle:.0f} s"
-            if windows is not None and windows.ends_with_final_reply():
+            if self.finish_rule and windows is not None and windows.ends_with_final_reply():
                 # The finish rule (§7): the CLI gave its final reply and is only kept open, by
                 # background work it is waiting on. Last, so it never replaces a kill. The agent
                 # can forge the reply, but it can end its own CLI as completed anyway.

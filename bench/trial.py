@@ -136,6 +136,14 @@ def agent_exit_reason(res: sandbox.RunResult) -> str:
     return "completed" if res.exit_code == 0 else "crash"
 
 
+def finish_rule(arm: Arm) -> bool:
+    """Whether the watchdog's finish rule covers this arm (DESIGN §7): only when Claude Code is
+    the agent's own process, whose final reply ends its turn, and the fake runner that stands
+    in for it in the self-tests. A `command` arm's stdout may relay a worker's reply while the
+    arm itself still works, so its idle stays a stall."""
+    return arm.runner in ("claude-code", "fake")
+
+
 def window_probe_record(stdout: BinaryIO, res: sandbox.RunResult) -> dict:
     """What the window probe's stream says (DESIGN §5.2). Its start reading is the last usage
     reading, and it needs a five-hour window. The stream is audited as an agent's is: an init
@@ -300,8 +308,10 @@ def reap_stale_trials(root: Path) -> None:
             if lock.read(1) != b"1" or not marker.exists():
                 continue
             sandbox.cleanup(f"bench.trial={directory.name}")
-            for role in ("preflight", "agent"):
-                (directory / f"env-{role}").unlink(missing_ok=True)
+            # Every role's env file holds the login (preflight, window probe, agent).
+            for env_file in directory.glob("env-*"):
+                if env_file.is_symlink() or env_file.is_file():
+                    env_file.unlink(missing_ok=True)
             marker.unlink()
 
 
@@ -453,11 +463,11 @@ class Trial:
                 rec["exit_reason"] = "setup_error"
             rec["egress"] = self._stop_proxy()
             # A quota stop at the start comes before the agent starts (§5.2): nothing to collect.
-            started = not (
+            agent_ran = not (
                 rec["exit_reason"] == "quota_stop"
                 and (rec.get("watchdog") or {}).get("quota_stop") == "start"
             )
-            if rec["exit_reason"] != "setup_error" and started:
+            if rec["exit_reason"] != "setup_error" and agent_ran:
                 collected = None
                 agent_reason = rec["exit_reason"]
                 try:
@@ -712,7 +722,7 @@ class Trial:
             name, argv, env_file = self._agent_argv(
                 spec, seccomp, "agent", ["python3", "-I", "/bench/agent_entry.py", self.arm.runner]
             )
-            dog.watch_stream(self.raw / "agent" / "stdout")
+            dog.watch_stream(self.raw / "agent" / "stdout", finish_rule=finish_rule(self.arm))
             try:
                 res, out, _ = self._run("agent", name, argv, limits.wall_s, tick=dog.tick)
             finally:

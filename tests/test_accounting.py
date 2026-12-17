@@ -428,13 +428,15 @@ class WatchdogTests(unittest.TestCase):
         dog.tokens_t = dog.output_t = time.monotonic() - 120
         mon.queue.append(_report(seq, age=120.0, **report))
 
-    def ended(self, stdout: bytes, **limits) -> tuple[str | None, watchdog.Watchdog]:
+    def ended(
+        self, stdout: bytes, finish_rule: bool = True, **limits
+    ) -> tuple[str | None, watchdog.Watchdog]:
         """What the watchdog says once the agent, having written `stdout`, goes idle."""
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "stdout"
             out.write_bytes(stdout)
             dog, mon = self.dog(**limits)
-            dog.watch_stream(out)
+            dog.watch_stream(out, finish_rule=finish_rule)
             mon.queue.append(_report(1))
             self.assertIsNone(dog.tick(len(stdout)))
             self.go_idle(dog, mon, 2)
@@ -455,6 +457,13 @@ class WatchdogTests(unittest.TestCase):
         tool = _line({"type": "user", "content": "x" * (1 << 20)}) + b"\n"
         got, _ = self.ended(self.INIT + tool * 9 + self.RESULT)
         self.assertEqual(got, watchdog.FINISHED)
+
+    def test_the_finish_rule_is_off_unless_the_trial_asks_for_it(self):
+        # A command arm's stdout may relay a worker's final reply while the arm itself still
+        # works (DESIGN §7), so its trial watches the stream without the finish rule.
+        got, dog = self.ended(self.INIT + self.RESULT, finish_rule=False)
+        self.assertEqual(got, "stall")
+        self.assertIsNone(dog.summary()["finished"])
 
     def test_an_idle_cli_without_a_final_reply_last_is_a_stall(self):
         assistant = _line({"type": "assistant", "message": {"content": []}}) + b"\n"
@@ -489,7 +498,7 @@ class WatchdogTests(unittest.TestCase):
                     mon = dog.monitor
                 else:
                     dog, mon = self.dog(**limits)
-                    dog.watch_stream(out)
+                    dog.watch_stream(out, finish_rule=True)
                     mon.queue.append(_report(1))
                 self.assertIsNone(dog.tick(0))
                 with out.open("ab") as f:
@@ -519,7 +528,7 @@ class WatchdogTests(unittest.TestCase):
             out = Path(td) / "stdout"
             out.write_bytes(self.INIT + self.RESULT)
             dog, mon = self.dog()
-            dog.watch_stream(out)
+            dog.watch_stream(out, finish_rule=True)
             mon.queue.append(_report(1))
             self.assertIsNone(dog.tick(0))
             dog.tokens_t = dog.output_t = dog.last_report_t = time.monotonic() - 1000
@@ -530,7 +539,7 @@ class WatchdogTests(unittest.TestCase):
         lim = {"window_budget": 0.7, "window_fresh": 0.1} | limits
         dog, mon = self.dog(**lim)
         self.assertIsNone(dog.window_start(start or _start(0.05)))
-        dog.watch_stream(out)
+        dog.watch_stream(out, finish_rule=True)
         mon.queue.append(_report(1))
         return dog
 
