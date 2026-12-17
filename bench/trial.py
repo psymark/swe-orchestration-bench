@@ -4,6 +4,9 @@ Containers, in order, all built by bench/security/profile.py:
   proxy     the egress allowlist proxy, on bench-out plus the trial's internal network
   prepare   no network: fresh single-commit repo and config homes in the trial volume
   preflight the agent's own profile and network: login and sandbox checks, no model call
+  monitor   no network, the trial volume read-only: usage, disk and activity for the watchdog
+  window-probe  in the window mode, the base image on the trial's network with no volume: one
+            tool-less request whose usage reading is the trial's start (DESIGN §5.2)
   agent     the agent CLI (or the fake agent); stdout and stderr stream to the harness
   collect   no network: diff against the pristine base, transcripts, as a tar on stdout
   grade     no network, default seccomp, a fresh volume: patch, reset, hidden tests
@@ -116,6 +119,45 @@ def summarize(arm: Arm, stdout: BinaryIO) -> dict:
     if arm.runner == "command":
         return command.summarize(stdout)
     return fake.summarize(stdout)
+
+
+def agent_exit_reason(res: sandbox.RunResult) -> str:
+    """How the agent's container ended, as an exit reason (DESIGN §7)."""
+    if res.killed == watchdog.FINISHED:
+        # The finish rule: stopped after the CLI's final reply, idle for the stall limit. Not a
+        # kill, so the trial is scored and can resolve.
+        return "completed"
+    if res.killed:
+        return res.killed
+    if res.timed_out:
+        return "timeout"
+    if res.truncated:
+        return "output_limit"
+    return "completed" if res.exit_code == 0 else "crash"
+
+
+def window_probe_record(stdout: BinaryIO, res: sandbox.RunResult) -> dict:
+    """What the window probe's stream says (DESIGN §5.2). Its start reading is the last usage
+    reading, and it needs a five-hour window. The stream is audited as an agent's is: an init
+    event without an API key, no overage. No agent has run, so nothing in it is forged."""
+    s = claude_code.summarize(stdout)
+    reading = s["usage_windows"]
+    problems = list(s["audit"]["problems"])
+    if res.timed_out or res.truncated or res.exit_code != 0:
+        problems.append(f"exit code {res.exit_code}, timed out {res.timed_out}")
+    if reading is None or reading["utilization"].get(watchdog.WINDOW) is None:
+        problems.append("no five-hour usage reading")
+    return {
+        "ok": not problems,
+        "problems": problems,
+        "exit_code": res.exit_code,
+        "seconds": round(res.seconds, 1),
+        "usage_windows": reading,
+        "readings": s["num_rate_events"],
+        "model": s["init"].get("model"),
+        "tools": s["init"].get("tools"),
+        "usd_equiv": s["total_cost_usd_equiv"],
+    }
 
 
 def usage_record(
@@ -410,7 +452,12 @@ class Trial:
             else:
                 rec["exit_reason"] = "setup_error"
             rec["egress"] = self._stop_proxy()
-            if rec["exit_reason"] != "setup_error":
+            # A quota stop at the start comes before the agent starts (§5.2): nothing to collect.
+            started = not (
+                rec["exit_reason"] == "quota_stop"
+                and (rec.get("watchdog") or {}).get("quota_stop") == "start"
+            )
+            if rec["exit_reason"] != "setup_error" and started:
                 collected = None
                 agent_reason = rec["exit_reason"]
                 try:
@@ -653,6 +700,15 @@ class Trial:
                     f"Docker storage has {inodes} free inodes, below the "
                     f"{limits.free_inode_reserve}-inode reserve (DESIGN §7)"
                 )
+            if limits.window_budget is not None:
+                probe = self._window_probe(spec)
+                if dog.window_start(probe["usage_windows"]):
+                    # Not a fresh window: stopped before the agent starts, so it spends nothing.
+                    return {
+                        "exit_reason": "quota_stop",
+                        "window_probe": probe,
+                        "watchdog": dog.summary(),
+                    }
             name, argv, env_file = self._agent_argv(
                 spec, seccomp, "agent", ["python3", "-I", "/bench/agent_entry.py", self.arm.runner]
             )
@@ -666,29 +722,62 @@ class Trial:
             dog.poll()
         finally:
             monitor.stop()
-        if res.killed:
-            reason = res.killed
-        elif res.timed_out:
-            reason = "timeout"
-        elif res.truncated:
-            reason = "output_limit"
-        elif res.exit_code == 0:
-            reason = "completed"
-        else:
-            reason = "crash"
+        reason = agent_exit_reason(res)
         with out.open("rb") as stream:
             summary = summarize(self.arm, stream)
-        if reason in (*watchdog.KILL_REASONS, *watchdog.QUOTA_STOPS, "watchdog_error"):
+        if res.killed or reason in (*watchdog.KILL_REASONS, *watchdog.QUOTA_STOPS):
+            # The bench stopped the CLI, so its stream may lack its last totals.
             summary["tokens_complete"] = False
         if not summary["audit"]["ok"]:
             reason = "audit_failed"
-        return {
+        out = {
             "exit_reason": reason,
             "agent_exit_code": res.exit_code,
             "agent_seconds": round(res.seconds, 1),
             "agent": summary,
             "watchdog": dog.summary(),
         }
+        if limits.window_budget is not None:
+            out["window_probe"] = probe
+        return out
+
+    def _window_probe(self, spec: RunnerSpec) -> dict:
+        """The window mode's start reading (DESIGN §5.2), made just before the agent starts and
+        out of its reach: the bench base image on the trial's egress network, with no trial
+        volume, no tools and an empty config. One tool-less request on the cheapest model. A
+        probe without a five-hour reading is a setup error: no agent has run."""
+        role = "window-probe"
+        name = f"bench-{self.id}-{role}"
+        keep = ("CLAUDE_CODE_OAUTH_TOKEN", "BENCH_RUNNER")
+        env = {k: v for k, v in spec.env.items() if k in keep}
+        env["BENCH_ROLE"] = role
+        env_file = self.raw / f"env-{role}"
+        profile.write_env_file(env_file, env)
+        cmd = ["python3", "-I", "/bench/window_probe.py", "claude"]
+        if self.arm.runner == "fake":  # the self-tests script the probe's output too
+            events = json.loads(spec.fake_script or b"{}").get("window_probe", [])
+            cmd = [*cmd[:-1], "fake", json.dumps(events)]
+        argv = profile.window_probe_argv(
+            name=name,
+            network=self.net,
+            mounts=[self._m("bind", CONTAINER_DIR, "/bench")],
+            env_file=env_file,
+            labels=self.label,
+            allowed_roots=self.roots,
+            command=cmd,
+        )
+        try:
+            res, out, _ = self._run(role, name, argv, 120)
+        finally:
+            env_file.unlink(missing_ok=True)
+        with out.open("rb") as stream:
+            info = window_probe_record(stream, res)
+        if not info["ok"]:
+            raise SetupError(
+                f"the window mode's start reading failed ({'; '.join(info['problems'])}): "
+                f"{_tail(self.raw / role / 'stderr')}"
+            )
+        return info
 
     def _codex_login(self, spec: RunnerSpec) -> dict:
         """Did the trial keep its copy of the bench login as given? The copy never comes back
@@ -850,7 +939,8 @@ class Trial:
             self.results = self.results.with_name(f"trial-{self.id}")
         self.results.mkdir(parents=True, exist_ok=True)
         n = 0
-        for part in ("agent", "preflight", "monitor", "collected", "grade", "prepare", "collect"):
+        parts = ("agent", "preflight", "window-probe", "monitor", "collected", "grade", "prepare")
+        for part in (*parts, "collect"):
             src = self.raw / part
             if src.exists():
                 n += red.copy_tree(src, self.results / part)

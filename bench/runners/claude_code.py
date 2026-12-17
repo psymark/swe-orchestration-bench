@@ -157,6 +157,19 @@ def rate_reading(line: bytes) -> dict | None:
     return None
 
 
+def final_reply(line: bytes) -> bool:
+    """Whether one stream line is a well-formed `result` event, which the CLI writes when a turn
+    ends: what the watchdog's finish rule reads live (DESIGN §7). The agent can forge one, so the
+    rule gives it nothing it can't already have (§7)."""
+    if b'"result"' not in line or len(line) > MAX_EVENT_BYTES:
+        return False
+    try:
+        ev = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(ev, dict) and ev.get("type") == "result"
+
+
 def _result(ev: dict) -> dict:
     usage = _field(ev, "modelUsage", dict)
     tokens = None

@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bench import sandbox, selftest, trial
+from bench import sandbox, selftest, trial, watchdog
 from bench.arm import ModelCfg, load_arm
 from bench.errors import BenchError, SetupError, UnsafePathError
 from bench.paths import REPO_ROOT, tree_sha256
@@ -236,6 +236,110 @@ class TrialTests(unittest.TestCase):
 
     def test_timeout_cannot_resolve(self):
         self.check_watchdog_failure("timeout")
+
+    def test_the_finish_rule_ends_a_trial_as_completed_not_killed(self):
+        # DESIGN §7: the watchdog stopped a CLI that had given its final reply and stayed open,
+        # idle, on background work. Every other stop keeps its own exit reason.
+        def reason(exit_code=0, timed_out=False, truncated=False, killed=None):
+            res = sandbox.RunResult(exit_code, timed_out, 1.0, 0, truncated, killed)
+            return trial.agent_exit_reason(res)
+
+        self.assertEqual(reason(137, killed=watchdog.FINISHED), "completed")
+        self.assertEqual(reason(137, killed="stall"), "stall")
+        self.assertEqual(reason(137, killed="dollar_limit"), "dollar_limit")
+        self.assertEqual(reason(137, timed_out=True), "timeout")
+        self.assertEqual(reason(0, truncated=True), "output_limit")
+        self.assertEqual(reason(0), "completed")
+        self.assertEqual(reason(1), "crash")
+        # Completed, so its grade stands: it can resolve.
+        self.collect(diff=b"solution", names=b"M\0hello.py\0")
+        self.trial._agent.return_value = {
+            "exit_reason": "completed",
+            "watchdog": {"kill_reason": None, "finished": "after the agent's final reply"},
+        }
+        rec = self.trial.run()
+        self.assertEqual(rec["exit_reason"], "completed")
+        self.assertIs(rec["grade"]["resolved"], True)
+
+    def test_a_quota_stop_at_the_start_runs_nothing_after(self):
+        # The window mode checks its start before the agent starts (DESIGN §5.2): no agent ran,
+        # so there is nothing to collect or grade.
+        self.collect()
+        self.trial._agent.return_value = {
+            "exit_reason": "quota_stop",
+            "watchdog": {"quota_stop": "start"},
+        }
+        rec = self.trial.run()
+        self.assertEqual(rec["exit_reason"], "quota_stop")
+        self.tar.assert_not_called()
+        self.trial._grade.assert_not_called()
+        self.assertNotIn("usage", rec)
+
+    def window_probe(self, stdout: bytes, exit_code: int = 0):
+        t = self.trial
+        t.net, t.label = "bench-egress-t", {}
+        t.raw.mkdir(parents=True, exist_ok=True)
+        seen = {}
+
+        def run(role, name, argv, timeout_s, tick=None):
+            d = t.raw / role
+            d.mkdir(exist_ok=True)
+            (d / "stdout").write_bytes(stdout)
+            (d / "stderr").write_bytes(b"")
+            seen["argv"] = argv
+            seen["env"] = (t.raw / f"env-{role}").read_text()
+            return sandbox.RunResult(exit_code, False, 1.0, len(stdout), False), d / "stdout", None
+
+        t._run = run
+        return t._window_probe(self.spec()), seen
+
+    def spec(self):
+        from bench.runners.base import RunnerSpec
+
+        env = {"BENCH_RUNNER": "claude-code", "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-x"}
+        return RunnerSpec(allowlist=[], env=env | {"BENCH_MODEL": "m"})
+
+    def probe_stream(self, *events) -> bytes:
+        init = {"type": "system", "subtype": "init", "apiKeySource": "none", "tools": []}
+        return b"".join(json.dumps(e).encode() + b"\n" for e in (init, *events))
+
+    def test_window_probe_reads_the_start_out_of_the_agents_reach(self):
+        windows = {"five_hour": {"utilization": 0.07, "resetsAt": 1797020400}}
+        reading = {
+            "type": "rate_limit_event",
+            "rate_limit_info": {"isUsingOverage": False, "unifiedWindows": windows},
+        }
+        self.trial.arm = dataclasses.replace(self.trial.arm, runner="claude-code")
+        info, seen = self.window_probe(self.probe_stream(reading, {"type": "result"}))
+        self.assertTrue(info["ok"])
+        self.assertEqual(info["usage_windows"]["utilization"], {"five_hour": 0.07})
+        argv = seen["argv"]
+        end = argv.index("--")
+        # The bench base image, on the trial's network, with no trial volume.
+        self.assertEqual(argv[end + 1], trial.images.base_tag())
+        self.assertEqual(argv[argv.index("--network") + 1], "bench-egress-t")
+        self.assertFalse(any("type=volume" in a for a in argv[:end]))
+        self.assertEqual(argv[end + 2 :], ["-I", "/bench/window_probe.py", "claude"])
+        # Only the login and the role reach it.
+        keys = sorted(line.split("=", 1)[0] for line in seen["env"].splitlines())
+        self.assertEqual(keys, ["BENCH_ROLE", "BENCH_RUNNER", "CLAUDE_CODE_OAUTH_TOKEN"])
+        self.assertFalse((self.trial.raw / "env-window-probe").exists())
+
+    def test_a_window_probe_without_a_reading_is_a_setup_error(self):
+        windows = {"seven_day": {"utilization": 0.07}}
+        week_only = {
+            "type": "rate_limit_event",
+            "rate_limit_info": {"isUsingOverage": False, "unifiedWindows": windows},
+        }
+        for stdout, code, why in (
+            (self.probe_stream({"type": "result"}), 0, "no five-hour usage reading"),
+            (self.probe_stream(week_only), 0, "no five-hour usage reading"),
+            (self.probe_stream({"type": "result"}), 1, "exit code 1"),
+            (b"not json\n", 0, "malformed"),
+        ):
+            with self.assertRaises(SetupError) as cm:
+                self.window_probe(stdout, code)
+            self.assertIn(why, str(cm.exception))
 
     def test_output_limit_cannot_resolve(self):
         self.check_watchdog_failure("output_limit")

@@ -312,6 +312,33 @@ def agent_argv(
     )
 
 
+def window_probe_argv(
+    *,
+    name: str,
+    network: str,
+    mounts: list[Mount],
+    env_file: Path,
+    labels: dict[str, str],
+    allowed_roots: list[Path],
+    command: list[str],
+) -> list[str]:
+    """The window mode's start reading (DESIGN §5.2): on the trial's egress network, like an
+    agent, but on the bench base image, with Docker's default seccomp and no trial volume, so
+    nothing of the task or the arm is in it."""
+    from bench.images import base_tag
+
+    if not network.startswith("bench-egress-"):
+        raise BenchError("the window probe must use the trial's internal egress network")
+    if any(m.kind != "bind" for m in mounts):
+        raise BenchError("the window probe gets no trial volume")
+    workdir = "/tmp"  # noqa: S108 - the container's tmpfs
+    argv = _base(name, labels, network, mounts, env_file, None, workdir)
+    return check_argv(
+        [*argv, "--entrypoint", command[0], "--", base_tag(), *command[1:]],
+        allowed_roots=allowed_roots,
+    )
+
+
 def offline_argv(
     *,
     name: str,

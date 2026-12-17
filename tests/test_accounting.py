@@ -16,6 +16,7 @@ from bench.arm import load_arm
 from bench.errors import FormatError
 from bench.paths import REPO_ROOT
 from bench.probes import super_team
+from bench.runners import claude_code
 from bench.task import load_task
 from bench.usage import _jsonl, claude, codex
 
@@ -288,6 +289,11 @@ def _usage_reading(five_hour: float, seven_day: float = 0.2, resets_at: int = 17
     return _line({"type": "rate_limit_event", "rate_limit_info": info}) + b"\n"
 
 
+def _start(five_hour: float, seven_day: float = 0.2, resets_at: int = 1797020400) -> dict:
+    """A start reading as the window probe returns it (DESIGN §5.2)."""
+    return claude_code.rate_reading(_usage_reading(five_hour, seven_day, resets_at))
+
+
 def copy(ns: argparse.Namespace, **changes) -> argparse.Namespace:
     return argparse.Namespace(**(vars(ns) | changes))
 
@@ -412,9 +418,118 @@ class WatchdogTests(unittest.TestCase):
             self.assertIsNone(off.tick(0))
             off.usage_windows.close()
 
-    def window_dog(self, out: Path, **limits) -> watchdog.Watchdog:
+    # The finish rule (DESIGN §7): a CLI that gave its final reply and stays open, idle, on
+    # background work ends the trial as completed, not as a stall.
+    RESULT = _line({"type": "result", "subtype": "success", "result": "done"}) + b"\n"
+    INIT = _line({"type": "system", "subtype": "init"}) + b"\n"
+
+    def go_idle(self, dog: watchdog.Watchdog, mon: FakeMonitor, seq: int, **report) -> None:
+        """Nothing new for two minutes, past the 60 s stall limit."""
+        dog.tokens_t = dog.output_t = time.monotonic() - 120
+        mon.queue.append(_report(seq, age=120.0, **report))
+
+    def ended(self, stdout: bytes, **limits) -> tuple[str | None, watchdog.Watchdog]:
+        """What the watchdog says once the agent, having written `stdout`, goes idle."""
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "stdout"
+            out.write_bytes(stdout)
+            dog, mon = self.dog(**limits)
+            dog.watch_stream(out)
+            mon.queue.append(_report(1))
+            self.assertIsNone(dog.tick(len(stdout)))
+            self.go_idle(dog, mon, 2)
+            try:
+                return dog.tick(len(stdout)), dog
+            finally:
+                dog.usage_windows.close()
+
+    def test_a_finished_cli_left_open_ends_the_trial_as_completed(self):
+        for limits in ({}, {"quota_stop": None}):  # the stream is read with no quota stop too
+            got, dog = self.ended(self.INIT + self.RESULT, **limits)
+            self.assertEqual(got, watchdog.FINISHED, limits)
+            self.assertIsNone(dog.reason)  # not a kill
+            summary = dog.summary()
+            self.assertIsNone(summary["kill_reason"])
+            self.assertIn("after the agent's final reply, no new tokens", summary["finished"])
+        # More than one poll's worth of stream before the final reply is read to its end.
+        tool = _line({"type": "user", "content": "x" * (1 << 20)}) + b"\n"
+        got, _ = self.ended(self.INIT + tool * 9 + self.RESULT)
+        self.assertEqual(got, watchdog.FINISHED)
+
+    def test_an_idle_cli_without_a_final_reply_last_is_a_stall(self):
+        assistant = _line({"type": "assistant", "message": {"content": []}}) + b"\n"
+        quoted = _line({"type": "assistant", "text": self.RESULT.decode()}) + b"\n"
+        huge = b'{"type": "result", "x": "' + b"a" * (5 << 20) + b'"}\n'
+        field = _line({"type": "user", "result": "done"}) + b"\n"
+        for name, stdout in (
+            ("no reply", self.INIT),
+            ("output after the reply", self.INIT + self.RESULT + assistant),
+            ("a reply quoted in another event", self.INIT + quoted),
+            ("another event with a result field", self.INIT + field),
+            ("part of a line after the reply", self.INIT + self.RESULT + b'{"type": '),
+            ("a blank line after the reply", self.INIT + self.RESULT + b"\n"),
+            ("an oversized line after the reply", self.INIT + self.RESULT + huge),
+            ("an oversized reply", self.INIT + huge),
+            ("a malformed reply", self.INIT + b'{"type": "result", \n'),
+        ):
+            got, dog = self.ended(stdout)
+            self.assertEqual(got, "stall", name)
+            self.assertIsNone(dog.summary()["finished"], name)
+
+    def test_a_forged_final_reply_cannot_turn_a_kill_into_a_finish(self):
+        # The agent can write a `result` line into the CLI's stdout (§5.2). Every other limit is
+        # checked first, so a kill that falls due as the stall limit passes stays a kill. (New
+        # usage is activity, so the dollar limit never falls due on an idle agent.)
+        def last_tick(limits: dict, report: dict, stream: bytes = b"", window: bool = False):
+            with tempfile.TemporaryDirectory() as td:
+                out = Path(td) / "stdout"
+                out.write_bytes(self.INIT)
+                if window:
+                    dog, mon = self.window_dog(out, **limits), None
+                    mon = dog.monitor
+                else:
+                    dog, mon = self.dog(**limits)
+                    dog.watch_stream(out)
+                    mon.queue.append(_report(1))
+                self.assertIsNone(dog.tick(0))
+                with out.open("ab") as f:
+                    f.write(stream + self.RESULT)  # the final reply is the last line
+                self.go_idle(dog, mon, 2, **report)
+                try:
+                    return dog.tick(0), dog.summary()
+                finally:
+                    dog.usage_windows.close()
+
+        for want, limits, report, stream, window in (
+            ("stall", {"max_repeat": 5}, {"repeat": 5}, b"", False),
+            ("disk", {}, {"used": 21 << 30}, b"", False),
+            ("disk", {}, {"inodes": 1000}, b"", False),
+            ("window_budget", {}, {}, _usage_reading(0.8), True),
+            ("quota_stop", {}, {}, _usage_reading(0.05, seven_day=0.95), True),
+        ):
+            got, summary = last_tick(limits, report, stream, window)
+            self.assertEqual(got, want, report or stream)
+            self.assertEqual(summary["kill_reason"], want)
+            self.assertIsNone(summary["finished"])
+            # Without the kill, the same idle agent would have finished.
+            got, summary = last_tick(limits, {}, b"", window)
+            self.assertEqual(got, watchdog.FINISHED)
+        # A monitor that stops reporting is not an idle agent either.
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "stdout"
+            out.write_bytes(self.INIT + self.RESULT)
+            dog, mon = self.dog()
+            dog.watch_stream(out)
+            mon.queue.append(_report(1))
+            self.assertIsNone(dog.tick(0))
+            dog.tokens_t = dog.output_t = dog.last_report_t = time.monotonic() - 1000
+            self.assertEqual(dog.tick(0), "watchdog_error")
+            dog.usage_windows.close()
+
+    def window_dog(self, out: Path, start: dict | None = None, **limits) -> watchdog.Watchdog:
         lim = {"window_budget": 0.7, "window_fresh": 0.1} | limits
         dog, mon = self.dog(**lim)
+        self.assertIsNone(dog.window_start(start or _start(0.05)))
         dog.watch_stream(out)
         mon.queue.append(_report(1))
         return dog
@@ -434,24 +549,64 @@ class WatchdogTests(unittest.TestCase):
             q = dog.summary()["usage_windows"]
             self.assertEqual(q["first"]["five_hour"], 0.05)
             self.assertEqual(q["moved"]["five_hour"], 0.7)
+            self.assertEqual(dog.summary()["window_start"]["utilization"]["five_hour"], 0.05)
             self.assertEqual(dog.summary()["limits"]["window_budget"], 0.7)
             dog.usage_windows.close()
 
-    def test_window_mode_stops_a_trial_without_a_fresh_window_unscored(self):
+    def test_window_mode_counts_from_the_start_reading(self):
+        # The agent's first response moves the window before the stream's first reading, and
+        # that counts too.
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "stdout"
-            dog = self.window_dog(out)
+            dog = self.window_dog(out, _start(0.03))
             with out.open("wb", buffering=0) as f:
-                f.write(_usage_reading(0.11))
-                self.assertEqual(dog.tick(0), "quota_stop")
-            self.assertIn("was 11% used when the trial started", dog.detail)
-            self.assertIn("quota_stop", watchdog.QUOTA_STOPS)
+                f.write(_usage_reading(0.05))
+                self.assertIsNone(dog.tick(0))
+                self.assertAlmostEqual(dog.usage_windows.moved["five_hour"], 0.02)
+                f.write(_usage_reading(0.73))
+                self.assertEqual(dog.tick(0), "window_budget")
             dog.usage_windows.close()
-            # A later, lower reading can't make the start look fresh.
-            dog = self.window_dog(out)
-            with out.open("ab", buffering=0) as f:
-                f.write(_usage_reading(0.02))
-                self.assertEqual(dog.tick(0), "quota_stop")
+
+    def test_window_mode_stops_a_trial_without_a_fresh_window_before_it_starts(self):
+        dog, _ = self.dog(window_budget=0.7, window_fresh=0.1)
+        self.assertEqual(dog.window_start(_start(0.11)), "quota_stop")
+        self.assertIn("was 11% used when the trial started", dog.detail)
+        self.assertEqual(dog.summary()["quota_stop"], "start")
+        self.assertEqual(dog.summary()["window_start"]["utilization"]["five_hour"], 0.11)
+        self.assertIn("quota_stop", watchdog.QUOTA_STOPS)
+        dog, _ = self.dog(window_budget=0.7, window_fresh=0.1)
+        self.assertEqual(dog.window_start({"utilization": {"seven_day": 0.1}}), "quota_stop")
+        self.assertIn("no five-hour usage window", dog.detail)
+
+    def test_a_reading_the_agent_writes_cannot_set_the_start(self):
+        # The agent's first command can run before the CLI's first reading and write a reading
+        # of its own to the CLI's stdout (§13.7). The start comes from the window probe, so a
+        # forged high reading can't earn the trial a quota stop at its start, unscored and
+        # re-run without a reliability warning: it uses up the trial's own window budget.
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "stdout"
+            dog = self.window_dog(out, _start(0.05), quota_stop=0.9)
+            with out.open("wb", buffering=0) as f:
+                f.write(_usage_reading(0.95) + _usage_reading(0.05))
+                self.assertEqual(dog.tick(0), "window_budget")
+            self.assertIsNone(dog.summary()["quota_stop"])
+            dog.usage_windows.close()
+            # A forged high seven-day reading is a quota stop during the trial, which the
+            # report counts as one its agent may have caused.
+            dog = self.window_dog(out, _start(0.05), quota_stop=0.9)
+            out.write_bytes(_usage_reading(0.05, seven_day=0.95))
+            self.assertEqual(dog.tick(0), "quota_stop")
+            self.assertEqual(dog.summary()["quota_stop"], "during")
+            dog.usage_windows.close()
+            # A forged low reading can't make a used window look fresh: the trial was stopped
+            # before the agent started, so the stream is never read. And on a fresh start, a
+            # forged low reading only adds the real one's rise to the trial's own movement.
+            dog, _ = self.dog(window_budget=0.7, window_fresh=0.1)
+            self.assertEqual(dog.window_start(_start(0.5)), "quota_stop")
+            dog = self.window_dog(out, _start(0.05))
+            out.write_bytes(_usage_reading(0.0) + _usage_reading(0.06))
+            self.assertIsNone(dog.tick(0))
+            self.assertAlmostEqual(dog.usage_windows.moved["five_hour"], 0.06)
             dog.usage_windows.close()
 
     def test_window_mode_counts_across_a_reset_and_never_lowers_the_movement(self):
@@ -508,22 +663,15 @@ class WatchdogTests(unittest.TestCase):
             dog.usage_windows.close()
 
     def test_window_mode_needs_room_in_the_seven_day_window_at_the_start(self):
-        with tempfile.TemporaryDirectory() as td:
-            out = Path(td) / "stdout"
-            dog = self.window_dog(out)
-            with out.open("wb", buffering=0) as f:
-                f.write(_usage_reading(0.05, seven_day=0.81))
-                self.assertEqual(dog.tick(0), "quota_stop")
-            self.assertIn("seven-day usage window was 81% used when the trial started", dog.detail)
-            self.assertEqual(dog.summary()["quota_stop"], "start")
-            self.assertEqual(dog.summary()["limits"]["seven_day_start_max"], 0.8)
-            dog.usage_windows.close()
-            # At 80% it starts, and the five-hour start is still checked.
-            dog = self.window_dog(out)
-            with out.open("wb", buffering=0) as f:
-                f.write(_usage_reading(0.05, seven_day=0.8))
-                self.assertIsNone(dog.tick(0))
-            dog.usage_windows.close()
+        dog, _ = self.dog(window_budget=0.7, window_fresh=0.1)
+        self.assertEqual(dog.window_start(_start(0.05, seven_day=0.81)), "quota_stop")
+        self.assertIn("seven-day usage window was 81% used when the trial started", dog.detail)
+        self.assertEqual(dog.summary()["quota_stop"], "start")
+        self.assertEqual(dog.summary()["limits"]["seven_day_start_max"], 0.8)
+        # At 80% it starts, and the five-hour start is still checked.
+        dog, _ = self.dog(window_budget=0.7, window_fresh=0.1)
+        self.assertIsNone(dog.window_start(_start(0.05, seven_day=0.8)))
+        self.assertEqual(dog.window_start(_start(0.2, seven_day=0.8)), "quota_stop")
 
     def test_window_mode_marks_a_quota_stop_after_the_start(self):
         # A forged seven-day reading mid-trial (the agent can write to the CLI's stdout) is a
@@ -540,10 +688,13 @@ class WatchdogTests(unittest.TestCase):
             dog.usage_windows.close()
 
     def test_window_mode_stops_a_trial_without_a_five_hour_reading(self):
+        # The start reading doesn't stand in for the stream's: without them there is no window
+        # budget.
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "stdout"
             out.touch()
             dog, mon = self.dog(window_budget=0.7, window_reading_usd=0.4)
+            self.assertIsNone(dog.window_start(_start(0.05)))
             dog.watch_stream(out)
             mon.queue.append(_report(1, {HAIKU: {"base": {"output": 600_000}}}))
             self.assertIsNone(dog.tick(0))  # $0.30
@@ -563,6 +714,9 @@ class WatchdogTests(unittest.TestCase):
         args = argparse.Namespace(repetitions=1, quota_stop=90, window_budget=70, window_fresh=10)
         self.assertIsNone(cli.window_mode_problem("claude-code", args))
         self.assertIn("reports none", cli.window_mode_problem("codex", args))
+        # The start reading uses the arm's Claude login (§5.2).
+        no_login = cli.window_mode_problem("command", args, claude_login=False)
+        self.assertIn("`claude:` block", no_login)
         self.assertIn(
             "--repetitions 1", cli.window_mode_problem("claude-code", copy(args, repetitions=3))
         )

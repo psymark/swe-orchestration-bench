@@ -102,6 +102,9 @@ _Avoid_: Budget (on its own), dollar cap
 The largest window share one trial may use before the bench stops it and scores what it built.
 _Avoid_: Budget (on its own)
 
+**Window probe**:
+The bench's own reading of the usage windows just before the agent starts, which a window-mode trial counts its window share from.
+
 **Kill**:
 The bench stopping a trial at one of its limits, with the trial still scored.
 
@@ -111,6 +114,9 @@ _Avoid_: Quota kill
 
 **Exit reason**:
 Why a trial ended.
+
+**Finish rule**:
+The bench ending a trial as completed, not as a kill, when the agent has given its final reply and nothing has happened for the stall limit.
 
 ### Results
 

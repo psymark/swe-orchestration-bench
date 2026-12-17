@@ -12,10 +12,15 @@ deleting its transcripts, but not lower a count already reported: the final acco
 the largest value seen from the monitor, the collected files and the CLI's own stream.
 
 The quota stop (DESIGN §5.2) reads the agent's stdout as it is written: the Claude CLI's
-`rate_limit_event` readings of the subscription's usage windows. The window mode (§5.2) reads
-the same readings: a trial must start on a fresh five-hour window with room left in the
-seven-day window, and it is killed (exit reason `window_budget`) and scored once it has used its
-window budget of the five-hour window.
+`rate_limit_event` readings of the subscription's usage windows. The window mode (§5.2) takes its
+start from a reading made before the agent starts (the window probe, bench/trial.py), which the
+agent can't reach: a trial must start on a fresh five-hour window with room left in the seven-day
+window. It then reads the stream's readings and kills the trial (exit reason `window_budget`),
+scored, once it has used its window budget of the five-hour window since that start.
+
+The finish rule (§7) reads the same stream: when the stall limit passes with the CLI's final
+reply as its last line, the CLI is only waiting on background work, so the trial ends as
+completed instead of being killed as a stall.
 """
 
 from __future__ import annotations
@@ -39,6 +44,9 @@ KILL_REASONS = ("timeout", "output_limit", "dollar_limit", "window_budget", "sta
 # The quota stop keeps a reserve in the user's usage windows. Like a vendor's limit, it is not the
 # arm's failure, so the trial is unscored (§5.2). Its usage still counts as spend.
 QUOTA_STOPS = ("quota_stop",)
+# What `tick` returns when the finish rule ends a trial (§7): the agent gave its final reply and
+# the CLI stayed open, idle, for the stall limit. Not a kill: the trial ends `completed`.
+FINISHED = "finished"
 # Exit reasons as older trial records spell them, before the glossary.
 OLD_EXIT_REASONS = {"budget": "dollar_limit", "quota": "quota_stop"}
 QUOTA_STOP = 0.9  # stop when a usage window reaches this fraction (`bench run --quota-stop`)
@@ -86,17 +94,45 @@ class Limits:
         )
 
 
-class UsageWindowStream:
-    """Follows the agent's stdout file for the CLI's usage readings. Reads at most READ_CHUNK
-    per poll and skips lines longer than the stream parser's limit."""
+def start_problem(start: dict[str, float], lim: Limits) -> str | None:
+    """Why the window mode can't start a trial on this reading (DESIGN §5.2): the five-hour
+    window is more used than `window_fresh`, the seven-day window more than
+    `seven_day_start_max`, or there is no five-hour reading. None: it may start."""
+    week = start.get(WEEK)
+    if week is not None and week > lim.seven_day_start_max + 1e-9:
+        return (
+            f"the seven-day usage window was {week:.0%} used when the trial started; "
+            f"the window mode needs a window share of at most {lim.seven_day_start_max:.0%}"
+        )
+    used = start.get(WINDOW)
+    if used is None:
+        return "the start reading had no five-hour usage window"
+    if used > lim.window_fresh + 1e-9:
+        return (
+            f"the five-hour usage window was {used:.0%} used when the trial started; "
+            f"the window mode needs a window share of at most {lim.window_fresh:.0%}"
+        )
+    return None
 
-    def __init__(self, path: Path):
+
+class UsageWindowStream:
+    """Follows the agent's stdout file for the CLI's usage readings, and for whether its last line
+    is the CLI's final reply (the finish rule, DESIGN §7). Reads at most READ_CHUNK per poll and
+    skips lines longer than the stream parser's limit.
+
+    `start` is the window mode's start reading, made before the agent started (DESIGN §5.2): a
+    reading as `claude_code.rate_reading` returns it. Movement counts from it, so the agent's
+    first response is counted too."""
+
+    def __init__(self, path: Path, start: dict | None = None):
         self.path = path
         self.f: BinaryIO | None = None
         self.buf = b""
         self.skipping = False
         self.readings = 0
-        self.first: dict[str, float] = {}  # each window's first reading
+        # Whether the last complete line is a `result` event: the CLI's final reply so far.
+        self.final_reply_last = False
+        self.first: dict[str, float] = {}  # each window's first reading in the stream
         self.last: dict[str, float | None] = {}
         self.peak: dict[str, float] = {}
         # The window share each window gained during the trial: the sum of its rises from one
@@ -104,27 +140,45 @@ class UsageWindowStream:
         # to it.
         self.moved: dict[str, float] = {}
         self._prev: dict[str, tuple[float, object]] = {}
+        self.start: dict[str, float] = {}
+        if start is not None:
+            resets = start.get("resets_at") or {}
+            for window, used in start["utilization"].items():
+                if used is not None:
+                    self.start[window] = used
+                    self._prev[window] = (used, resets.get(window))
+                    self.moved[window] = 0.0
 
-    def poll(self) -> None:
+    def poll(self) -> bool:
+        """Reads the next piece of the file. False when it had nothing new."""
         if self.f is None:
             try:
                 self.f = self.path.open("rb")
             except OSError:
-                return
+                return False
         data = self.f.read(READ_CHUNK)
         if not data:
-            return
+            return False
         parts = (self.buf + data).split(b"\n")
         self.buf = parts.pop()
         for line in parts:
             if self.skipping:
-                self.skipping = False
+                self.skipping = self.final_reply_last = False
                 continue
             self._line(line)
         if len(self.buf) > claude_code.MAX_EVENT_BYTES:
-            self.buf, self.skipping = b"", True
+            self.buf, self.skipping, self.final_reply_last = b"", True, False
+        return True
+
+    def ends_with_final_reply(self) -> bool:
+        """Whether all the agent has written so far ends with a `result` event and nothing after
+        it, not even part of a line. Reads to the end of the file first: the sandbox bounds it."""
+        while self.poll():
+            pass
+        return self.final_reply_last and not self.buf and not self.skipping
 
     def _line(self, line: bytes) -> None:
+        self.final_reply_last = claude_code.final_reply(line)
         reading = claude_code.rate_reading(line)
         if reading is None:
             return
@@ -155,25 +209,9 @@ class UsageWindowStream:
         return None
 
     def window(self, lim: Limits) -> tuple[str, str] | None:
-        """The window mode's exit reason and detail (DESIGN §5.2): `quota_stop`, unscored, when
-        the trial didn't start on a fresh five-hour window or with room in the seven-day window;
-        `window_budget`, a scored kill, when it has used its window budget. None until then."""
-        week = self.first.get(WEEK)
-        if week is not None and week > lim.seven_day_start_max + 1e-9:
-            return (
-                "quota_stop",
-                f"the seven-day usage window was {week:.0%} used when the trial started; "
-                f"the window mode needs a window share of at most {lim.seven_day_start_max:.0%}",
-            )
-        start = self.first.get(WINDOW)
-        if start is None:
-            return None
-        if start > lim.window_fresh + 1e-9:
-            return (
-                "quota_stop",
-                f"the five-hour usage window was {start:.0%} used when the trial started; "
-                f"the window mode needs a window share of at most {lim.window_fresh:.0%}",
-            )
+        """The window mode's kill (DESIGN §5.2): `window_budget`, scored, once the trial has used
+        its window budget of the five-hour window. The start was checked before the agent
+        started, on a reading the stream can't change. None until then."""
         moved = self.moved.get(WINDOW, 0.0)
         if lim.window_budget is not None and moved >= lim.window_budget - 1e-9:
             return (
@@ -219,12 +257,26 @@ class Watchdog:
         self.reason: str | None = None
         # For a quota stop: "start" when the window mode's start checks made it, else "during".
         self.quota_stop: str | None = None
+        # Set when the finish rule ended the trial (§7): not a kill, so `reason` stays None.
+        self.finished: str | None = None
         self.detail = ""
         self.usage_windows: UsageWindowStream | None = None
+        self.start: dict | None = None  # the window mode's start reading (DESIGN §5.2)
+
+    def window_start(self, reading: dict) -> str | None:
+        """Take the window mode's start from a reading made before the agent started (DESIGN
+        §5.2). Returns `quota_stop`, with its detail recorded, when the trial can't start on it."""
+        self.start = reading
+        if why := start_problem(reading["utilization"], self.limits):
+            self.quota_stop = "start"
+            return self._stop("quota_stop", why)
+        return None
 
     def watch_stream(self, path: Path) -> None:
-        """Read the agent's stdout for usage-window readings (the quota stop)."""
-        self.usage_windows = UsageWindowStream(path)
+        """Read the agent's stdout for usage-window readings (the quota stop and the window
+        budget), counting from the window mode's start reading, and for the CLI's final reply
+        (the finish rule)."""
+        self.usage_windows = UsageWindowStream(path, self.start)
 
     # -- monitor reports -------------------------------------------------------------------------
 
@@ -293,13 +345,12 @@ class Watchdog:
             return self._stop("watchdog_error", "the monitor stopped reporting")
         window_mode = lim.window_budget is not None
         windows = self.usage_windows
-        if windows is not None and (lim.quota_stop is not None or window_mode):
+        if windows is not None:
             windows.poll()
+        if windows is not None and (lim.quota_stop is not None or window_mode):
             # The window mode first: a trial that started fresh and used its window budget is
             # scored.
             if window_mode and (hit := windows.window(lim)):
-                if hit[0] == "quota_stop":
-                    self.quota_stop = "start"
                 return self._stop(*hit)
             if lim.quota_stop is not None and (hit := windows.over(lim.quota_stop)):
                 self.quota_stop = "during"
@@ -349,7 +400,14 @@ class Watchdog:
         if age is not None:
             idle = min(idle, age + (now - self.last_report_t))
         if idle >= lim.stall_s:
-            return self._stop("stall", f"no new tokens, output or file changes for {idle:.0f} s")
+            detail = f"no new tokens, output or file changes for {idle:.0f} s"
+            if windows is not None and windows.ends_with_final_reply():
+                # The finish rule (§7): the CLI gave its final reply and is only kept open, by
+                # background work it is waiting on. Last, so it never replaces a kill. The agent
+                # can forge the reply, but it can end its own CLI as completed anyway.
+                self.finished = f"after the agent's final reply, {detail}"
+                return FINISHED
+            return self._stop("stall", detail)
         return None
 
     def lower_bound(self) -> dict:
@@ -364,6 +422,7 @@ class Watchdog:
             "kill_reason": self.reason,
             "kill_detail": self.detail,
             "quota_stop": self.quota_stop,
+            "finished": self.finished,
             "reports": self.reports,
             "bad_reports": self.bad_reports,
             "usd_equiv": round(self.usd, 6),
@@ -371,4 +430,5 @@ class Watchdog:
             "last_disk": {k: disk.get(k) for k in ("bytes", "entries", "free_bytes", "seconds")},
             "monitor_overflow": self.monitor.overflow,
             "usage_windows": self.usage_windows.summary() if self.usage_windows else None,
+            "window_start": self.start,
         }

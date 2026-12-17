@@ -99,7 +99,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
     limits: dict = {"quota_stop": args.quota_stop / 100 if args.quota_stop < 100 else None}
     if args.window_budget is not None:
-        if why := window_mode_problem(arm.runner, args):
+        login = arm.runner == "fake" or arm.claude is not None
+        if why := window_mode_problem(arm.runner, args, claude_login=login):
             print(f"error: {why}", file=sys.stderr)
             return 2
         limits |= {
@@ -149,10 +150,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
-def window_mode_problem(runner: str, args: argparse.Namespace) -> str | None:
-    """Why `bench run` can't use the window mode (DESIGN §5.2) as asked, or None."""
+def window_mode_problem(
+    runner: str, args: argparse.Namespace, *, claude_login: bool = True
+) -> str | None:
+    """Why `bench run` can't use the window mode (DESIGN §5.2) as asked, or None. Its start
+    reading is a request made with the arm's Claude login, so the arm needs one."""
     if runner == "codex":
         return "the window mode reads Claude's usage windows, and a `codex` arm reports none"
+    if not claude_login:
+        return (
+            "the window mode reads Claude's usage windows with the arm's Claude login, and this "
+            "arm has none: give the `command` arm a `claude:` block"
+        )
     if args.repetitions != 1:
         return (
             "the window mode runs one trial per five-hour window: use --repetitions 1 and start "
