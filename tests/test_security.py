@@ -40,6 +40,15 @@ class ProfileTests(unittest.TestCase):
                 allowed_roots=[],
                 command=["true"],
             ),
+            profile.window_probe_argv(
+                name="bench-t-w",
+                network="bench-egress-t",
+                mounts=[],
+                env_file=env,
+                labels={},
+                allowed_roots=[],
+                command=["true"],
+            ),
             profile.proxy_argv(
                 name="bench-t-p",
                 script=script,
@@ -48,6 +57,7 @@ class ProfileTests(unittest.TestCase):
             ),
         ]
         self.assertEqual(argvs[-1][argvs[-1].index("--") + 1], images.base_tag())
+        self.assertEqual(argvs[-2][argvs[-2].index("--") + 1], images.base_tag())
         for argv in argvs:
             self.assertIn("--entrypoint", argv[: argv.index("--")])
             overrides = dict(
@@ -56,7 +66,9 @@ class ProfileTests(unittest.TestCase):
             expected = {}
             for key in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY"):
                 url = (
-                    "http://bench-t-proxy:3128" if key == "HTTPS_PROXY" and argv == argvs[1] else ""
+                    "http://bench-t-proxy:3128"
+                    if key == "HTTPS_PROXY" and argv in (argvs[1], argvs[2])
+                    else ""
                 )
                 expected[key] = expected[key.lower()] = url
             self.assertEqual(overrides, expected)
@@ -103,6 +115,22 @@ class ProfileTests(unittest.TestCase):
             profile.agent_argv(network="bridge", seccomp=None, **kw)
         with self.assertRaises(BenchError):
             profile.agent_argv(network="bench-egress-t", seccomp=td / "other.json", **kw)
+
+    def test_window_probe_gets_the_trial_network_and_no_volume(self):
+        # The window mode's start reading (DESIGN §5.2) must be out of the agent's reach: no
+        # trial volume, so nothing the task or the arm wrote, and the bench's own image.
+        td = Path(tempfile.mkdtemp())
+        env = td / "env"
+        profile.write_env_file(env, {})
+        kw = dict(name="bench-t-w", env_file=env, labels={}, allowed_roots=[], command=["true"])
+        argv = profile.window_probe_argv(network="bench-egress-t", mounts=[], **kw)
+        self.assertEqual(argv[argv.index("--workdir") + 1], "/tmp")
+        self.assertNotIn("seccomp=", " ".join(argv))
+        with self.assertRaises(BenchError):
+            profile.window_probe_argv(network="bridge", mounts=[], **kw)
+        with self.assertRaises(BenchError):
+            volume = profile.Mount("volume", "bench-t-vol", "/work", readonly=True)
+            profile.window_probe_argv(network="bench-egress-t", mounts=[volume], **kw)
 
     def test_bind_mount_of_home_refused(self):
         with self.assertRaises(BenchError):

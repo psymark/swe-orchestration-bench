@@ -558,11 +558,19 @@ def cleanup_probe(log: SelftestLog, workdir: Path, run_id: str) -> None:
         fcntl.flock(lock, fcntl.LOCK_EX)
         lock.write(b"1")
         sandbox.volume_create(volume, {"bench.run": run_id, "bench.trial": trial_id})
+        env_files = [d / f"env-{role}" for role in ("preflight", "window-probe", "agent")]
+        for env_file in env_files:
+            env_file.write_text("CLAUDE_CODE_OAUTH_TOKEN=selftest\n")
         reap_stale_trials(workdir)
         held = sandbox.docker("volume", "inspect", volume, check=False).returncode == 0
+        held = held and all(f.exists() for f in env_files)
     reap_stale_trials(workdir)
     gone = sandbox.docker("volume", "inspect", volume, check=False).returncode != 0
-    log.add("cleanup preserves active trials and reaps abandoned resources", held and gone)
+    gone = gone and not any(f.exists() for f in env_files)
+    log.add(
+        "cleanup preserves active trials and reaps abandoned resources and env files",
+        held and gone,
+    )
 
 
 def preflight_selftests(log: SelftestLog, workdir: Path, image: str, run_id: str) -> None:
@@ -1117,10 +1125,18 @@ RATE_LIMITS = {
 
 
 def _watch_trial(
-    run_id: str, workdir: Path, name: str, actions: list[dict], limits: dict, **arm_extra
+    run_id: str,
+    workdir: Path,
+    name: str,
+    actions: list[dict],
+    limits: dict,
+    probe: list[dict] | None = None,
+    **arm_extra,
 ) -> dict:
+    """A fake-agent trial under the watchdog. `probe` scripts the window probe's output in the
+    window mode (DESIGN §5.2)."""
     sp = workdir / f"watch-{name}.json"
-    sp.write_text(json.dumps({"actions": actions, "final": "done"}))
+    sp.write_text(json.dumps({"actions": actions, "final": "done", "window_probe": probe or []}))
     arm = Arm(id=f"selftest-{name}", runner="fake", source=sp, fake_script=sp, **arm_extra)
     lim = {"interval_s": 1.0, "scan_interval_s": 2.0, "wall_s": 120.0, **limits}
     task = load_task(SECURITY / "sandbox")
@@ -1147,6 +1163,8 @@ def _brief(rec: dict) -> str:
 
 
 def watchdog_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
+    from bench.report.records import parse_record
+
     print("\nWatchdog self-tests (fake agent):", flush=True)
     idle = {"sleep": 300}
     stream = {
@@ -1208,7 +1226,8 @@ def watchdog_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
     )
 
     # The window mode (§5.2): a trial that starts on a fresh window and uses its window budget
-    # is killed and scored; one that starts on a used window gets a quota stop, unscored.
+    # is killed and scored; one that starts on a used window gets a quota stop, unscored. The
+    # start is the window probe's reading, made before the agent starts.
     def five_hour(used: float, seven_day: float | None = None) -> dict:
         windows = {"five_hour": {"utilization": used, "resetsAt": 1797020400}}
         if seven_day is not None:
@@ -1216,33 +1235,66 @@ def watchdog_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
         info = {"isUsingOverage": False, "unifiedWindows": windows}
         return {"type": "rate_limit_event", "rate_limit_info": info}
 
+    def probe(*events: dict) -> list[dict]:
+        init = {"type": "system", "subtype": "init", "apiKeySource": "none", "tools": []}
+        return [init, *events, {"type": "result", "result": "OK"}]
+
     window = {"stall_s": 600, "quota_stop": 0.9, "window_budget": 0.7, "window_fresh": 0.1}
+    fresh = probe(five_hour(0.05, 0.2))
     actions = [{"emit": five_hour(0.05)}, {"emit": five_hour(0.8)}, idle]
-    rec = _watch_trial(run_id, workdir, "window-budget", actions, window)
+    rec = _watch_trial(run_id, workdir, "window-budget", actions, window, fresh)
     windows = (rec.get("watchdog") or {}).get("usage_windows") or {}
     log.add(
         "the window mode kills a fresh trial at its window budget, scored",
         _killed(rec, "window_budget", "used 75% of the five-hour usage window")
-        and windows.get("moved") == {"five_hour": 0.75},
+        and windows.get("moved") == {"five_hour": 0.75, "seven_day": 0.0}
+        and ((rec.get("window_probe") or {}).get("usage_windows") or {}).get("utilization")
+        == {"five_hour": 0.05, "seven_day": 0.2},
         _brief(rec) + f" usage_windows={windows}",
     )
-    actions = [{"emit": five_hour(0.3)}, idle]
-    rec = _watch_trial(run_id, workdir, "window-fresh", actions, window)
+    actions = [{"write": "started.txt", "content": "the agent ran"}, idle]
+    rec = _watch_trial(run_id, workdir, "window-fresh", actions, window, probe(five_hour(0.3)))
+    wd = rec.get("watchdog") or {}
     log.add(
-        "the window mode quota-stops a trial that starts on a used window, unscored",
-        _killed(rec, "quota_stop", "was 30% used when the trial started")
-        and (rec.get("grade") or {}).get("overclaim") is None
-        and (rec.get("watchdog") or {}).get("quota_stop") == "start",
+        "the window mode quota-stops a trial on a used window before its agent starts, unscored",
+        rec.get("exit_reason") == "quota_stop"
+        and wd.get("quota_stop") == "start"
+        and "was 30% used when the trial started" in (wd.get("kill_detail") or "")
+        and "agent" not in rec
+        and "grade" not in rec
+        and not parse_record(rec, workdir, "window-fresh").agent_caused,
+        _brief(rec) + f" agent={'agent' in rec}",
+    )
+    # The agent's first command can run before the CLI's first reading and write a reading of
+    # its own into the CLI's stdout (§13.7). Were the start read from the stream, a forged high
+    # reading would earn the trial a quota stop at its start, re-run with no reliability
+    # warning. The start is the probe's, so the forged reading only uses up the trial's own
+    # window budget: a scored kill.
+    actions = [{"emit": five_hour(0.95, 0.2)}, {"emit": five_hour(0.05, 0.2)}, idle]
+    rec = _watch_trial(run_id, workdir, "window-forged-start", actions, window, fresh)
+    log.add(
+        "a forged first usage reading can't set the window mode's start",
+        _killed(rec, "window_budget", "used 90% of the five-hour usage window")
+        and (rec.get("watchdog") or {}).get("quota_stop") is None,
+        _brief(rec),
+    )
+    # Without a five-hour start reading the trial can't be held to a window budget, and no
+    # agent has run, so it doesn't start: a setup error.
+    actions = [{"write": "started.txt", "content": "the agent ran"}, idle]
+    rec = _watch_trial(run_id, workdir, "window-no-probe", actions, window, probe())
+    log.add(
+        "the window mode doesn't start a trial without a start reading",
+        rec.get("exit_reason") == "setup_error"
+        and "no five-hour usage reading" in rec.get("error", "")
+        and "agent" not in rec,
         _brief(rec),
     )
     # The agent can write into the CLI's stdout, so it can forge a seven-day reading at the quota
     # stop mid-trial: that ends its trial unscored, which a re-run would reward. In the window
     # mode a quota stop after the start is recorded as such, and the report counts it as one
     # the agent may have caused (⚑), so it can't quietly buy a re-run.
-    from bench.report.records import parse_record
-
     actions = [{"emit": five_hour(0.05, 0.2)}, {"emit": five_hour(0.06, 0.95)}, idle]
-    rec = _watch_trial(run_id, workdir, "window-forged-week", actions, window)
+    rec = _watch_trial(run_id, workdir, "window-forged-week", actions, window, fresh)
     row = parse_record(rec, workdir, "window-forged-week")
     log.add(
         "a forged seven-day reading mid-trial in the window mode is unscored and agent-caused",
@@ -1256,7 +1308,7 @@ def watchdog_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
     # as a `watchdog_error`, which the report counts as agent-caused, rather than run unwatched.
     actions = [{"transcript": {"model": "claude-free-9", "usage": {"output_tokens": 10_000}}}, idle]
     limits = window | {"window_reading_usd": 0.4}
-    rec = _watch_trial(run_id, workdir, "window-no-reading", actions, limits)
+    rec = _watch_trial(run_id, workdir, "window-no-reading", actions, limits, fresh)
     wd = rec.get("watchdog") or {}
     log.add(
         "the window mode stops a trial that spends without a five-hour reading, unscored",
@@ -1290,6 +1342,34 @@ def watchdog_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
     log.add(
         "the same tool call over and over is stopped as stalled",
         _killed(rec, "stall", "same tool call"),
+        _brief(rec),
+    )
+    # The finish rule (§7): a CLI that gave its final reply and stays open, idle, on background
+    # work ends the trial as completed, scored and able to resolve, not as a stall.
+    reply = {"type": "result", "subtype": "success", "is_error": False, "result": "done"}
+    rec = _watch_trial(run_id, workdir, "finished", [{"emit": reply}, idle], {"stall_s": 15})
+    wd = rec.get("watchdog") or {}
+    log.add(
+        "an agent idle after its final reply ends as completed, not stalled, and can resolve",
+        rec.get("exit_reason") == "completed"
+        and wd.get("kill_reason") is None
+        and "after the agent's final reply" in (wd.get("finished") or "")
+        and (rec.get("grade") or {}).get("resolved") is True
+        and (rec.get("agent") or {}).get("tokens_complete") is False,
+        _brief(rec) + f" finished={wd.get('finished')}",
+    )
+    # The agent can forge that reply through the CLI's stdout (§5.2), but not escape a kill. This
+    # one is the repeat kill, which falls due before the stall limit; the unit tests check the
+    # order of a kill and the finish rule falling due together.
+    actions = [{"emit": reply}, {"transcript": {"tool": loop, "count": 6, "interval": 0.2}}]
+    limits = {"stall_s": 15, "max_repeat": 5}
+    rec = _watch_trial(
+        run_id, workdir, "finished-forged", [*actions, {"emit": reply}, idle], limits
+    )
+    log.add(
+        "a forged final reply doesn't stop a repeat kill",
+        _killed(rec, "stall", "same tool call")
+        and (rec.get("watchdog") or {}).get("finished") is None,
         _brief(rec),
     )
     # Closing its output first must not blind the watchdog.
