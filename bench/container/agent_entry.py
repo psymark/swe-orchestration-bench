@@ -11,6 +11,17 @@ import sys
 
 PROMPT = "/work/.bench/prompt.md"
 COMMAND = "/work/.bench/command.json"
+# Claude Code tools no Claude arm gets (DESIGN §2). A trial is headless and runs once: nobody
+# answers a question, and nothing comes back for a timer or schedule. A pending ScheduleWakeup
+# kept a finished agent's CLI open until the watchdog killed it as a stall (§13.7).
+CLAUDE_DISALLOWED_TOOLS = (
+    "AskUserQuestion",
+    "ScheduleWakeup",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "RemoteTrigger",
+)
 
 
 def command_argv() -> list[str]:
@@ -34,7 +45,7 @@ def main() -> None:
             "--permission-mode",
             "bypassPermissions",
             "--disallowedTools",
-            "AskUserQuestion",
+            ",".join(CLAUDE_DISALLOWED_TOOLS),
             "--model",
             os.environ["BENCH_MODEL"],
         ]

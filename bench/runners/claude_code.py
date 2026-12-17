@@ -91,7 +91,8 @@ def _number(value, *, integer: bool = False):
 
 def _init(ev: dict) -> dict:
     info = {k: _field(ev, k, str) for k in ("claude_code_version", "model", "permissionMode")}
-    for key in ("skills", "agents"):
+    # `tools` shows which tools the agent was offered, so a disallowed one shows if it slips back.
+    for key in ("skills", "agents", "tools"):
         info[key] = _field(ev, key, list)
         if not all(isinstance(v, str) for v in info[key] or []):
             raise ValueError(key)
