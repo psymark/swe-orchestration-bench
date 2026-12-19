@@ -237,7 +237,8 @@ def build(trial: TrialRow, results_root: Path) -> Timeline | None:
         for i, (first, last) in enumerate(segments):
             label = name if len(segments) == 1 else f"{name} (turn {i + 1})"
             tl.bars.append(Bar(codex_kind, label, first, last, _rel(results_root, path)))
-            tl.codex_turns += 1
+            if codex_kind == "codex":
+                tl.codex_turns += 1
     tl.dropped_timestamps = reader.dropped
     tl.truncated |= reader.truncated
     if not tl.bars:

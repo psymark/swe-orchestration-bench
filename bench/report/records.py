@@ -20,7 +20,7 @@ from bench.errors import BenchError
 from bench.usage import _jsonl
 
 RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
-VERSION_RE = re.compile(r"[0-9]{4}-[0-9]{2}")
+VERSION_RE = re.compile(r"[0-9]{4}-[0-9]{2}[a-z]?")
 SHA256_RE = re.compile(r"(sha256:)?[0-9a-f]{64}")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 MAX_RECORD = 16 << 20
