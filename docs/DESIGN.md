@@ -42,10 +42,12 @@ These give every user something to compare against.
 |---|---|---|
 | `super-team` | Claude + `implementation-super-team` (Claude subagents) | Exists. |
 | `super-team-lite` | Claude + a reduced super team skill: lanes, verification and integration, with lighter or no specialist review and checkpointing. | **To write.** Measured against `super-team`: is the extra ceremony worth it? Not in M5 (user's decision, 2026-12-14): what it drops isn't settled (§14 item 3). |
-| `super-team-codex` | Codex orchestrator (GPT-6.3 Astra, medium) + `implementation-super-team` + native Codex workers (GPT-6.2 Sol, medium) | Standalone calibration outside the M5 comparison. |
+| `super-team-codex` | Codex orchestrator (GPT-6.3 Astra, medium) + `implementation-super-team` + native Codex workers selected by the skill | Standalone calibration outside the M5 comparison. |
 | `super-team-claude-codex` | Claude orchestrator + `implementation-super-team-codex` + `codex-delegate` (Codex workers) | Exists. Not in M5 (user's decision, 2026-12-14). |
 
-*M5 calibration, separate from §10.1.* The Codex-led arm requests Sol workers in the prompt. The CLI does not enforce that choice. Check each rollout’s `turn_context` and `token_usage_record` for the actual effort and model. The record’s `model_mismatch` lists every model other than the configured lead, so Sol is expected here. A containerized `starter/hello` check on Codex 0.174.0 (2026-12-19, before renaming the arm) recorded one Astra medium lead and two Sol medium child threads, builder and verifier. Both named the lead as parent. The trial resolved and passed the subscription audit.
+*M5 calibration, separate from §10.1.* The arm fixes only the lead model and effort. The skill decides when to delegate and chooses worker models and effort. Check each rollout’s `turn_context` and `token_usage_record` for actual effort and model. The record’s `model_mismatch` lists models other than the configured lead, which can include legitimate worker models.
+
+A containerized `starter/hello` check on Codex 0.174.0 (2026-12-19) used an earlier prompt that required delegation and specified Sol medium workers. It verified the delegation mechanism with an Astra medium lead and two Sol medium child threads, builder and verifier. Both named the lead as parent. The trial resolved and passed the subscription audit.
 
 All arms get **the same spec text** and the same non-interactive preamble. The only differences are the arm's invocation line and whatever it installs. Shared preamble, roughly:
 

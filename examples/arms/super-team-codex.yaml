@@ -7,7 +7,5 @@ install:
     - ~/.codex/skills/implementation-super-team
 invoke: >-
   Use the $implementation-super-team skill to implement the spec below.
-  Delegate at least one implementation lane to a fresh Codex subagent.
-  Use gpt-6.2-sol at medium effort for builders, verifiers and reviewers.
-  Wait for workers and check their results before finishing.
+  You may delegate to Codex subagents as the skill directs.
 probes: [super_team]
