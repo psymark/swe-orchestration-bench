@@ -944,6 +944,7 @@ class SuperTeamTests(unittest.TestCase):
         "work:\n"
         "  - {id: W1, owner: builder-a, agent: aaa, status: done}\n"
         "  - {id: W2, owner: lead, status: done (rechecked)}\n"
+        "  - {id: W3, owner: builder-b, agent_id: eee, agent: fff}\n"
         "  - junk\n"
         "checks:\n"
         "  - {id: C1, kind: lane verification, requirement: W1, agent_id: bbb, status: done}\n"
@@ -951,11 +952,14 @@ class SuperTeamTests(unittest.TestCase):
         "  - {id: C3, kind: independent review, 'agent ID': ccc, status: done}\n"
         "  - {id: C4, kind: Automated, status: done}\n"
         "  - {id: C5, kind: [x], agent: " + "d" * 101 + "}\n"
+        "  - {id: C6, kind: independent review, status: pending}\n"
+        "  - {id: C7, kind: automated, status: 'Skipped: no GPU'}\n"
         "findings:\n"
-        "  - {id: F1, status: fixed+rechecked}\n"
+        "  - {id: F1, status: Fixed+rechecked}\n"
         "  - {id: F2, status: 'fixed by lead, regression test added'}\n"
         "  - {id: F3, status: open}\n"
         "  - {id: F4}\n"
+        "  - {id: F5, status: '✓ done'}\n"
         "blocker: null\n"
     )
 
@@ -970,14 +974,20 @@ class SuperTeamTests(unittest.TestCase):
     def test_version_2_counts_work_checks_and_findings(self):
         m = super_team.run_metrics(self.v2())
         self.assertEqual((m["version"], m["phase"], m["blocked"]), (2, "complete", False))
-        self.assertEqual((m["lanes"], m["lanes_by_status"]), (2, {"done": 2}))
-        self.assertEqual(m["checks"], 5)
+        self.assertEqual((m["lanes"], m["lanes_by_status"]), (3, {"done": 2, "unknown": 1}))
+        self.assertEqual(m["checks"], 7)
+        self.assertEqual(
+            m["checks_by_status"],
+            {"done": 3, "pass": 1, "unknown": 1, "pending": 1, "skipped": 1},
+        )
+        # Only checks that ran count by kind: C6 is still pending and C7 was skipped.
         self.assertEqual(
             m["checks_by_kind"],
             {"lane verification": 1, "integration": 1, "review": 1, "automated": 1, "other": 1},
         )
-        self.assertEqual(m["findings"], 4)
-        self.assertEqual(m["findings_by_disposition"], {"fixed": 2, "open": 1, "unknown": 1})
+        self.assertEqual(m["findings"], 5)
+        # A status counts by its leading letters, in any case; one that starts otherwise is unknown.
+        self.assertEqual(m["findings_by_disposition"], {"fixed": 2, "open": 1, "unknown": 2})
         # Version 2 records no attempts or rounds: None, never a count of 0.
         for key in ("attempts", "attempts_superseded", "verification_rounds", "review_rounds"):
             self.assertIsNone(m[key], key)
@@ -986,8 +996,18 @@ class SuperTeamTests(unittest.TestCase):
     def test_version_2_names_its_workers_by_owner_and_check(self):
         self.assertEqual(
             super_team.attempt_agents(self.v2()),
-            {"aaa": "builder-a W1", "bbb": "lane verification W1", "ccc": "review C3"},
+            {
+                "aaa": "builder-a W1",
+                "eee": "builder-b W3",  # agent_id wins over agent
+                "bbb": "lane verification W1",
+                "ccc": "review C3",
+            },
         )
+
+    def test_a_status_word_is_bounded(self):
+        doc = {"version": 2, "findings": [{"status": "x" * 300}, {"status": "x" * 50 + "y"}]}
+        m = super_team.run_metrics(doc)
+        self.assertEqual(m["findings_by_disposition"], {"x" * 40: 2})
 
     def test_a_blocked_version_2_run_is_blocked(self):
         doc = self.v2() | {"status": "blocked"}

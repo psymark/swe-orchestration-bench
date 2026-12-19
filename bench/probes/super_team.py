@@ -71,7 +71,7 @@ def _word(value: object) -> str:
     if not isinstance(value, str):
         return "unknown"
     m = re.match(r"[a-z]+", value[:200].strip().lower())
-    return m.group() if m else "unknown"
+    return m.group()[:40] if m else "unknown"
 
 
 # A version 2 check's free-text kind, by the first of these its text contains (DESIGN §9).
@@ -81,6 +81,11 @@ CHECK_KINDS = (
     ("verif", "lane verification"),
     ("automat", "automated"),
 )
+
+
+# A version 2 check with one of these status words hasn't run: checks are recorded when they are
+# selected, as pending, and an omitted one as skipped or blocked (the skill's checkpoints.md).
+NOT_RUN = ("pending", "skipped", "blocked")
 
 
 def check_kind(value: object) -> str:
@@ -118,6 +123,7 @@ def run_metrics(doc: dict) -> dict:
         "attempts_by_role": dict(Counter(_label(x.get("role")) for x in attempts)),
         "attempts_superseded": sum(1 for x in attempts if x.get("superseded_by") not in (None, "")),
         "checks": None,
+        "checks_by_status": {},
         "checks_by_kind": {},
         "findings": len(findings),
         "findings_by_disposition": dict(Counter(_label(x.get("disposition")) for x in findings)),
@@ -126,7 +132,8 @@ def run_metrics(doc: dict) -> dict:
 
 def _v2_metrics(doc: dict) -> dict:
     """A version 2 checkpoint in version 1's terms where they match: a work item is a lane and a
-    finding's status word is its disposition. Attempts and rounds aren't recorded: None."""
+    finding's status word is its disposition. Checks count by kind once they have run. Attempts
+    and rounds aren't recorded: None."""
     work, checks, findings = _items(doc, "work"), _items(doc, "checks"), _items(doc, "findings")
     status = _word(doc.get("status"))
     return {
@@ -141,7 +148,12 @@ def _v2_metrics(doc: dict) -> dict:
         "attempts_by_role": {},
         "attempts_superseded": None,
         "checks": len(checks),
-        "checks_by_kind": dict(Counter(check_kind(x.get("kind")) for x in checks)),
+        "checks_by_status": dict(Counter(_word(x.get("status")) for x in checks)),
+        "checks_by_kind": dict(
+            Counter(
+                check_kind(x.get("kind")) for x in checks if _word(x.get("status")) not in NOT_RUN
+            )
+        ),
         "findings": len(findings),
         "findings_by_disposition": dict(Counter(_word(x.get("status")) for x in findings)),
     }

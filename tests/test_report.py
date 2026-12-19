@@ -1101,7 +1101,7 @@ class ReportTests(unittest.TestCase):
         v2 = {
             "version": 2,
             "lanes": 4,
-            "checks": 5,
+            "checks": 6,  # one more than ran: pending, skipped or blocked
             "checks_by_kind": {"lane verification": 4, "automated": 1},
             "verification_rounds": 9,  # ignored: version 2 records no rounds
             "findings": 3,
@@ -1117,7 +1117,12 @@ class ReportTests(unittest.TestCase):
             "findings": 1,
             "findings_by_disposition": {"fixed": 1},
         }
-        probes = [{"runs": {"r": v2}}, {"runs": {"r": v1}}, {"runs": {}, "unreadable": 1}]
+        probes = [
+            {"runs": {"r": v2}},
+            {"runs": {"r": v1}},
+            {"runs": {}, "unreadable": 1},
+            {"runs": {"r": v1, "s": v2}},  # one trial, a checkpoint in each format
+        ]
         for repetition, probe in enumerate(probes, 1):
             write_trial(self.root, record(repetition=repetition, probes={"super_team": probe}))
         ts = records.load_trials(self.root, records.find_runs(self.root, []))[0]
@@ -1125,10 +1130,19 @@ class ReportTests(unittest.TestCase):
         self.assertEqual((loaded[1]["version"], loaded[1]["verification_rounds"]), (2, None))
         self.assertEqual((loaded[2]["version"], loaded[2]["checks"]), (1, None))
         rows = {t.repetition: summary.process_row(t, None) for t in ts}
-        new, old, bad = rows[1], rows[2], rows[3]
+        new, old, bad, both = rows[1], rows[2], rows[3], rows[4]
         self.assertEqual(
             (new["checks"], new["verification_rounds"], new["superseded"], new["findings_fixed"]),
-            (5, None, None, 3),
+            (6, None, None, 3),
+        )
+        self.assertEqual(
+            (both["lanes"], both["checks"], both["verification_rounds"], both["review_rounds"]),
+            (6, 6, 2, 1),
+        )
+        self.assertEqual((both["superseded"], both["findings"], both["findings_fixed"]), (1, 4, 4))
+        self.assertEqual(
+            (both["attempts_by_role"], both["checks_by_kind"]),
+            ({"builder": 3}, {"lane verification": 4, "automated": 1}),
         )
         self.assertEqual(
             (old["checks"], old["verification_rounds"], old["review_rounds"], old["superseded"]),
@@ -1138,7 +1152,7 @@ class ReportTests(unittest.TestCase):
         dash = report_html.DASH
         self.assertEqual(
             report_html._probe_cells(new),
-            [4, dash, "automated 1, lane verification 4", dash, dash, dash, "3 / 3", 0],
+            [4, dash, "automated 1, lane verification 4; 1 not run", dash, dash, dash, "3 / 3", 0],
         )
         self.assertEqual(report_html._probe_cells(old), [2, "builder 3", dash, 1, 2, 1, "1 / 1", 0])
         self.assertEqual(report_html._probe_cells(bad), [dash] * 7 + [1])
@@ -1148,8 +1162,10 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(markup.audit(page)[0], [])
         text = html.unescape(page[page.index('<section id="process">') :])
         self.assertIn("Checks by kind", text)
-        self.assertIn("automated 1, lane verification 4", text)
-        self.assertIn("3 trials with workers or a super_team checkpoint", text)
+        self.assertIn("automated 1, lane verification 4; 1 not run", text)
+        self.assertIn("4 trials with workers or a super_team checkpoint", text)
+        none_ran = new | {"checks_by_kind": {}}
+        self.assertEqual(report_html._probe_cells(none_ran)[2], "none; 6 not run")
 
     def section_text(self, page: str, ident: str, after: str) -> str:
         part = page[page.index(f'<section id="{ident}">') : page.index(f'<section id="{after}">')]

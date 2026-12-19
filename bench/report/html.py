@@ -1569,13 +1569,23 @@ def _probe_cells(r: dict) -> list:
     def counts(d: dict) -> str:
         return ", ".join(f"{k} {v}" for k, v in sorted(d.items())) or DASH
 
+    def checks() -> str:
+        # Version 2 checks that ran, by kind; planned ones still pending, skipped or blocked
+        # are counted apart.
+        if r["checks"] is None or not r["probe"]:
+            return DASH
+        ran = r["checks_by_kind"]
+        not_run = r["checks"] - sum(ran.values())
+        text = counts(ran) if ran else "none"
+        return f"{text}; {not_run} not run" if not_run > 0 else text
+
     def opt(v: int | None) -> int | str:
         return DASH if v is None or not r["probe"] else v
 
     return [
         opt(r["lanes"]),
         counts(r["attempts_by_role"]),
-        counts(r["checks_by_kind"]),
+        checks(),
         opt(r["superseded"]),
         opt(r["verification_rounds"]),
         opt(r["review_rounds"]),
@@ -1610,7 +1620,7 @@ def process_section(s: dict, timelines: dict, results_root: Path, links: Links, 
             ("Mean concurrent", "Summed worker time over the agent's span, trials with workers"),
             ("Orchestrator token share", "The main session's tokens over all Claude tokens"),
             ("Takeovers", "The main session's own edits to product files, per trial"),
-            ("Findings", "Super team review findings per trial, from its checkpoint"),
+            ("Findings", "Super team findings per trial, from its checkpoint"),
         ],
         rows,
         numeric={1, 2, 3, 4, 5, 6, 7},
@@ -1667,7 +1677,11 @@ def process_section(s: dict, timelines: dict, results_root: Path, links: Links, 
                     "Trial",
                     ("Lanes", "Lanes (version 1) or work items (version 2)"),
                     ("Attempts by role", "Version 1 checkpoints only"),
-                    ("Checks by kind", "Version 2 checkpoints only"),
+                    (
+                        "Checks by kind",
+                        "Version 2 only: checks that ran, by kind, and how many more were planned "
+                        "but are pending, skipped or blocked",
+                    ),
                     ("Superseded", "Superseded attempts (version 1 only)"),
                     ("Verification rounds", "Version 1 only"),
                     ("Review rounds", "Version 1 only"),
