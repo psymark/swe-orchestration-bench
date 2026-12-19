@@ -8,7 +8,7 @@ timestamp outside the trial's own start and end (from the harness's record) is d
 - A Claude subagent is one bar, from its transcript's first timestamp to its last.
 - A Codex rollout is one bar per turn: `codex exec resume` appends to the same file (§8), so a
   new bar starts at each `task_started` event, and the gap between turns isn't counted.
-- In a `codex` runner's trial the rollouts are the agent itself, not workers.
+- In a `codex` trial only rollouts marked as spawned threads count as workers.
 - A subagent the super team's checkpoint names (an attempt's `agent_id`) is labelled with the
   attempt's role and lane.
 """
@@ -212,11 +212,16 @@ def build(trial: TrialRow, results_root: Path) -> Timeline | None:
     sessions = real_path(collected, "codex", "sessions")
     rollouts, over = _jsonl.jsonl_files(str(sessions), MAX_FILES) if sessions else ([], False)
     tl.truncated |= over
-    codex_kind = "main" if trial.runner == "codex" else "codex"
     for path in rollouts:
+        codex_kind = "main" if trial.runner == "codex" else "codex"
         segments: list[list[float]] = []
         current: list[float] = []
         for ev, t in reader.events(path):
+            if ev.get("type") == "session_meta":
+                spawn = dig(ev, "payload", "source", "subagent", "thread_spawn")
+                if isinstance(spawn, dict):
+                    codex_kind = "codex"
+                continue  # metadata before the first task_started is not a separate turn
             if (
                 ev.get("type") == "event_msg"
                 and dig(ev, "payload", "type") == "task_started"

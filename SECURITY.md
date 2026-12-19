@@ -28,7 +28,7 @@ Codex runs every command inside its own sandbox (bubblewrap), which needs a Linu
   - no capabilities and `no-new-privileges`;
   - a read-only root and the resource limits;
   - the egress allowlist and no home or Docker-socket mounts.
-- **Where it applies:** the whole container of a Codex arm, including the Claude orchestrator in `super-team-codex`, not just Codex itself.
+- **Where it applies:** the whole container of a Codex arm, including the Claude orchestrator in `super-team-claude-codex`, not just Codex itself.
 - **Where it doesn't apply:** every other arm, and every grading container, keeps Docker's default profile.
 - **How it's checked:** the self-tests run every escape attempt in a Codex container too, including from inside a new user namespace, and count only effects visible outside it. Before every Codex trial, the outer container must connect to its proxy and the inner sandbox must fail to reach that same numeric address. If the outer connection fails, or the sandbox isn't confined, the trial stops before scoring.
 - **Hosts with AppArmor or SELinux:** Docker Desktop on WSL2 ran the full suite. Ubuntu 24.04 CI denied bubblewrap’s mount propagation step. When AppArmor is active and bubblewrap reports a namespace or mount permission denial before the probe can run, the self-test verifies that the trial stopped without scoring and reports the Codex attacks as unsupported. Run the full suite on a compatible host to verify that profile. The harness never relaxes AppArmor: `bench run` refuses an arm that uses Codex on a host where Docker reports AppArmor, before starting anything.
