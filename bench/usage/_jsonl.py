@@ -6,6 +6,7 @@ import json
 import os
 import re
 import stat
+from datetime import datetime
 
 MAX_LINE = 4 << 20  # the same per-event limit as the stream audit
 READ_BUDGET = 16 << 20  # per file per pass, so one huge file cannot starve the others
@@ -13,6 +14,19 @@ MAX_MODELS = 50
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]@-]{0,99}")
 # Long-context price bands: prompt sizes at which some models switch rates (pricing/*.yaml).
 BAND_LIMITS = ((272_000, "272k+"), (100_000, "100k+"))
+
+
+def epoch(value: object) -> float | None:
+    """An ISO 8601 time with a zone, as epoch seconds; None for anything else."""
+    if not isinstance(value, str) or len(value) > 40:
+        return None
+    try:
+        t = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if t.tzinfo is None or not 2000 <= t.year <= 2100:
+        return None
+    return t.timestamp()
 
 
 def band(prompt_tokens: int) -> str:

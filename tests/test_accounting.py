@@ -163,6 +163,23 @@ class CodexRolloutTests(unittest.TestCase):
             pricing.current().cost("openai", totals)["unpriced_models"], ["unattributed"]
         )
 
+    def test_latest_window_across_rollouts_still_audits_older_events(self):
+        r = codex.Rollouts()
+        for path, timestamp, used, credits in (
+            ("lead", "2026-12-19T13:04:39Z", 42, False),
+            ("worker", "2026-12-19T13:04:35Z", 41, True),
+            ("other", None, 40, False),
+        ):
+            limits = {
+                "plan_type": "plus",
+                "credits": {"has_credits": credits},
+                "primary": {"used_percent": used},
+            }
+            event = json.loads(self.count({}, limits))
+            r.feed(_line({**event, "timestamp": timestamp}), path=path)
+        self.assertEqual(r.usage_windows["primary"]["used_percent"], 42)
+        self.assertFalse(r.audit()["ok"])
+
     def test_subscription_audit(self):
         good = {"plan_type": "plus", "credits": {"has_credits": False}}
         cases = [

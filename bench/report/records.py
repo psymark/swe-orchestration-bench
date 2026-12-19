@@ -12,12 +12,12 @@ import os
 import re
 import stat
 from dataclasses import dataclass, field, fields
-from datetime import datetime
 from pathlib import Path
 
 from bench import pricing, watchdog
 from bench.errors import BenchError
 from bench.usage import _jsonl
+from bench.usage._jsonl import epoch
 
 RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
 VERSION_RE = re.compile(r"[0-9]{4}-[0-9]{2}[a-z]?")
@@ -95,19 +95,6 @@ def strings(value: object, limit: int = 200, max_items: int = 200) -> list[str]:
     if not isinstance(value, list):
         return []
     return [clean(x, limit) for x in value[:max_items] if isinstance(x, str)]
-
-
-def epoch(value: object) -> float | None:
-    """An ISO 8601 time with a zone, as epoch seconds; None for anything else."""
-    if not isinstance(value, str) or len(value) > 40:
-        return None
-    try:
-        t = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    if t.tzinfo is None or not 2000 <= t.year <= 2100:
-        return None
-    return t.timestamp()
 
 
 # ---- tokens and prices -------------------------------------------------------------------------
