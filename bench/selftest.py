@@ -1479,18 +1479,25 @@ def watchdog_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
             "content": "a: &a [x, x]\nlanes: [*a, *a]\n",
         },
         {"write": ".super-team/.hidden/state.yaml", "content": state},
+        {  # the skill's checkpoint since 2026-12-14 (DESIGN §9)
+            "write": ".super-team/run-c/state.yaml",
+            "content": "version: 2\nwork: [{id: W1, status: done}]\n"
+            "checks: [{id: C1, kind: lane verification}]\n",
+        },
     ]
     rec = _watch_trial(
         run_id, workdir, "super-team", actions, {"stall_s": 600}, probes=("super_team",)
     )
     probe = (rec.get("probes") or {}).get("super_team") or {}
+    runs = probe.get("runs", {})
     log.add(
-        "super_team probe reads state files and refuses aliased ones",
+        "super_team probe reads both state formats and refuses aliased ones",
         rec.get("exit_reason") == "completed"
-        and probe.get("found") == 2
+        and probe.get("found") == 3
         and probe.get("unreadable") == 1
-        and probe.get("runs", {}).get("run-a", {}).get("lanes") == 2,
-        json.dumps(probe)[:300],
+        and runs.get("run-a", {}).get("lanes") == 2
+        and runs.get("run-c", {}).get("checks_by_kind") == {"lane verification": 1},
+        json.dumps(probe)[:400],
     )
     command_selftests(log, run_id, workdir)
 

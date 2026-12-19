@@ -1562,6 +1562,38 @@ def grid_section(s: dict) -> Safe:
     )
 
 
+def _probe_cells(r: dict) -> list:
+    """A trial's super_team probe counts. A count its checkpoints' format doesn't record (§9), or
+    any count when no state file could be read, is a dash."""
+
+    def counts(d: dict) -> str:
+        return ", ".join(f"{k} {v}" for k, v in sorted(d.items())) or DASH
+
+    def checks() -> str:
+        # Version 2 checks that ran, by kind; planned ones still pending, skipped or blocked
+        # are counted apart.
+        if r["checks"] is None or not r["probe"]:
+            return DASH
+        ran = r["checks_by_kind"]
+        not_run = r["checks"] - sum(ran.values())
+        text = counts(ran) if ran else "none"
+        return f"{text}; {not_run} not run" if not_run > 0 else text
+
+    def opt(v: int | None) -> int | str:
+        return DASH if v is None or not r["probe"] else v
+
+    return [
+        opt(r["lanes"]),
+        counts(r["attempts_by_role"]),
+        checks(),
+        opt(r["superseded"]),
+        opt(r["verification_rounds"]),
+        opt(r["review_rounds"]),
+        f"{r['findings_fixed']} / {r['findings']}" if r["probe"] else DASH,
+        r["unreadable"],
+    ]
+
+
 def process_section(s: dict, timelines: dict, results_root: Path, links: Links, ids: dict) -> Safe:
     by_arm = s["process_by_arm"]
     arms = [a["arm"] for a in arm_order(s)]
@@ -1588,7 +1620,7 @@ def process_section(s: dict, timelines: dict, results_root: Path, links: Links, 
             ("Mean concurrent", "Summed worker time over the agent's span, trials with workers"),
             ("Orchestrator token share", "The main session's tokens over all Claude tokens"),
             ("Takeovers", "The main session's own edits to product files, per trial"),
-            ("Findings", "Super team review findings per trial, from its checkpoint"),
+            ("Findings", "Super team findings per trial, from its checkpoint"),
         ],
         rows,
         numeric={1, 2, 3, 4, 5, 6, 7},
@@ -1597,7 +1629,7 @@ def process_section(s: dict, timelines: dict, results_root: Path, links: Links, 
     blocks = []
     for arm in arms:
         mine = [r for r in s["process"] if r["trial"].arm == arm]
-        listed = [r for r in mine if (r["workers"] or 0) > 0 or r["probe"]]
+        listed = [r for r in mine if (r["workers"] or 0) > 0 or r["probe"] or r["unreadable"]]
         if not listed:
             continue
         rows, probe_rows = [], []
@@ -1608,21 +1640,8 @@ def process_section(s: dict, timelines: dict, results_root: Path, links: Links, 
                 types.append(f"Codex worker turns {r['codex_turns']}")
             split = " / ".join(usd(r["usd_split"].get(k)) for k in ("main", "subagents", "codex"))
             ref = h("a", {"href": anchor(ids[t.key])}, f"{t.task} r{t.repetition}")
-            if r["probe"]:
-                roles = (
-                    ", ".join(f"{k} {v}" for k, v in sorted(r["attempts_by_role"].items())) or DASH
-                )
-                probe_rows.append(
-                    [
-                        ref,
-                        r["lanes"],
-                        roles,
-                        r["superseded"],
-                        r["verification_rounds"],
-                        r["review_rounds"],
-                        f"{r['findings_fixed']} / {r['findings']}",
-                    ]
-                )
+            if r["probe"] or r["unreadable"]:
+                probe_rows.append([ref, *_probe_cells(r)])
             peak = r["peak"] if r["peak"] is not None else DASH
             rows.append(
                 [
@@ -1656,15 +1675,21 @@ def process_section(s: dict, timelines: dict, results_root: Path, links: Links, 
             table(
                 [
                     "Trial",
-                    "Lanes",
-                    "Attempts by role",
-                    "Superseded",
-                    "Verification rounds",
-                    "Review rounds",
+                    ("Lanes", "Lanes (version 1) or work items (version 2)"),
+                    ("Attempts by role", "Version 1 checkpoints only"),
+                    (
+                        "Checks by kind",
+                        "Version 2 only: checks that ran, by kind, and how many more were planned "
+                        "but are pending, skipped or blocked",
+                    ),
+                    ("Superseded", "Superseded attempts (version 1 only)"),
+                    ("Verification rounds", "Version 1 only"),
+                    ("Review rounds", "Version 1 only"),
                     "Findings fixed / raised",
+                    ("Unreadable", "State files the probe couldn't parse"),
                 ],
                 probe_rows,
-                numeric={1, 3, 4, 5, 6},
+                numeric={1, 4, 5, 6, 7, 8},
             )
             if probe_rows
             else None

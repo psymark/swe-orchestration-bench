@@ -309,15 +309,21 @@ def _probe(rec: dict) -> dict | None:
     for name, m in list(st["runs"].items())[:20]:
         if not isinstance(m, dict):
             continue
+        # A version 2 checkpoint records checks, not attempts or rounds (DESIGN §9): None. Records
+        # from before version 2 was read carry no version and are version 1.
+        v2 = m.get("version") == 2
         runs[clean(name, 80)] = {
+            "version": 2 if v2 else 1,
             "phase": text(m.get("phase"), 40) or "unknown",
             "lanes": count(m.get("lanes")) or 0,
             "lanes_by_status": counter(m.get("lanes_by_status")),
-            "verification_rounds": count(m.get("verification_rounds")) or 0,
-            "review_rounds": count(m.get("review_rounds")) or 0,
-            "attempts": count(m.get("attempts")) or 0,
+            "verification_rounds": None if v2 else (count(m.get("verification_rounds")) or 0),
+            "review_rounds": None if v2 else (count(m.get("review_rounds")) or 0),
+            "attempts": None if v2 else (count(m.get("attempts")) or 0),
             "attempts_by_role": counter(m.get("attempts_by_role")),
-            "attempts_superseded": count(m.get("attempts_superseded")) or 0,
+            "attempts_superseded": None if v2 else (count(m.get("attempts_superseded")) or 0),
+            "checks": (count(m.get("checks")) or 0) if v2 else None,
+            "checks_by_kind": counter(m.get("checks_by_kind")),
             "findings": count(m.get("findings")) or 0,
             "findings_by_disposition": counter(m.get("findings_by_disposition")),
         }

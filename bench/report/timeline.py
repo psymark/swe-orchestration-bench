@@ -9,8 +9,9 @@ timestamp outside the trial's own start and end (from the harness's record) is d
 - A Codex rollout is one bar per turn: `codex exec resume` appends to the same file (§8), so a
   new bar starts at each `task_started` event, and the gap between turns isn't counted.
 - In a `codex` trial only rollouts marked as spawned threads count as workers.
-- A subagent the super team's checkpoint names (an attempt's `agent_id`) is labelled with the
-  attempt's role and lane.
+- A subagent the super team's checkpoint names is labelled from it: a version 1 attempt's
+  `agent_id` with the attempt's role and lane, a version 2 work item's agent with its owner and
+  id, and a version 2 check's agent with its kind and requirement (`super_team.attempt_agents`).
 """
 
 from __future__ import annotations
@@ -113,7 +114,7 @@ def _rel(results_root: Path, path: str) -> str:
 
 
 def _attempt_labels(collected: Path) -> dict[str, str]:
-    """agent_id → "role lane" from each collected super team checkpoint."""
+    """agent id → label from each collected super team checkpoint (`super_team.attempt_agents`)."""
     out: dict[str, str] = {}
     root = real_path(collected, "probes", "super-team")
     if root is None:

@@ -289,15 +289,23 @@ def process_row(t: TrialRow, tl: Timeline | None) -> dict:
     total = sum(t.role_tokens.values())
     st_runs = (t.probe or {}).get("runs") or {}
     roles: Counter = Counter()
-    findings = fixed = lanes = ver = rev = superseded = 0
+    kinds: Counter = Counter()
+    findings = fixed = lanes = 0
+    # Rounds and superseded attempts come from version 1 checkpoints, checks from version 2; a
+    # count no checkpoint of the trial records is None, not 0 (DESIGN §9).
+    ver = rev = superseded = checks = None
     for m in st_runs.values():
         roles.update(m["attempts_by_role"])
+        kinds.update(m["checks_by_kind"])
         findings += m["findings"]
         fixed += m["findings_by_disposition"].get("fixed", 0)
         lanes += m["lanes"]
-        ver = max(ver, m["verification_rounds"])
-        rev = max(rev, m["review_rounds"])
-        superseded += m["attempts_superseded"]
+        if m["version"] == 2:
+            checks = (checks or 0) + m["checks"]
+        else:
+            ver = max(ver or 0, m["verification_rounds"])
+            rev = max(rev or 0, m["review_rounds"])
+            superseded = (superseded or 0) + m["attempts_superseded"]
     overhead = None
     if t.runner != "codex" and total:
         overhead = t.role_tokens.get("main", 0) / total
@@ -315,8 +323,11 @@ def process_row(t: TrialRow, tl: Timeline | None) -> dict:
         "tokens": dict(t.role_tokens),
         "usd_split": dict(t.role_usd),
         "probe": bool(st_runs),
+        "unreadable": (t.probe or {}).get("unreadable") or 0,
         "lanes": lanes,
         "attempts_by_role": dict(roles),
+        "checks": checks,
+        "checks_by_kind": dict(kinds),
         "superseded": superseded,
         "verification_rounds": ver,
         "review_rounds": rev,
