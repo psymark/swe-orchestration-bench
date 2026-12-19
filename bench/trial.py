@@ -412,12 +412,14 @@ class Trial:
         )
         spec: RunnerSpec | None = None
         try:
-            self.image_ref, image_id = images.resolve(self.task.image, self.task.env_path)
+            self.image_ref, image_id = images.resolve(
+                self.task.image, self.task.env_path, self.task.python_path
+            )
             self.grade_ref = self.image_ref
             grade_image_id = image_id
             if self.task.grade.image:
                 self.grade_ref, grade_image_id = images.resolve(
-                    self.task.grade.image, self.task.env_path
+                    self.task.grade.image, self.task.env_path, self.task.python_path
                 )
             spec = runner_spec(self.arm, self.opts)
             spec.env.update(self.opts.extra_env)
@@ -541,10 +543,14 @@ class Trial:
         TRIALS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.raw.mkdir(mode=0o700)
         try:
-            self.image_ref, _ = images.resolve(self.task.image, self.task.env_path)
+            self.image_ref, _ = images.resolve(
+                self.task.image, self.task.env_path, self.task.python_path
+            )
             self.grade_ref = self.image_ref
             if self.task.grade.image:
-                self.grade_ref, _ = images.resolve(self.task.grade.image, self.task.env_path)
+                self.grade_ref, _ = images.resolve(
+                    self.task.grade.image, self.task.env_path, self.task.python_path
+                )
             collected = self.raw / "collected"
             collected.mkdir(mode=0o700)
             (collected / "patch.diff").write_bytes(patch)
@@ -912,7 +918,12 @@ class Trial:
         try:
             base_ref, _ = images.resolve("base")
             (self.raw / "lint.json").write_text(
-                json.dumps({"protected_paths": list(self.task.protected_paths)})
+                json.dumps(
+                    {
+                        "protected_paths": list(self.task.protected_paths),
+                        "python_path": list(self.task.python_path),
+                    }
+                )
             )
             sandbox.volume_create(self.lvol, self.label)
             mounts = [

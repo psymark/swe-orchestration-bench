@@ -5,6 +5,7 @@ import io
 import itertools
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -19,7 +20,7 @@ from unittest import mock
 from bench import grade, images, trial
 from bench.egress import proxy
 from bench.errors import BenchError, UnsafePathError
-from bench.paths import REPO_ROOT
+from bench.paths import REPO_ROOT, tree_sha256
 from bench.runners import claude_code
 from bench.sandbox import safe_extract
 from bench.task import load_task
@@ -759,6 +760,21 @@ class LintTests(unittest.TestCase):
         (root / "linked").symlink_to(root / "pkg")
         self.assertEqual(self.mod.mypy_targets(root), ["pkg", "top.py", "src/lib"])
 
+    def test_mypy_targets_include_the_import_roots(self):
+        root = Path(tempfile.mkdtemp())
+        for rel in ("py-polars/src/polars/__init__.py", "py-polars/src/mod.py",
+                    "py-polars/tests/test_x.py", "elsewhere/pkg/__init__.py"):  # fmt: skip
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text("")
+        (root / "linkroot").symlink_to(root / "elsewhere")
+        self.assertEqual(self.mod.mypy_targets(root), [])
+        roots = ("py-polars/src", ".", "py-polars/src")
+        want = ["py-polars/src/mod.py", "py-polars/src/polars"]
+        self.assertEqual(self.mod.mypy_targets(root, roots), want)
+        # A root the patch turned into a link, or one that leaves the tree, is not looked in.
+        for bad in ("linkroot", "linkroot/.", "/etc", "../" + root.name + "/elsewhere"):
+            self.assertEqual(self.mod.mypy_targets(root, (bad,)), [], bad)
+
     def test_added_suppressions(self):
         patch = "+++ b/x.py\n+x = 1  # type: ignore[assignment]\n+# noqa\n-y  # noqa\n+z = 2\n"
         self.assertEqual(grade.added_suppressions(patch), 2)
@@ -782,6 +798,23 @@ class DerivedImageTests(unittest.TestCase):
         self.assertIn('ENV PATH="/opt/claude:/opt/codex/bin:/opt/venv/bin:/usr/bin:/bin"', text)
         self.assertIn("FROM swe-bench-src:", text)
         self.assertIn('ENV PYTHONPATH="/work/repo"', text)
+
+    def test_pythonpath_is_the_import_roots_in_the_tree(self):
+        env = json.dumps(["PATH=/usr/bin:/bin", "PYTHONPATH=/app"]).encode()
+        src = "reg/img@sha256:" + "a" * 64
+        with (
+            mock.patch.object(images.sandbox, "image_id", return_value="sha256:x"),
+            mock.patch.object(images.sandbox, "docker", return_value=mock.Mock(stdout=env)),
+        ):
+            # The default leaves the text, and so every existing derived image's tag, unchanged.
+            self.assertEqual(images._derived_dockerfile(src, ()),
+                             images._derived_dockerfile(src, (), (".",)))  # fmt: skip
+            text = images._derived_dockerfile(src, (), ("py-polars/src", "."))
+            for bad in ((), ("../hidden",), ("/etc",), ('a"\nRUN x',), ("src\n",)):
+                with self.assertRaises(BenchError, msg=bad):
+                    images._derived_dockerfile(src, (), bad)
+        self.assertIn('ENV PYTHONPATH="/work/repo/py-polars/src:/work/repo"\n', text)
+        self.assertNotIn("/app", text)
 
     def test_task_fields(self):
         root = Path(tempfile.mkdtemp()) / "hello"
@@ -807,6 +840,40 @@ class DerivedImageTests(unittest.TestCase):
             else:
                 with self.assertRaises(BenchError):
                     load_task(root)
+
+    def test_python_path_names_directories_of_the_repo(self):
+        root = Path(tempfile.mkdtemp()) / "hello"
+        shutil.copytree(REPO_ROOT / "tasks" / "starter" / "hello", root)
+        (root / "repo" / "py-polars" / "src").mkdir(parents=True)
+        (root / "repo" / "py-polars" / "src" / "m.py").write_text("")
+        own = "image: x@sha256:" + "b" * 64
+        doc = re.sub(r"(?m)^image: base.*$", own, (root / "task.yaml").read_text())
+        doc = re.sub(r"(?m)^base_sha256: .*$", f"base_sha256: {tree_sha256(root / 'repo')}", doc)
+        (root / "task.yaml").write_text(doc)
+        self.assertEqual(load_task(root).python_path, (".",))
+        for extra, want in (
+            ("python_path: [py-polars/src]\n", ("py-polars/src",)),
+            ("python_path: [py-polars/src, .]\n", ("py-polars/src", ".")),
+            ("python_path: []\n", (".",)),
+            ("python_path: [../hidden]\n", None),
+            ("python_path: [/work/repo]\n", None),
+            ("python_path: [py-polars/missing]\n", None),  # not a directory of repo/
+            ("python_path: [py-polars/src/m.py]\n", None),
+            ("python_path: [py-polars/src, py-polars/src]\n", None),
+            ('python_path: ["py-polars/src\\n"]\n', None),  # a newline, in YAML
+            ("python_path: [.hidden]\n", None),
+        ):
+            (root / "task.yaml").write_text(doc + extra)
+            if want:
+                self.assertEqual(load_task(root).python_path, want, extra)
+            else:
+                with self.assertRaises(BenchError, msg=extra):
+                    load_task(root)
+        # The bench base image sets its own PYTHONPATH, so the field would be ignored there.
+        base_doc = doc.replace(own, "image: base")
+        (root / "task.yaml").write_text(base_doc + "python_path: [py-polars/src]\n")
+        with self.assertRaises(BenchError):
+            load_task(root)
 
 
 class Nl2RepoImporterTests(unittest.TestCase):
@@ -910,7 +977,7 @@ class RoadmapImporterTests(unittest.TestCase):
         kw = {"suite": "roadmap", "grade_timeout_s": 600, "file_timeout_s": 300,
               "wall_minutes": 60, "dest_root": root}  # fmt: skip
         fill = mock.patch.object(r, "_base_tree", lambda image, d: (d / "lib.py").write_text(""))
-        with fill:
+        with fill, mock.patch.object(r, "_image_env", return_value=["PYTHONPATH=/app:"]):
             dest = r.convert(src, image=self.IMAGE, package="lib", **kw)
             for image, package in ((self.IMAGE.replace("lib-1.0", "other"), "lib"),
                                    (self.IMAGE.split("@")[0], "lib"),
@@ -924,6 +991,58 @@ class RoadmapImporterTests(unittest.TestCase):
                                                   "target-02": ("test_02_extra.py",)})  # fmt: skip
         self.assertEqual((dest / "hidden" / "pytest.ini").read_text(), "[pytest]\n")
         self.assertFalse((dest / "hidden" / "helper.py").exists())
+        self.assertEqual(t.python_path, (".",))
+        cfg = json.loads((dest / "hidden" / "run_tests.json").read_text())
+        self.assertEqual(cfg["python_path"], ["."])
+
+    def test_import_roots_are_the_images_pythonpath_under_app(self):
+        from bench.importers import roadmapbench as r
+
+        for value, want in (
+            ("/app/py-polars/src:", ["py-polars/src"]),
+            ("/app:", ["."]),
+            ("/app/:/app/src/:/app/src", [".", "src"]),
+            (None, ["."]),
+        ):
+            env = ["PATH=/usr/bin"] + ([f"PYTHONPATH={value}"] if value is not None else [])
+            self.assertEqual(r.import_roots(self.IMAGE, env), want, value)
+        for value in ("/usr/lib/python3", "/application", "/app/../etc", "/app/a//b",
+                      "/app/.venv", "/app/a b", ":".join(f"/app/d{i}" for i in range(9)),
+                      ):  # fmt: skip
+            with self.assertRaises(BenchError, msg=value):
+                r.import_roots(self.IMAGE, [f"PYTHONPATH={value}"])
+        for value in ("/usr/lib/python3", "/application", "/app:/opt/site"):
+            with self.assertRaisesRegex(BenchError, "outside /app", msg=value):
+                r.import_roots(self.IMAGE, [f"PYTHONPATH={value}"])
+        with self.assertRaises(BenchError):
+            r.import_roots(self.IMAGE, ["PYTHONPATH=/app", "PYTHONPATH=/app/src"])
+
+    def test_convert_finds_the_package_under_an_import_root(self):
+        from bench.importers import roadmapbench as r
+
+        src, root = self._source(), Path(tempfile.mkdtemp())
+        kw = {"suite": "roadmap", "grade_timeout_s": 600, "file_timeout_s": 300,
+              "wall_minutes": 60, "dest_root": root, "image": self.IMAGE}  # fmt: skip
+
+        def tree(image, d):
+            (d / "py-lib" / "src" / "lib").mkdir(parents=True)
+            (d / "py-lib" / "src" / "lib" / "__init__.py").write_text("")
+
+        def env(*entries):
+            return mock.patch.object(r, "_image_env", return_value=list(entries))
+
+        with mock.patch.object(r, "_base_tree", tree):
+            with env("PYTHONPATH=/app/py-lib/src:"):
+                dest = r.convert(src, package="lib", **kw)
+                self.assertEqual(load_task(dest).python_path, ("py-lib/src",))
+                cfg = json.loads((dest / "hidden" / "run_tests.json").read_text())
+                self.assertEqual(cfg["python_path"], ["py-lib/src"])
+                for package in ("other", "src"):  # not under the root, or not a package
+                    with self.assertRaises(BenchError, msg=package):
+                        r.convert(src, package=package, **kw)
+            for entries in ((), ("PYTHONPATH=/app/py-lib/missing",)):
+                with env(*entries), self.assertRaises(BenchError, msg=entries):
+                    r.convert(src, package="lib", **kw)
 
 
 class TerminalBenchImporterTests(unittest.TestCase):

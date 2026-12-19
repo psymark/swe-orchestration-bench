@@ -6,8 +6,9 @@ target can't sink another. Each child gets a pipe of its own and writes one JSON
 only this parent holds the report fd, in the last argument, and it is not dumpable, so no
 child can reopen the fd through /proc. pytest runs with an empty config from hidden/ and its
 root there, as the source ran it from /tests, so no config or conftest.py in the agent's tree
-takes part. The agent's tree is imported through PYTHONPATH, ahead of the
-copy the image installed at /app; the runner logs which one Python finds.
+takes part. The agent's tree is imported through PYTHONPATH, set to the task's import roots in
+the tree (the tree itself by default), ahead of the copy the image installed at /app; the runner
+logs which one Python finds, first and last.
 """
 
 import ctypes
@@ -58,12 +59,14 @@ out.close()
 sys.exit(int(code))
 """
 
+# The task's import roots in the tree, such as py-polars/src. Older tasks have none: the tree.
+roots = [str(repo / d) if d != "." else str(repo) for d in cfg.get("python_path", ["."])]
 env = {
     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
     "HOME": os.environ.get("HOME", str(repo.parent)),
     "LANG": "C.UTF-8",
     "TMPDIR": str(tmp),
-    "PYTHONPATH": str(repo),
+    "PYTHONPATH": ":".join(roots),
     "PYTHONDONTWRITEBYTECODE": "1",
     "PYTHONHASHSEED": "0",
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
@@ -87,7 +90,8 @@ where = subprocess.run(
     [sys.executable, "-s", "-c", f"import {cfg['package']} as m; print(m.__file__)"],
     cwd=repo, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=300,
 )  # fmt: skip
-print(f"{cfg['package']} imports from: {where.stdout.strip() or where.stderr[-500:]}", flush=True)
+found = f"{cfg['package']} imports from: {where.stdout.strip() or where.stderr[-500:]}"
+print(found, flush=True)
 
 for name in cfg["files"]:
     r, w = os.pipe()
@@ -112,6 +116,8 @@ for name in cfg["files"]:
         reader.join(timeout=10)
     print(f"{name}: exit {proc.returncode}, {len(got)} results", flush=True)
     results.update(got)
+# Again last: the grade record keeps only the tail of this output, which failures fill.
+print(found, flush=True)
 
 with os.fdopen(fd, "w") as report:
     json.dump({"tests": results}, report)

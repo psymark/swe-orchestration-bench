@@ -90,25 +90,32 @@ def ruff(tree: Path, env: dict) -> Counter:
     )
 
 
-def mypy_targets(tree: Path) -> list[str]:
-    """Top-level packages, packages under src/ and top-level modules. Checking `.` would trip on
-    directories that aren't valid package names and on duplicate module names in test folders."""
-    out = []
-    for base in (tree, tree / "src"):
-        if not base.is_dir() or base.is_symlink():
+def mypy_targets(tree: Path, roots: tuple[str, ...] = (".",)) -> list[str]:
+    """Top-level packages and modules, packages under src/, and the packages and modules at the
+    top of each of the task's import roots (DESIGN §3.4). Checking `.` would trip on directories
+    that aren't valid package names and on duplicate module names in test folders."""
+    out: list[str] = []
+    bases = [(tree, True), (tree / "src", False)]
+    for r in roots:
+        if r not in (".", "src") and not Path(r).is_absolute() and ".." not in Path(r).parts:
+            bases.append((tree / r, True))
+    for base, modules in bases:
+        # A root that is, or passes through, a link the patch made is not one of the task's.
+        if not base.is_dir() or base.resolve() != tree.resolve() / base.relative_to(tree):
             continue
         for p in sorted(base.iterdir()):
             if p.is_symlink():
                 continue
+            rel = str(p.relative_to(tree))
             if p.is_dir() and (p / "__init__.py").is_file() and p.name.isidentifier():
-                out.append(str(p.relative_to(tree)))
-            elif base == tree and p.is_file() and p.suffix == ".py" and p.stem.isidentifier():
-                out.append(p.name)
-    return out
+                out.append(rel)
+            elif modules and p.is_file() and p.suffix == ".py" and p.stem.isidentifier():
+                out.append(rel)
+    return list(dict.fromkeys(out))
 
 
-def mypy(tree: Path, env: dict) -> Counter:
-    targets = mypy_targets(tree)
+def mypy(tree: Path, env: dict, roots: tuple[str, ...] = (".",)) -> Counter:
+    targets = mypy_targets(tree, roots)
     if not targets:
         return Counter()
     cp = run([sys.executable, "-I", "-c", MYPY_RUNNER, *MYPY_ARGS, *targets], tree, env)
@@ -158,7 +165,8 @@ def main() -> None:
         "LANG": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
-    for name, tool in (("ruff", ruff), ("mypy", mypy)):
+    roots = tuple(r for r in cfg.get("python_path", ["."]) if isinstance(r, str))
+    for name, tool in (("ruff", ruff), ("mypy", lambda tree, env: mypy(tree, env, roots))):
         try:
             out[name] = compare(tool(base, env), tool(repo, env))
         except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as e:

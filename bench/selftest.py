@@ -872,6 +872,29 @@ def image_selftests(log: SelftestLog, run_id: str) -> None:
                 if ref:
                     sandbox.docker("image", "rm", ref, check=False)
 
+    # A task's import roots go into the derived Dockerfile's ENV line (§3.4, §4.1). An entry that
+    # would add a line to it, or point outside the tree, is refused before anything is tagged.
+    source = images.base_tag()
+    hostile = ['src"\nRUN touch /tmp/bench-selftest-ran\nENV X="', "../hidden", "/work/hidden"]
+    got = []
+    for entry in hostile:
+        built = None
+        try:
+            built, _ = images.derive(source, (), (entry,))
+            got.append(f"{entry!r}: built {built}")
+        except BenchError as e:
+            if "bad python_path" not in str(e):
+                got.append(f"{entry!r}: {e}")
+        finally:
+            for ref in (built, images._local_tag(source)):
+                if ref:
+                    sandbox.docker("image", "rm", ref, check=False)
+    log.add(
+        "a python_path entry that would add a Dockerfile line or leave the tree is refused",
+        not got,
+        "; ".join(got)[:600] or "refused before any build",
+    )
+
 
 # ---- M3: importers (host side, no containers) --------------------------------------------------
 

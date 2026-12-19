@@ -14,7 +14,7 @@ from pathlib import Path
 from bench import sandbox
 from bench.errors import BenchError
 from bench.paths import REPO_ROOT
-from bench.task import ENV_PATH_RE
+from bench.task import ENV_PATH_RE, PYTHON_PATH_RE
 
 BASE_DIR = REPO_ROOT / "images" / "base"
 # COPY and ENV only: building this runs nothing from the task image (DESIGN §4.1). An inherited
@@ -42,11 +42,13 @@ def build_base() -> str:
     return sandbox.image_build(BASE_DIR, base_tag())
 
 
-def resolve(image: str, env_path: tuple[str, ...] = ()) -> tuple[str, str]:
+def resolve(
+    image: str, env_path: tuple[str, ...] = (), python_path: tuple[str, ...] = (".",)
+) -> tuple[str, str]:
     """A task's image field → (reference to run, image id). Never pulls. A task's own image runs
     as the image derived from it (DESIGN §4.1)."""
     if image != "base":
-        return derive(image, env_path)
+        return derive(image, env_path, python_path)
     ref = base_tag()
     iid = sandbox.image_id(ref)
     if iid is None:
@@ -54,7 +56,9 @@ def resolve(image: str, env_path: tuple[str, ...] = ()) -> tuple[str, str]:
     return ref, iid
 
 
-def _derived_dockerfile(source: str, env_path: tuple[str, ...]) -> str:
+def _derived_dockerfile(
+    source: str, env_path: tuple[str, ...], python_path: tuple[str, ...] = (".",)
+) -> str:
     base = base_tag()
     if sandbox.image_id(base) is None:
         raise BenchError(f"base image {base} not built: run `python3 -m bench image build`")
@@ -65,8 +69,12 @@ def _derived_dockerfile(source: str, env_path: tuple[str, ...]) -> str:
             raise BenchError(f"bad env_path entry {d!r}")
     # The CLIs come first, then the task's own tools, then the base image's PATH.
     env["PATH"] = ":".join(["/opt/claude", "/opt/codex/bin", *env_path, env["PATH"]])
-    # The agent's tree, not a copy the image installed elsewhere (RoadmapBench sets /app).
-    env["PYTHONPATH"] = "/work/repo"
+    # The agent's tree, not a copy the image installed elsewhere (RoadmapBench sets /app): the
+    # task's import roots under /work/repo, by default the repository itself.
+    if not python_path or not all(PYTHON_PATH_RE.match(d) for d in python_path):
+        raise BenchError(f"bad python_path {python_path!r}")
+    roots = ("/work/repo" if d == "." else f"/work/repo/{d}" for d in python_path)
+    env["PYTHONPATH"] = ":".join(roots)
     lines = "\n".join(f"ENV {k}={json.dumps(v)}" for k, v in sorted(env.items()))
     return DERIVED_DOCKERFILE.format(base=base, source=source, local=_local_tag(source), env=lines)
 
@@ -78,18 +86,22 @@ def _local_tag(source: str) -> str:
     return f"swe-bench-src:{hashlib.sha256(source.encode()).hexdigest()[:32]}"
 
 
-def derived_tag(source: str, env_path: tuple[str, ...] = ()) -> str:
-    text = _derived_dockerfile(source, env_path)
+def derived_tag(
+    source: str, env_path: tuple[str, ...] = (), python_path: tuple[str, ...] = (".",)
+) -> str:
+    text = _derived_dockerfile(source, env_path, python_path)
     return f"swe-bench-task:{hashlib.sha256(text.encode()).hexdigest()[:16]}"
 
 
-def derive(source: str, env_path: tuple[str, ...] = ()) -> tuple[str, str]:
+def derive(
+    source: str, env_path: tuple[str, ...] = (), python_path: tuple[str, ...] = (".",)
+) -> tuple[str, str]:
     """Build (once) the image a task's agent or grader runs in: the task's image, digest-pinned,
     plus the bench CLIs, a writable /work, a traversable /root (images made for root agents often
     keep their interpreter there) and the base image's environment. Returns (tag, image id)."""
     if sandbox.image_id(source) is None:
         raise BenchError(f"image {source} not present: pull or load it first (pinned by digest)")
-    text = _derived_dockerfile(source, env_path)
+    text = _derived_dockerfile(source, env_path, python_path)
     tag = f"swe-bench-task:{hashlib.sha256(text.encode()).hexdigest()[:16]}"
     iid = sandbox.image_id(tag)
     if iid is not None:

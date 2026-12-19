@@ -5,7 +5,8 @@ solution/changes.patch) at a pinned revision, and the task's image pinned by dig
 in them is untrusted data: read as TOML and text, paths confined, nothing run on the host.
 
 The base tree is the image's /app, copied out with `docker create` and `docker cp`, which run
-nothing from the image. Output goes to local/tasks/<suite>/<name>/ (gitignored).
+nothing from the image. The import roots are the image's own PYTHONPATH entries under /app, read
+from its config. Output goes to local/tasks/<suite>/<name>/ (gitignored).
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from bench import sandbox
 from bench.arm import ID_RE
 from bench.errors import FormatError
 from bench.paths import REPO_ROOT, regular_file, safe_join, tree_sha256
-from bench.task import IMAGE_RE
+from bench.task import IMAGE_RE, MAX_PYTHON_PATH, PYTHON_PATH_RE
 
 HERE = Path(__file__).resolve().parent
 TEST_RE = re.compile(r"^test_\d{2}_[a-z0-9_]{1,80}\.py$")
@@ -50,6 +51,38 @@ def _base_tree(image: str, dest: Path) -> None:
             m.name = "/".join(parts[1:]) or "."
             members.append(m)
         tf.extractall(dest, members=members, filter="data")
+
+
+def _image_env(image: str) -> list[str]:
+    cp = sandbox.docker("image", "inspect", "--format", "{{json .Config.Env}}", image, timeout=60)
+    env = json.loads(cp.stdout or b"null")
+    if not isinstance(env, list) or not all(isinstance(e, str) for e in env):
+        raise FormatError(f"{image}: unreadable image environment")
+    return env
+
+
+def import_roots(image: str, env: list[str]) -> list[str]:
+    """The image's PYTHONPATH entries under /app, as directories of the base tree (`.` for /app
+    itself), in order. The image puts these ahead of everything it installed, so they are where
+    its tests import the package from. An entry outside /app is no part of the agent's tree, so
+    it is refused. With no PYTHONPATH, the tree itself."""
+    values = [e.split("=", 1)[1] for e in env if e.startswith("PYTHONPATH=")]
+    if len(values) > 1:
+        raise FormatError(f"{image}: PYTHONPATH is set twice")
+    roots: list[str] = []
+    for entry in values[0].split(":") if values else []:
+        if not entry:
+            continue  # the working directory: already first on sys.path for `python -c`
+        rel = "." if entry.rstrip("/") == "/app" else entry.removeprefix("/app/").rstrip("/")
+        if rel != "." and not entry.startswith("/app/"):
+            raise FormatError(f"{image}: PYTHONPATH entry {entry[:200]!r} is outside /app")
+        if not PYTHON_PATH_RE.match(rel):
+            raise FormatError(f"{image}: PYTHONPATH entry {entry[:200]!r} is not a plain directory")
+        if rel not in roots:
+            roots.append(rel)
+    if len(roots) > MAX_PYTHON_PATH:
+        raise FormatError(f"{image}: more than {MAX_PYTHON_PATH} PYTHONPATH entries")
+    return roots or ["."]
 
 
 def convert(
@@ -88,13 +121,24 @@ def convert(
     for d in ("repo", "hidden", "solution"):
         (dest / d).mkdir(parents=True)
     _base_tree(image, dest / "repo")
+    roots = import_roots(image, _image_env(image))
+    dirs = [safe_join(dest / "repo", r) for r in roots]
+    if not all(d.is_dir() for d in dirs):
+        raise FormatError(f"{image}: a PYTHONPATH entry of {roots} is not a directory of /app")
+    if not any((d / package / "__init__.py").is_file() or (d / f"{package}.py").is_file()
+               for d in dirs):  # fmt: skip
+        raise FormatError(f"{image}: package {package!r} is under none of {roots}")
     (dest / "hidden" / "pytest.ini").write_text("[pytest]\n")
     for f in files:
         shutil.copyfile(sources[f], dest / "hidden" / f)
     shutil.copy2(HERE / "roadmap_run_tests.py", dest / "hidden" / "run_tests.py")
-    (dest / "hidden" / "run_tests.json").write_text(
-        json.dumps({"files": files, "package": package, "file_timeout_s": file_timeout_s}, indent=1)
-    )
+    run_cfg = {
+        "files": files,
+        "package": package,
+        "python_path": roots,
+        "file_timeout_s": file_timeout_s,
+    }
+    (dest / "hidden" / "run_tests.json").write_text(json.dumps(run_cfg, indent=1))
     features: dict[str, list[str]] = {}
     for f in files:  # a target with two test files is one feature
         features.setdefault(f"target-{f[5:7]}", []).append(f)
@@ -105,6 +149,7 @@ def convert(
         f"# Converted by bench/importers/roadmapbench.py from RoadmapBench {full}.",
         "# Base: the image's /app without .git. Spec: instruction.md unchanged. Each target's",
         "# hidden test file is one feature; the source weights them, the bench's score doesn't.",
+        "# python_path: the image's PYTHONPATH entries under /app, moved to the tree.",
     ]
     doc = {
         "id": name,
@@ -115,6 +160,7 @@ def convert(
         "image": image,
         "base_sha256": tree_sha256(dest / "repo"),
         "limits": {"wall_minutes": wall_minutes},
+        "python_path": roots,
         "grade": {
             "command": ["python3", "-I", "/work/hidden/run_tests.py"],
             "timeout_s": grade_timeout_s,
