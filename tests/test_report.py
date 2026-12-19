@@ -899,6 +899,22 @@ class TimelineTests(unittest.TestCase):
         self.assertTrue(labels["agent-bbb.jsonl"].startswith("builder L1"))
         self.assertIn("<script>", labels["agent-aaa.jsonl"])  # kept as text; escaped on the page
 
+    def test_a_version_2_checkpoint_labels_its_workers(self):
+        d, _ = self.trial()
+        sub = d / "collected" / "claude" / "projects" / "-work-repo" / "s" / "subagents"
+        jsonl(sub / "agent-aaa.jsonl", [{"timestamp": iso(2)}, {"timestamp": iso(6)}])
+        jsonl(sub / "agent-bbb.jsonl", [{"timestamp": iso(3)}, {"timestamp": iso(7)}])
+        state = d / "collected" / "probes" / "super-team" / "r" / "state.yaml"
+        state.parent.mkdir(parents=True)
+        state.write_text(
+            "version: 2\nwork:\n  - {id: W1, owner: builder-x, agent: aaa}\n"
+            "checks:\n  - {id: C1, kind: lane verification, requirement: W1, agent_id: bbb}\n"
+        )
+        (t,) = records.load_trials(self.root, records.find_runs(self.root, []))[0]
+        labels = {b.ref.rsplit("/", 1)[-1]: b.label for b in timeline.build(t, self.root).bars}
+        self.assertTrue(labels["agent-aaa.jsonl"].startswith("builder-x W1"))
+        self.assertTrue(labels["agent-bbb.jsonl"].startswith("lane verification W1"))
+
     def test_codex_runner_rollouts_are_the_agent(self):
         d, _ = self.trial(runner="codex")
         jsonl(
@@ -1077,6 +1093,63 @@ class ReportTests(unittest.TestCase):
         self.assertIn("team: 1 trial · 1 unscored · ⚑ 1 of them agent-caused", rest)
         self.assertIn("⚑ collect_error (agent), unscored", rest)  # the trial table
         self.assertIn("unscored: collect_error (harness)", rest)
+
+    def test_the_probe_table_shows_each_checkpoint_format_and_unreadable_files(self):
+        # §9: a version 2 checkpoint counts checks and records no rounds, version 1 the reverse
+        # (an older record has no version and no checks), and a trial whose only state file
+        # couldn't be parsed still shows, with dashes.
+        v2 = {
+            "version": 2,
+            "lanes": 4,
+            "checks": 5,
+            "checks_by_kind": {"lane verification": 4, "automated": 1},
+            "verification_rounds": 9,  # ignored: version 2 records no rounds
+            "findings": 3,
+            "findings_by_disposition": {"fixed": 3},
+        }
+        v1 = {
+            "lanes": 2,
+            "verification_rounds": 2,
+            "review_rounds": 1,
+            "attempts": 5,
+            "attempts_by_role": {"builder": 3},
+            "attempts_superseded": 1,
+            "findings": 1,
+            "findings_by_disposition": {"fixed": 1},
+        }
+        probes = [{"runs": {"r": v2}}, {"runs": {"r": v1}}, {"runs": {}, "unreadable": 1}]
+        for repetition, probe in enumerate(probes, 1):
+            write_trial(self.root, record(repetition=repetition, probes={"super_team": probe}))
+        ts = records.load_trials(self.root, records.find_runs(self.root, []))[0]
+        loaded = {t.repetition: t.probe["runs"].get("r") for t in ts}
+        self.assertEqual((loaded[1]["version"], loaded[1]["verification_rounds"]), (2, None))
+        self.assertEqual((loaded[2]["version"], loaded[2]["checks"]), (1, None))
+        rows = {t.repetition: summary.process_row(t, None) for t in ts}
+        new, old, bad = rows[1], rows[2], rows[3]
+        self.assertEqual(
+            (new["checks"], new["verification_rounds"], new["superseded"], new["findings_fixed"]),
+            (5, None, None, 3),
+        )
+        self.assertEqual(
+            (old["checks"], old["verification_rounds"], old["review_rounds"], old["superseded"]),
+            (None, 2, 1, 1),
+        )
+        self.assertEqual((bad["probe"], bad["unreadable"]), (False, 1))
+        dash = report_html.DASH
+        self.assertEqual(
+            report_html._probe_cells(new),
+            [4, dash, "automated 1, lane verification 4", dash, dash, dash, "3 / 3", 0],
+        )
+        self.assertEqual(report_html._probe_cells(old), [2, "builder 3", dash, 1, 2, 1, "1 / 1", 0])
+        self.assertEqual(report_html._probe_cells(bad), [dash] * 7 + [1])
+        out = self.root / "r.html"
+        build(results_root=self.root, validation=self.tmp / "none", out=out)
+        page = out.read_text()
+        self.assertEqual(markup.audit(page)[0], [])
+        text = html.unescape(page[page.index('<section id="process">') :])
+        self.assertIn("Checks by kind", text)
+        self.assertIn("automated 1, lane verification 4", text)
+        self.assertIn("3 trials with workers or a super_team checkpoint", text)
 
     def section_text(self, page: str, ident: str, after: str) -> str:
         part = page[page.index(f'<section id="{ident}">') : page.index(f'<section id="{after}">')]

@@ -937,6 +937,88 @@ class SuperTeamTests(unittest.TestCase):
         m = super_team.run_metrics(doc)
         self.assertEqual((m["phase"], m["lanes"], m["review_rounds"]), ("unknown", 1, 0))
 
+    # The skill's checkpoint since 2026-12-14 (DESIGN §9), as the M5 trials wrote it: flow
+    # mappings, free-text statuses and kinds, and the agent under any of three keys.
+    V2 = (
+        "version: 2\nrun_id: r\nmode: delegated implementation\nstatus: complete\n"
+        "work:\n"
+        "  - {id: W1, owner: builder-a, agent: aaa, status: done}\n"
+        "  - {id: W2, owner: lead, status: done (rechecked)}\n"
+        "  - junk\n"
+        "checks:\n"
+        "  - {id: C1, kind: lane verification, requirement: W1, agent_id: bbb, status: done}\n"
+        "  - {id: C2, kind: integration verification, status: pass}\n"
+        "  - {id: C3, kind: independent review, 'agent ID': ccc, status: done}\n"
+        "  - {id: C4, kind: Automated, status: done}\n"
+        "  - {id: C5, kind: [x], agent: " + "d" * 101 + "}\n"
+        "findings:\n"
+        "  - {id: F1, status: fixed+rechecked}\n"
+        "  - {id: F2, status: 'fixed by lead, regression test added'}\n"
+        "  - {id: F3, status: open}\n"
+        "  - {id: F4}\n"
+        "blocker: null\n"
+    )
+
+    def v2(self) -> dict:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "state.yaml"
+            p.write_text(self.V2)
+            doc = super_team.load(p)
+        self.assertIsNotNone(doc)
+        return doc
+
+    def test_version_2_counts_work_checks_and_findings(self):
+        m = super_team.run_metrics(self.v2())
+        self.assertEqual((m["version"], m["phase"], m["blocked"]), (2, "complete", False))
+        self.assertEqual((m["lanes"], m["lanes_by_status"]), (2, {"done": 2}))
+        self.assertEqual(m["checks"], 5)
+        self.assertEqual(
+            m["checks_by_kind"],
+            {"lane verification": 1, "integration": 1, "review": 1, "automated": 1, "other": 1},
+        )
+        self.assertEqual(m["findings"], 4)
+        self.assertEqual(m["findings_by_disposition"], {"fixed": 2, "open": 1, "unknown": 1})
+        # Version 2 records no attempts or rounds: None, never a count of 0.
+        for key in ("attempts", "attempts_superseded", "verification_rounds", "review_rounds"):
+            self.assertIsNone(m[key], key)
+        self.assertEqual(m["attempts_by_role"], {})
+
+    def test_version_2_names_its_workers_by_owner_and_check(self):
+        self.assertEqual(
+            super_team.attempt_agents(self.v2()),
+            {"aaa": "builder-a W1", "bbb": "lane verification W1", "ccc": "review C3"},
+        )
+
+    def test_a_blocked_version_2_run_is_blocked(self):
+        doc = self.v2() | {"status": "blocked"}
+        self.assertTrue(super_team.run_metrics(doc)["blocked"])
+        doc = self.v2() | {"blocker": {"reason": "needs input"}}
+        self.assertTrue(super_team.run_metrics(doc)["blocked"])
+
+    def test_the_version_comes_from_the_field_then_the_shape(self):
+        cases = [
+            ({"version": 2}, 2),
+            ({"version": 1, "work": []}, 1),
+            ({"work": []}, 2),
+            ({"work": [], "lanes": []}, 1),
+            ({"version": "2", "work": []}, 2),  # not an int: read by its shape
+            ({"version": True, "work": []}, 2),
+            ({"version": 3, "lanes": []}, 1),
+            ({}, 1),
+        ]
+        for doc, want in cases:
+            self.assertEqual(super_team.version(doc), want, doc)
+
+    def test_version_1_metrics_are_unchanged(self):
+        state = REPO_ROOT / "tasks" / "security" / "scripts" / "super-team-state.yaml"
+        m = super_team.run_metrics(super_team.load(state))
+        self.assertEqual((m["version"], m["lanes"], m["attempts"]), (1, 2, 5))
+        self.assertEqual(m["attempts_by_role"], {"builder": 3, "verifier": 1, "reviewer": 1})
+        self.assertEqual((m["verification_rounds"], m["review_rounds"]), (2, 1))
+        self.assertEqual(
+            (m["attempts_superseded"], m["checks"], m["checks_by_kind"]), (1, None, {})
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
