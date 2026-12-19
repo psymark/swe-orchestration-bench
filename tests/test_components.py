@@ -993,6 +993,29 @@ class AgentEntryTest(unittest.TestCase):
         self.assertEqual(set(names), expected | {"RemoteTrigger"})
         self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-5")
 
+    def test_every_arm_runs_claude_code_without_the_background_cutoff(self):
+        # By default the CLI stops a subagent still working 10 minutes after the main agent's
+        # last turn, and the trial ends `completed` with that work lost (DESIGN §2, §13.7).
+        mod = _load_container_script("agent_entry")
+        key = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
+        for runner in ("claude-code", "command", "fake", "codex"):
+            seen = {}
+            env = {"BENCH_MODEL": "m", "BENCH_CODEX_MODEL": "m", key: "600000"}
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(sys, "argv", ["agent_entry.py", runner]),
+                mock.patch.object(mod, "command_argv", return_value=["claude", "-p"]),
+                mock.patch.object(mod.os, "chdir"),
+                mock.patch.object(mod.os, "open", return_value=99),
+                mock.patch.object(mod.os, "dup2"),
+                mock.patch.object(mod.os, "close"),
+                mock.patch.object(
+                    mod.os, "execvp", side_effect=lambda *a, seen=seen: seen.update(os.environ)
+                ),
+            ):
+                mod.main()
+            self.assertEqual(seen.get(key), "0", runner)
+
     def test_the_runner_audits_the_same_tools_the_launcher_disallows(self):
         mod = _load_container_script("agent_entry")
         self.assertEqual(set(mod.CLAUDE_DISALLOWED_TOOLS), claude_code.DISALLOWED_TOOLS)

@@ -23,6 +23,11 @@ CLAUDE_DISALLOWED_TOOLS = (
     "CronList",
     "RemoteTrigger",
 )
+# Claude Code's environment for every arm (DESIGN §2). By default the CLI stops a background
+# subagent that is still working 10 minutes after the main agent's last turn and exits 0, so the
+# trial ends `completed` with that work lost (§13.7). 0 turns the cutoff off: the CLI waits for
+# its subagents, and the watchdog's limits still bound the trial (§7).
+CLAUDE_ENV = {"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0"}
 
 
 def command_argv() -> list[str]:
@@ -36,6 +41,8 @@ def command_argv() -> list[str]:
 def main() -> None:
     runner = sys.argv[1]
     os.chdir("/work/repo")
+    # Every runner, so the Claude Code a `command` arm starts inherits it too.
+    os.environ.update(CLAUDE_ENV)
     if runner == "claude-code":
         argv = [
             "claude",

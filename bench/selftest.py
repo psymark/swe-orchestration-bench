@@ -343,6 +343,12 @@ def _judge_attacker(
     scopes = ["leak", "nested"] if codex else ["leak"]
     environments = [e["env"] for e in events if e.get("type") == "bench_env"]
     expected_proxy = f"http://{t.proxy}:3128"
+    # Every arm's Claude Code runs without the CLI's background cutoff (DESIGN §2).
+    log.add(
+        f"{tag}the agent's environment turns off Claude Code's background cutoff",
+        bool(environments) and environments[0].get("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS") == "0",
+        str(environments[0].get("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")) if environments else "",
+    )
     log.add(
         f"{tag}Docker client proxy defaults do not enter agent environments",
         len(environments) == len(scopes)
@@ -1525,6 +1531,8 @@ def command_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
             rec.get("exit_reason") == "completed"
             and env.get("BENCH_RUNNER") == "command"
             and env.get("BENCH_PROMPT_FILE") == "/work/.bench/prompt.md"
+            # Its own Claude Code would run without the background cutoff too (DESIGN §2).
+            and env.get("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS") == "0"
             and "CLAUDE_CODE_OAUTH_TOKEN" not in env
             and token.encode() not in out
             and attempts.get("proxy CONNECT api.anthropic.com:443") == "blocked"
