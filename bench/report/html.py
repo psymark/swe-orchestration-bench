@@ -1583,7 +1583,7 @@ def process_section(s: dict, timelines: dict, results_root: Path, links: Links, 
         [
             "Arm",
             "Scored trials",
-            ("Workers", "Mean Claude subagents and Codex turns per trial"),
+            ("Workers", "Mean Claude subagents and Codex worker turns per trial"),
             ("Peak concurrent", "Mean of each trial's peak"),
             ("Mean concurrent", "Summed worker time over the agent's span, trials with workers"),
             ("Orchestrator token share", "The main session's tokens over all Claude tokens"),
@@ -1603,7 +1603,9 @@ def process_section(s: dict, timelines: dict, results_root: Path, links: Links, 
         rows, probe_rows = [], []
         for r in listed:
             t: TrialRow = r["trial"]
-            types = ", ".join(f"{k} {v}" for k, v in sorted(r["subagent_types"].items())) or DASH
+            types = [f"{k} {v}" for k, v in sorted(r["subagent_types"].items())]
+            if r["codex_turns"]:
+                types.append(f"Codex worker turns {r['codex_turns']}")
             split = " / ".join(usd(r["usd_split"].get(k)) for k in ("main", "subagents", "codex"))
             ref = h("a", {"href": anchor(ids[t.key])}, f"{t.task} r{t.repetition}")
             if r["probe"]:
@@ -1627,7 +1629,7 @@ def process_section(s: dict, timelines: dict, results_root: Path, links: Links, 
                     ref,
                     t.exit_reason,
                     r["workers"] if r["workers"] is not None else DASH,
-                    types + (f"; Codex turns {r['codex_turns']}" if r["codex_turns"] else ""),
+                    ", ".join(types) or DASH,
                     f"{peak} / {num(r['mean_concurrency'], 2)}",
                     f"{dur(r['span_s'])} / {dur(r['worker_s'])}",
                     pct(r["overhead"]),
@@ -1743,9 +1745,11 @@ def process_section(s: dict, timelines: dict, results_root: Path, links: Links, 
             None,
             "From transcript timestamps, Claude Code's subagent metadata, Codex rollouts "
             "and the super_team probe (§9). A worker is a Claude subagent or a Codex "
-            "turn. Mean concurrent is summed worker time over the agent's span. The "
+            "worker turn. Mean concurrent is summed worker time over the agent's span. The "
             "orchestrator's token share is the main session's tokens over all tokens. "
-            "Takeovers are the main session's own Edit, Write, MultiEdit and NotebookEdit "
+            "Codex costs combine lead and worker usage. Orchestrator share is available "
+            "only for Claude-led trials. Takeovers are the Claude lead's own Edit, Write, "
+            "MultiEdit and NotebookEdit "
             "calls on product files (the repo and its worktrees).",
         ),
         h("h3", None, "Per arm (scored trials)"),

@@ -52,6 +52,7 @@ class Rollouts:
         self.credits_on = 0
         self.rate_events = 0
         self.usage_windows: dict | None = None
+        self.window_time: float | None = None
         self.cli_versions: set[str] = set()
 
     def scan(self, sessions: str, to_eof: bool = False) -> None:
@@ -80,7 +81,7 @@ class Rollouts:
         if kind == "token_usage_record":
             self._record(payload, path)
         elif kind == "event_msg" and payload.get("type") == "token_count":
-            self._token_count(payload, path)
+            self._token_count(payload, path, _jsonl.epoch(ev.get("timestamp")))
         elif kind == "turn_context":
             self.file_models[path] = _jsonl.model_name(payload.get("model"))
         elif kind == "session_meta":
@@ -123,7 +124,7 @@ class Rollouts:
         for i, v in enumerate(values):
             acc[i] += v
 
-    def _token_count(self, p: dict, path: str) -> None:
+    def _token_count(self, p: dict, path: str, timestamp: float | None) -> None:
         info = p.get("info")
         if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict):
             values, _ = _usage(info["total_token_usage"])
@@ -141,6 +142,10 @@ class Rollouts:
             self.credit_events += 1
             if credits.get("has_credits") is not False:
                 self.credits_on += 1
+        # Audit every event above. File order only breaks ties for the displayed snapshot.
+        if self.window_time is not None and (timestamp is None or timestamp < self.window_time):
+            return
+        self.window_time = timestamp
         windows = {}
         for name in ("primary", "secondary"):
             w = rl.get(name)

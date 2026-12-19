@@ -163,6 +163,23 @@ class CodexRolloutTests(unittest.TestCase):
             pricing.current().cost("openai", totals)["unpriced_models"], ["unattributed"]
         )
 
+    def test_latest_window_across_rollouts_still_audits_older_events(self):
+        r = codex.Rollouts()
+        for path, timestamp, used, credits in (
+            ("lead", "2026-12-19T13:04:39Z", 42, False),
+            ("worker", "2026-12-19T13:04:35Z", 41, True),
+            ("other", None, 40, False),
+        ):
+            limits = {
+                "plan_type": "plus",
+                "credits": {"has_credits": credits},
+                "primary": {"used_percent": used},
+            }
+            event = json.loads(self.count({}, limits))
+            r.feed(_line({**event, "timestamp": timestamp}), path=path)
+        self.assertEqual(r.usage_windows["primary"]["used_percent"], 42)
+        self.assertFalse(r.audit()["ok"])
+
     def test_subscription_audit(self):
         good = {"plan_type": "plus", "credits": {"has_credits": False}}
         cases = [
@@ -193,6 +210,18 @@ class MergeTests(unittest.TestCase):
 
 
 class PricingTests(unittest.TestCase):
+    def test_astra_and_sol_standard_prices(self):
+        table = pricing.current()
+        for model, short, long in (
+            ("gpt-6.3-astra", (8, 40, 0.4, 10), (16, 60, 0.8, 20)),
+            ("gpt-6.2-sol", (2, 10, 0.1, 2.5), (4, 15, 0.2, 5)),
+        ):
+            rates = table.models["openai"][model]
+            self.assertEqual(rates.above, 272_000)
+            for band, expected in (("100k+", short), ("272k+", long)):
+                classes = ("input", "output", "cache_read", "cache_write")
+                self.assertEqual(rates.for_band(band), dict(zip(classes, expected, strict=True)))
+
     def test_matches_claude_code_cost_for_the_m1_haiku_run(self):
         tokens = {HAIKU: {"base": {"input": 6, "output": 1428, "cache_read": 49361}}}
         tokens[HAIKU]["base"]["cache_write_1h"] = 8412

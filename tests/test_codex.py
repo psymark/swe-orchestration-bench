@@ -77,6 +77,32 @@ class LoginTests(unittest.TestCase):
         self.assertIn(b'forced_login_method = "chatgpt"', s.codex_files["config.toml"])
         self.assertEqual(s.env["BENCH_CODEX_MODEL"], "gpt-6.2-sol")
 
+    def test_super_team_examples(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"HOME": td}):
+            home = Path(td)
+            skill = "implementation-super-team"
+            for path in (
+                home / ".codex" / "skills" / skill,
+                home / "skills" / skill,
+                home / "skills" / "implementation-super-team-codex",
+                home / "skills" / "codex-delegate",
+            ):
+                path.mkdir(parents=True)
+                (path / "SKILL.md").write_text("test")
+            examples = REPO_ROOT / "examples" / "arms"
+            arm = load_arm(examples / "super-team-codex.yaml")
+            self.assertEqual((arm.id, arm.runner), ("super-team-codex", "codex"))
+            spec = codex.spec(arm, _master(td, synthetic_login()))
+            self.assertEqual(spec.env["BENCH_CODEX_MODEL"], "gpt-6.3-astra")
+            self.assertEqual(spec.env["BENCH_CODEX_EFFORT"], "medium")
+            self.assertIn(f"skills/{skill}", spec.seed_codex)
+            self.assertIn("$implementation-super-team", arm.invoke)
+            self.assertNotIn("gpt-", arm.invoke)
+            self.assertNotIn("effort", arm.invoke)
+            hybrid = load_arm(examples / "super-team-claude-codex.yaml")
+            self.assertEqual((hybrid.id, hybrid.runner), ("super-team-claude-codex", "claude-code"))
+            self.assertTrue(hybrid.uses_codex)
+
     def test_arm_cannot_replace_the_login_files(self):
         from bench.errors import SetupError
         from bench.task import load_task

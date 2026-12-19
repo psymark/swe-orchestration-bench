@@ -1,0 +1,11 @@
+# Copy to local/arms/ and adjust the skill path if needed. Use a real directory.
+id: super-team-codex
+runner: codex
+codex: { model: gpt-6.3-astra, effort: medium }
+install:
+  skills:
+    - ~/.codex/skills/implementation-super-team
+invoke: >-
+  Use the $implementation-super-team skill to implement the spec below.
+  You may delegate to Codex subagents as the skill directs.
+probes: [super_team]

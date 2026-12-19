@@ -9,6 +9,7 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from bench import cli, watchdog
 from bench.report import build, markup, records, stats, summary, timeline
@@ -202,6 +203,13 @@ class StatsTests(unittest.TestCase):
 
 
 class SummaryTests(unittest.TestCase):
+    def test_report_reloads_recorded_price_revision(self):
+        records.prices.cache_clear()
+        self.addCleanup(records.prices.cache_clear)
+        with mock.patch("bench.pricing.current", side_effect=AssertionError("fallback")):
+            for version in ("2026-12", "2026-12a"):
+                self.assertEqual(records.prices(version).version, version)
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.root = self.tmp / "results"
@@ -901,6 +909,25 @@ class TimelineTests(unittest.TestCase):
         tl = timeline.build(t, self.root)
         self.assertEqual([b.kind for b in tl.bars], ["main"])
         self.assertEqual((tl.workers, tl.peak), (0, 0))
+
+    def test_native_codex_workers_are_counted_separately_from_the_lead(self):
+        d, _ = self.trial(runner="codex")
+        sessions = d / "collected" / "codex" / "sessions"
+        spawn = {"subagent": {"thread_spawn": {"parent_thread_id": "lead", "depth": 1}}}
+        for name, source in (("builder", spawn), ("lead", "exec"), ("verify", spawn)):
+            jsonl(
+                sessions / f"{name}.jsonl",
+                [
+                    {"type": "session_meta", "payload": {"source": source}, "timestamp": iso(0)},
+                    {"type": "event_msg", "payload": {"type": "task_started"}, "timestamp": iso(0)},
+                    {"timestamp": iso(3)},
+                ],
+            )
+        (t,) = records.load_trials(self.root, records.find_runs(self.root, []))[0]
+        tl = timeline.build(t, self.root)
+        self.assertEqual([b.kind for b in tl.bars], ["main", "codex", "codex"])
+        self.assertEqual((tl.workers, tl.peak), (2, 2))
+        self.assertEqual(tl.codex_turns, 2)
 
     def test_no_transcripts_no_timeline(self):
         _, t = self.trial()

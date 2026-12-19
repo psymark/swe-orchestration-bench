@@ -1,0 +1,11 @@
+id: super-team-claude-codex
+runner: claude-code
+claude: { model: claude-opus-5-5, effort: high }
+codex:  { model: gpt-6.2-sol, effort: high }   # makes `codex` usable inside the trial
+install:                                         # copied into the trial's fresh config dirs
+  skills:
+    - ~/skills/implementation-super-team
+    - ~/skills/implementation-super-team-codex
+    - ~/skills/codex-delegate
+invoke: "Use the implementation-super-team-codex skill to implement the spec below."
+probes: [super_team]                             # optional process metrics
