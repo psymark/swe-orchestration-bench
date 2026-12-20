@@ -872,6 +872,32 @@ def image_selftests(log: SelftestLog, run_id: str) -> None:
                 if ref:
                     sandbox.docker("image", "rm", ref, check=False)
 
+    # A task's import roots go into the derived Dockerfile's PYTHONPATH (§3.4, §4.1), and the image
+    # code re-checks them past the task loader: an entry that isn't a plain directory of the tree
+    # is refused before anything is tagged. A quote or newline couldn't add a Dockerfile line
+    # even without the check, since json.dumps escapes every ENV value: the check keeps roots in
+    # the tree.
+    source = images.base_tag()
+    hostile = ['src"\nRUN touch /tmp/bench-selftest-ran\nENV X="', "../hidden", "/work/hidden"]
+    got = []
+    for entry in hostile:
+        built = None
+        try:
+            built, _ = images.derive(source, (), (entry,))
+            got.append(f"{entry!r}: built {built}")
+        except BenchError as e:
+            if "bad python_path" not in str(e):
+                got.append(f"{entry!r}: {e}")
+        finally:
+            for ref in (built, images._local_tag(source)):
+                if ref:
+                    sandbox.docker("image", "rm", ref, check=False)
+    log.add(
+        "a python_path entry that is not a plain directory of the tree is refused before a build",
+        not got,
+        "; ".join(got)[:600] or "refused before any build",
+    )
+
 
 # ---- M3: importers (host side, no containers) --------------------------------------------------
 

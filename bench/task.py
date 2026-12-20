@@ -23,6 +23,11 @@ IMAGE_RE = re.compile(r"^(base|[a-z0-9][a-z0-9._/:-]{0,200}@sha256:[0-9a-f]{64})
 SELECTOR_RE = re.compile(r"^[!-~]([ -~]{0,498}[!-~])?$")
 FEATURE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 ENV_PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]{1,200}$")
+# A directory of repo/, relative to it, or `.` for repo/ itself. No part may start with a dot, so
+# no `..`, and the characters are safe in a Dockerfile ENV line and a PYTHONPATH.
+_PART = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}"
+PYTHON_PATH_RE = re.compile(rf"^(\.|{_PART}(/{_PART}){{0,9}})\Z")
+MAX_PYTHON_PATH = 8
 MAX_SPEC_BYTES = 256 << 10
 MAX_FEATURES_BYTES = 16 << 20
 MAX_FEATURES = 5000
@@ -73,6 +78,9 @@ class Task:
     limits: TaskLimits = TaskLimits()
     # Directories put on PATH in the image derived from a task's own image (DESIGN §4.1).
     env_path: tuple[str, ...] = ()
+    # The import roots: directories of repo/ that make up PYTHONPATH in the derived images, and
+    # that lint looks in for packages (DESIGN §3.4, §4.1). `.` is the repository itself.
+    python_path: tuple[str, ...] = (".",)
 
     @property
     def ref(self) -> str:
@@ -154,6 +162,14 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
     for d in env_path:
         if not ENV_PATH_RE.match(d) or ".." in d.split("/"):
             raise FormatError(f"{f.where}: env_path entries must be absolute directories")
+    python_path = tuple(f.str_list("python_path", required=False)) or (".",)
+    if len(python_path) > MAX_PYTHON_PATH or len(set(python_path)) != len(python_path):
+        raise FormatError(f"{f.where}: python_path needs 1 to {MAX_PYTHON_PATH} distinct entries")
+    for d in python_path:
+        if not PYTHON_PATH_RE.match(d):
+            raise FormatError(f"{f.where}: python_path entries must be directories of repo/")
+    if python_path != (".",) and image == "base":
+        raise FormatError(f"{f.where}: python_path needs the task's own image (DESIGN §4.1)")
     if not command or any("\x00" in c or "\n" in c for c in command):
         raise FormatError(f"{g.where}.command: must be a non-empty argument list")
     if not 1 <= timeout_s <= 3600:
@@ -172,6 +188,9 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
         if not p.is_dir():
             raise FormatError(f"{root}: missing {d}/")
         tree_files(p)  # refuses symlinks and special files
+    for d in python_path:  # after tree_files, so no part of the path is a link
+        if not safe_join(root / "repo", d).is_dir():
+            raise FormatError(f"{f.where}: python_path entry {d!r} is not a directory of repo/")
     hidden_sha256 = tree_sha256(root / "hidden")
     features = _load_features(root, features_rel) if features_rel is not None else ()
     spec_path = safe_join(root, "spec.md")
@@ -205,6 +224,7 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
         spec,
         limits,
         env_path,
+        python_path,
     )
 
 
