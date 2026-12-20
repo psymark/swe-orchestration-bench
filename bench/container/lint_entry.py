@@ -97,7 +97,8 @@ def mypy_targets(tree: Path, roots: tuple[str, ...] = (".",)) -> list[str]:
     out: list[str] = []
     bases = [(tree, True), (tree / "src", False)]
     for r in roots:
-        if r not in (".", "src") and not Path(r).is_absolute() and ".." not in Path(r).parts:
+        # An import root of `src` adds its modules to the packages looked for there anyway.
+        if r != "." and not Path(r).is_absolute() and ".." not in Path(r).parts:
             bases.append((tree / r, True))
     for base, modules in bases:
         # A root that is, or passes through, a link the patch made is not one of the task's.

@@ -763,7 +763,8 @@ class LintTests(unittest.TestCase):
     def test_mypy_targets_include_the_import_roots(self):
         root = Path(tempfile.mkdtemp())
         for rel in ("py-polars/src/polars/__init__.py", "py-polars/src/mod.py",
-                    "py-polars/tests/test_x.py", "elsewhere/pkg/__init__.py"):  # fmt: skip
+                    "py-polars/tests/test_x.py", "elsewhere/pkg/__init__.py",
+                    "elsewhere/sub/pkg/__init__.py", "src/single.py"):  # fmt: skip
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
             (root / rel).write_text("")
         (root / "linkroot").symlink_to(root / "elsewhere")
@@ -771,8 +772,12 @@ class LintTests(unittest.TestCase):
         roots = ("py-polars/src", ".", "py-polars/src")
         want = ["py-polars/src/mod.py", "py-polars/src/polars"]
         self.assertEqual(self.mod.mypy_targets(root, roots), want)
-        # A root the patch turned into a link, or one that leaves the tree, is not looked in.
-        for bad in ("linkroot", "linkroot/.", "/etc", "../" + root.name + "/elsewhere"):
+        # src/ alone is looked in for packages; as an import root, for its modules too.
+        self.assertEqual(self.mod.mypy_targets(root, ("src",)), ["src/single.py"])
+        # A root the patch turned into a link, one that passes through a link, or one that
+        # leaves the tree, is not looked in.
+        bad_roots = ("linkroot", "linkroot/.", "linkroot/sub", "/etc", f"../{root.name}/elsewhere")
+        for bad in bad_roots:
             self.assertEqual(self.mod.mypy_targets(root, (bad,)), [], bad)
 
     def test_added_suppressions(self):
@@ -851,28 +856,30 @@ class DerivedImageTests(unittest.TestCase):
         doc = re.sub(r"(?m)^base_sha256: .*$", f"base_sha256: {tree_sha256(root / 'repo')}", doc)
         (root / "task.yaml").write_text(doc)
         self.assertEqual(load_task(root).python_path, (".",))
+        # Each refusal names the check that made it, so a case can't pass on a later check.
+        shape, missing = "entries must be directories of repo/", "is not a directory of repo/"
         for extra, want in (
             ("python_path: [py-polars/src]\n", ("py-polars/src",)),
             ("python_path: [py-polars/src, .]\n", ("py-polars/src", ".")),
             ("python_path: []\n", (".",)),
-            ("python_path: [../hidden]\n", None),
-            ("python_path: [/work/repo]\n", None),
-            ("python_path: [py-polars/missing]\n", None),  # not a directory of repo/
-            ("python_path: [py-polars/src/m.py]\n", None),
-            ("python_path: [py-polars/src, py-polars/src]\n", None),
-            ('python_path: ["py-polars/src\\n"]\n', None),  # a newline, in YAML
-            ("python_path: [.hidden]\n", None),
+            ("python_path: [../hidden]\n", shape),
+            ("python_path: [/work/repo]\n", shape),
+            ("python_path: [py-polars/missing]\n", missing),
+            ("python_path: [py-polars/src/m.py]\n", missing),
+            ("python_path: [py-polars/src, py-polars/src]\n", "distinct entries"),
+            ('python_path: ["py-polars/src\\n"]\n', shape),  # a newline, in YAML
+            ("python_path: [.hidden]\n", shape),
         ):
             (root / "task.yaml").write_text(doc + extra)
-            if want:
+            if isinstance(want, tuple):
                 self.assertEqual(load_task(root).python_path, want, extra)
             else:
-                with self.assertRaises(BenchError, msg=extra):
+                with self.assertRaisesRegex(BenchError, re.escape(want), msg=extra):
                     load_task(root)
-        # The bench base image sets its own PYTHONPATH, so the field would be ignored there.
+        # A task on the bench base image gets no derived image, so the field would be ignored.
         base_doc = doc.replace(own, "image: base")
         (root / "task.yaml").write_text(base_doc + "python_path: [py-polars/src]\n")
-        with self.assertRaises(BenchError):
+        with self.assertRaisesRegex(BenchError, "needs the task's own image"):
             load_task(root)
 
 
