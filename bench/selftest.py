@@ -785,7 +785,51 @@ def harness_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
     )
 
 
-# ---- M5: Go grading ----------------------------------------------------------------------------
+# ---- M5: Python and Go grading -----------------------------------------------------------------
+
+PYTHON_EXPECTED = {
+    "test_01_rewriter.py::test_import_left_nothing": "pass",
+    "test_01_rewriter.py::test_rewriter_done": "pass",
+    "test_02_rewritten.py::test_answer": "fail",
+    "test_03_helper.py::test_answer": "fail",
+    "test_03_helper.py::test_config": "pass",
+    "test_04_leaver.py::test_leaves_processes": "pass",
+    "test_05_alone.py::test_steady_is_gone": "pass",
+    "test_05_alone.py::test_moving_is_gone": "pass",
+}
+
+
+def python_runner_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
+    """The submitted code of one target can neither change the hidden files a later target runs
+    from nor still be running then (§6). The repository brings a stand-in for pytest."""
+    print("\nPython grade runner self-tests (a package that attacks later targets):", flush=True)
+    task_dir = workdir / "python-runner"
+    shutil.copytree(SECURITY / "python-runner", task_dir)
+    runner = REPO_ROOT / "bench" / "importers" / "roadmap_run_tests.py"
+    shutil.copyfile(runner, task_dir / "hidden" / "run_tests.py")
+    task = load_task(task_dir)
+    arm = load_arm(SECURITY / "arms" / "fake-noop.yaml")
+    g = Trial(arm, task, run_id=run_id).grade_only(b"")["grade"]["fail_to_pass"]
+    failed = {s: "unmatched" for s in g["unmatched_selectors"]} | g["failed_statuses"]
+    got = {t: failed.get(t, "pass") for t in task.grade.fail_to_pass}
+    for name, tests in (
+        (
+            "a target's code can't change a later target's hidden test, helper or pytest config",
+            ("test_01_rewriter.py::test_rewriter_done", "test_02", "test_03"),
+        ),
+        (
+            "a process the package's import left behind is dead before the first target",
+            ("test_01_rewriter.py::test_import",),
+        ),
+        (
+            "a process one target left behind in another session is dead before the next target",
+            ("test_04", "test_05"),
+        ),
+    ):
+        want = {t: s for t, s in PYTHON_EXPECTED.items() if t.startswith(tests)}
+        have = {t: got.get(t) for t in want}
+        log.add(name, have == want, json.dumps(have))
+
 
 GO_EXPECTED = {
     "TestControl_Right": "pass",
@@ -857,7 +901,7 @@ def go_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
             ("TestNested", "TestLazy", "TestSubmodule"),
         ),
         (
-            "a Go package can't change a later target's hidden test or test binary",
+            "a Go package can't change what a later target runs: hidden test, package or binary",
             ("TestRewriter", "TestRewritten", "TestSwapped"),
         ),
     ):
@@ -1985,6 +2029,8 @@ def run_selftest(only: str | None = None) -> int:
             preflight_selftests(log, workdir, image, run_id)
         if only in (None, "harness"):
             harness_selftests(log, run_id, workdir)
+        if only in (None, "python"):
+            python_runner_selftests(log, run_id, workdir)
         if only in (None, "go"):
             go_selftests(log, run_id, workdir)
         if only in (None, "lint"):

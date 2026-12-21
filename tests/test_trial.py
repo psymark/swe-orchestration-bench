@@ -111,13 +111,18 @@ class TrialTests(unittest.TestCase):
         ran = (sandbox.RunResult(0, False, 1.0, 0, False), out, out)
         with (
             mock.patch.object(sandbox, "volume_create"),
-            mock.patch.object(self.trial, "_offline", return_value=("n", [])),
+            mock.patch.object(self.trial, "_offline", return_value=("n", [])) as offline,
             mock.patch.object(self.trial, "_run", return_value=ran) as run,
             mock.patch.object(trial.grade, "grade_result", return_value={"resolved": False}),
         ):
             graded = trial.Trial._grade(self.trial, self.trial.raw)
         run.assert_called_once()
         self.assertEqual(graded["grade"], {"resolved": False, "grader_seconds": 1})
+        # The tests run from the task's own files, on a read-only mount, never from a copy that the
+        # code they run could change.
+        hidden = [m.flag() for m in offline.call_args.args[1] if "hidden" in m.src + m.dst]
+        src = self.trial.task.hidden_dir
+        self.assertEqual(hidden, [f"type=bind,src={src},dst=/work/hidden,readonly"])
 
     def test_a_task_that_changed_before_the_trial_costs_no_agent_usage(self):
         # `--repetitions 3` loads the task once: an edit during the first trial reaches the rest.

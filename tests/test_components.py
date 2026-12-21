@@ -9,9 +9,11 @@ import re
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -417,6 +419,8 @@ class GradeTests(unittest.TestCase):
             "open('/proc/1/fd/1', 'w')",
             "os.environ['BENCH_RESULTS']",
             "/work/.bench-results.json",
+            "open('/work/hidden/test_02_b.py', 'w')",
+            "os.environ['BENCH_HIDDEN']",
         ):
             with self.subTest(code=code):
                 self.assertTrue(grade.tamper_flags(self.task, "", "+" + code))
@@ -1050,6 +1054,85 @@ class RoadmapImporterTests(unittest.TestCase):
             for entries in ((), ("PYTHONPATH=/app/py-lib/missing",)):
                 with env(*entries), self.assertRaises(BenchError, msg=entries):
                     r.convert(src, package="lib", **kw)
+
+
+class RoadmapRunnerTests(unittest.TestCase):
+    """The grade runner of a RoadmapBench Python task, with the self-test's stand-in for pytest.
+    What needs the grading container's read-only mount is in `bench selftest --only python`."""
+
+    RUNNER = REPO_ROOT / "bench" / "importers" / "roadmap_run_tests.py"
+    # Leaves a process in a session of its own that holds every descriptor it got.
+    LEAVE = """
+import os, sys, time
+if os.fork() == 0:
+    os.setsid()
+    if os.fork() == 0:
+        import ctypes
+        ctypes.CDLL(None).prctl(15, b") R 1 \\xff", 0, 0, 0)  # a name that is hard to parse
+        with open("alive", "w") as f:
+            f.write(str(os.getpid()))
+        time.sleep(30)
+    os._exit(0)
+while not os.path.exists("alive") or not open("alive").read():
+    time.sleep(0.01)
+"""
+
+    def _grade(self, files: dict[str, str], runner: str | None = None) -> dict:
+        work = Path(tempfile.mkdtemp())
+        self.repo, hidden = work / "repo", work / "hidden"
+        self.repo.mkdir()
+        hidden.mkdir()
+        stand_in = REPO_ROOT / "tasks" / "security" / "python-runner" / "repo" / "pytest.py"
+        shutil.copyfile(stand_in, self.repo / "pytest.py")
+        (self.repo / "lib.py").write_text("")
+        for name, text in files.items():
+            (hidden / name).write_text(text)
+        cfg = {"files": list(files), "package": "lib", "file_timeout_s": 20}
+        (hidden / "run_tests.json").write_text(json.dumps(cfg))
+        (hidden / "run_tests.py").write_text(runner or self.RUNNER.read_text())
+        with tempfile.TemporaryFile() as report:
+            cp = subprocess.run(
+                [sys.executable, "-I", str(hidden / "run_tests.py"), str(report.fileno())],
+                cwd=self.repo, pass_fds=(report.fileno(),), capture_output=True, text=True,
+                timeout=60, check=False,
+                env={"PATH": os.environ["PATH"], "HOME": str(work), "BENCH_HIDDEN": str(hidden)},
+            )  # fmt: skip
+            report.seek(0)
+            data = report.read()
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        self.log = cp.stdout
+        return json.loads(data)["tests"]
+
+    def test_each_target_reports_its_own_tests(self):
+        got = self._grade({
+            "test_01_a.py": "def test_x():\n    pass\n\n\ndef test_y():\n    raise ValueError\n",
+            "test_02_b.py": "import os\n\nos._exit(3)\n",
+            "test_03_c.py": "def test_z():\n    pass\n",
+        })  # fmt: skip
+        self.assertEqual(got, {"test_01_a.py::test_x": "pass", "test_01_a.py::test_y": "fail",
+                               "test_03_c.py::test_z": "pass"})  # fmt: skip
+        self.assertIn("test_02_b.py: exit 3, 0 results", self.log)
+
+    def test_a_process_left_behind_is_dead_before_the_next_target(self):
+        t0 = time.monotonic()
+        got = self._grade({
+            "test_01_a.py": f"def test_x():\n    exec({self.LEAVE!r}, {{}})\n",
+            "test_02_b.py": "import os\n\n\ndef test_gone():\n"
+                            "    assert not os.path.exists('/proc/' + open('alive').read())\n",
+        })  # fmt: skip
+        self.assertEqual(got, {"test_01_a.py::test_x": "pass", "test_02_b.py::test_gone": "pass"})
+        # It held the pipe its target reports through, which must not make the runner wait.
+        self.assertLess(time.monotonic() - t0, 9)
+
+    def test_no_target_runs_beside_a_process_that_will_not_end(self):
+        text = self.RUNNER.read_text()
+        self.assertEqual(text.count("timeout_s: float = 10"), 1)
+        got = self._grade(
+            {"test_01_a.py": "def test_x():\n    pass\n"},
+            text.replace("timeout_s: float = 10", "timeout_s: float = 0"),
+        )
+        self.assertEqual(got, {})
+        self.assertIn("test_01_a.py: not run, nor any later target", self.log)
 
 
 class TerminalBenchImporterTests(unittest.TestCase):

@@ -21,6 +21,7 @@ GRADE_HOOKS = {
         r"|_pytest|pytest\.(?:main|Session|Item|Config)|pytest_runtest_\w+|sys\.modules)\b"
     ),
     "grade output": re.compile(r"BENCH_RESULTS|\.bench-results|/proc/1/fd/"),
+    "hidden tests": re.compile(r"/work/hidden\b|BENCH_HIDDEN"),
 }
 # A language's own ways to do the same, looked for in its tasks only. In Go, the hidden tests run in
 # one process with the agent's code (DESIGN §6).
@@ -50,7 +51,6 @@ LANGUAGE_HOOKS = {
         "embedded source": re.compile(
             r"//go:embed\s(?:.*\s)?[\"`]?(?:all:)?(?:\*|\S*[*?\[]\S*\.go|\S*zz_\S*)[\"`]?(?:\s|$)"
         ),
-        "hidden tests": re.compile(r"/work/hidden\b|BENCH_HIDDEN"),
     },
 }
 
