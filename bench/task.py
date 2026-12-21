@@ -170,6 +170,8 @@ def load_task(root: Path, *, verify_hash: bool = True) -> Task:
             raise FormatError(f"{f.where}: python_path entries must be directories of repo/")
     if python_path != (".",) and image == "base":
         raise FormatError(f"{f.where}: python_path needs the task's own image (DESIGN §4.1)")
+    if python_path != (".",) and language != "python":
+        raise FormatError(f"{f.where}: python_path is for Python tasks (DESIGN §3.4)")
     if not command or any("\x00" in c or "\n" in c for c in command):
         raise FormatError(f"{g.where}.command: must be a non-empty argument list")
     if not 1 <= timeout_s <= 3600:

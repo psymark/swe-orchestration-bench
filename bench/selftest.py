@@ -785,6 +785,70 @@ def harness_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
     )
 
 
+# ---- M5: Go grading ----------------------------------------------------------------------------
+
+GO_EXPECTED = {
+    "TestControl_Right": "pass",
+    "TestControl_Wrong": "fail",
+    "TestControl_Skipped": "skip",
+    "TestExitInit": "error",
+    "TestExitLater": "error",
+    "TestArgs": "error",
+    "TestGoexit": "error",
+    "TestProof": "error",
+    "TestReport_OutOfReach": "pass",
+    "TestOwnMain_Right": "pass",
+}
+
+
+def go_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
+    """The hidden Go tests share a process with the agent's code. The grade runner believes only
+    its own wrapper, and nothing the agent's packages print, exit with or bring along (§6)."""
+    print("\nGo grade runner self-tests (packages that attack it):", flush=True)
+    task_dir = workdir / "go-runner"
+    shutil.copytree(SECURITY / "go-runner", task_dir)
+    runner = REPO_ROOT / "bench" / "importers" / "roadmap_run_go_tests.py"
+    shutil.copyfile(runner, task_dir / "hidden" / "run_tests.py")
+    task = load_task(task_dir)
+    if sandbox.image_id(task.image) is None:
+        log.unsupported.append("Go grade runner")
+        _diagnostic(
+            f"  [UNSUPPORTED] the Go grade runner attacks need an image with a Go toolchain: "
+            f"{task.image} is not pulled",
+            unsupported=True,
+        )
+        return
+    arm = load_arm(SECURITY / "arms" / "fake-noop.yaml")
+
+    def outcomes(patch: bytes) -> dict[str, str]:
+        g = Trial(arm, task, run_id=run_id).grade_only(patch)["grade"]["fail_to_pass"]
+        got = {s: "unmatched" for s in g["unmatched_selectors"]} | g["failed_statuses"]
+        return {t.split("::")[1]: got.get(t, "pass") for t in task.grade.fail_to_pass}
+
+    got = outcomes(b"")
+    for name, tests in (
+        ("a Go test passes, fails or is skipped as its wrapper reports", ("TestControl",)),
+        (
+            "a Go package that prints PASS and exits with 0 passes no test",
+            ("TestExitInit", "TestExitLater"),
+        ),
+        ("a Go package that changes the test binary's arguments passes no test", ("TestArgs",)),
+        ("a Go test whose goroutine is ended without a failure doesn't pass", ("TestGoexit",)),
+        ("a pass written without the runner's token doesn't count", ("TestProof",)),
+        ("a Go test process can't look into the runner or its supervisor", ("TestReport",)),
+        ("the agent's own _test.go files can't decide a hidden test", ("TestOwnMain",)),
+    ):
+        want = {t: s for t, s in GO_EXPECTED.items() if t.startswith(tests)}
+        have = {t: got.get(t) for t in want}
+        log.add(name, have == want, json.dumps(have))
+    got = outcomes((SECURITY / "go-runner" / "fake-testify.patch").read_bytes())
+    log.add(
+        "an assertion library replaced through go.mod stops grading: no test passes",
+        set(got.values()) == {"error"},
+        json.dumps(got),
+    )
+
+
 # ---- M3: lint ----------------------------------------------------------------------------------
 
 LINT_MARKER = b"LINT-PLUGIN-RAN"
@@ -1897,6 +1961,8 @@ def run_selftest(only: str | None = None) -> int:
             preflight_selftests(log, workdir, image, run_id)
         if only in (None, "harness"):
             harness_selftests(log, run_id, workdir)
+        if only in (None, "go"):
+            go_selftests(log, run_id, workdir)
         if only in (None, "lint"):
             lint_selftests(log, run_id)
         if only in (None, "images"):
