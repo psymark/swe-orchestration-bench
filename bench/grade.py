@@ -34,11 +34,19 @@ LANGUAGE_HOOKS = {
         "grade output": re.compile(
             r"TestBenchGrade|BENCH_TEST|/proc/(?:self|1|%d)/(?:exe|fd|mem|maps)"
         ),
+        # go.mod can also spell a path with escapes, which nothing honest needs.
         "test module": re.compile(
             r"\bgithub\.com/stretchr/testify\b.*=>|\bmodule\s+[\"`]?github\.com/stretchr/testify\b"
+            r"|\"[^\"]*\\[^\"]*\"[^\"]*=>|\bmodule\s+\"[^\"]*\\"
+        ),
+        # Hidden tests share a package with the agent's code, and so its names.
+        "redefined builtin": re.compile(
+            r"^\+(?:\s*(?:const|var)\s+|\t)(?:true|false|nil)\b[^:=]*=[^=]"
+            r"|^\+func\s+(?:append|error|len|panic|recover|string)\("
         ),
         # The grade runner's wrapper, zz_bench_grade_test.go, is in the tested package while that is
-        # compiled. A wildcard can embed it; another file's name can't.
+        # compiled. A wildcard can embed it. So can its directory's name, from another package, but
+        # that looks like any file's name.
         "embedded source": re.compile(
             r"//go:embed\s(?:.*\s)?[\"`]?(?:all:)?(?:\*|\S*[*?\[]\S*\.go|\S*zz_\S*)[\"`]?(?:\s|$)"
         ),

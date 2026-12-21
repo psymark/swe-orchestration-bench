@@ -5,7 +5,7 @@ tests/test.sh, it pins the modules the tests need, then copies each target's tes
 package alone, compiles it and removes it, so a compile error in one target can't sink another.
 Modules come from the image's module cache: there is no network. Every target is compiled before
 any test runs, since a test runs the agent's code, which can write wherever this runner can: to
-the hidden files, the build cache and the go.mod files.
+the hidden files, the build cache and the go.mod files. Compiling a package runs none of its code.
 
 A Go test shares a process with the agent's code, so nothing that process prints or returns proves
 a pass. Each test runs in a process of its own, through a wrapper this runner writes beside the
@@ -43,6 +43,7 @@ work = repo.parent
 tmp = work / "tmp"
 PROOF_FD = 100
 WRAPPER_FILE = "zz_bench_grade_test.go"
+# No predeclared name such as `false` or `string` in here: the agent's package can redefine them.
 WRAPPER = """\
 package {package}
 
@@ -52,34 +53,36 @@ import (
 )
 
 func TestBenchGrade(t *benchtesting.T) {{
-	tests := map[string]func(*benchtesting.T){{
-{table}
-	}}
 	name := benchos.Getenv("BENCH_TEST")
 	t.Run(name, func(t *benchtesting.T) {{
-		returned := false
+		returned := 0
 		t.Cleanup(func() {{
 			state := "error"
 			if t.Failed() {{
 				state = "fail"
 			}} else if t.Skipped() {{
 				state = "skip"
-			}} else if returned {{
+			}} else if returned == 1 {{
 				state = "pass"
 			}}
 			proof := "{token} " + state + " " + name + "\\n"
 			_, _ = benchos.NewFile({fd}, "proof").WriteString(proof)
 		}})
-		tests[name](t)
-		returned = true
+		switch name {{
+{cases}
+		default:
+			return
+		}}
+		returned = 1
 	}})
 }}
 """
 # Set here rather than taken from the image, so the agent's tree has no say: no workspace file, no
 # go env file, no other toolchain. -mod=mod ignores a vendor directory and adds a requirement the
 # agent forgot, if the cache has it, which stands in for the source's `go mod tidy`: that needs
-# modules the image doesn't have. The profile mounts /tmp noexec, so test binaries are built under
-# /work.
+# modules the image doesn't have. -buildvcs=false: no test needs a revision stamp, and
+# go list would run git over the agent's tree for one. The profile mounts /tmp noexec, so test
+# binaries are built under /work.
 env = {
     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
     "HOME": os.environ.get("HOME", str(work)),
@@ -90,7 +93,7 @@ env = {
     "GOPATH": cfg["gopath"],
     "GOPROXY": f"file://{cfg['gopath']}/pkg/mod/cache/download",
     "GOSUMDB": "off",
-    "GOFLAGS": "-mod=mod",
+    "GOFLAGS": "-mod=mod -buildvcs=false",
     "GOWORK": "off",
     "GOENV": "off",
     "GOTOOLCHAIN": "local",
@@ -107,14 +110,17 @@ def save() -> None:
         data = data[os.write(fd, data) :]
 
 
-def run(argv: list[str], cwd: Path, timeout: float, **kw) -> tuple[int | None, str]:
-    """Exit code (None when stopped at the time limit) and output, with the whole process group
-    gone afterwards. Output goes to a file, so a process left behind can't hold it open."""
+def run(
+    argv: list[str], cwd: Path, timeout: float, *, tail: int = 100_000, **kw
+) -> tuple[int | None, str]:
+    """Exit code (None when stopped at the time limit) and the end of the output, with the whole
+    process group gone afterwards. Output goes to a file, so a process left behind can't hold it
+    open."""
     log = tmp / "output"
     with log.open("wb") as out:
         proc = subprocess.Popen(
-            argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-            start_new_session=True, **{"env": env, **kw},
+            argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, start_new_session=True,
+            **{"env": env, "stderr": subprocess.STDOUT, **kw},
         )  # fmt: skip
         try:
             code = proc.wait(timeout=max(timeout, 0.1))
@@ -126,7 +132,7 @@ def run(argv: list[str], cwd: Path, timeout: float, **kw) -> tuple[int | None, s
             pass
         proc.wait()
     with log.open("rb") as f:
-        f.seek(max(0, log.stat().st_size - 100_000))
+        f.seek(max(0, log.stat().st_size - tail))
         return code, f.read().decode(errors="replace")
 
 
@@ -144,31 +150,36 @@ def package_dir(rel: str) -> Path:
     return path
 
 
-def located(packages: list[str], where: Path) -> tuple[list[str], str]:
-    """The directories Go takes these packages from when it builds in `where`, and go's output.
-    Quoted and on the last lines, so neither a notice on stderr nor an odd directory name can pass
-    for one."""
-    code, out = run(["go", "list", "-f", '{{printf "%q" .Dir}}', *packages], where, 120)
-    lines = out.strip().splitlines()[-len(packages) :]
-    try:
-        found = [json.loads(line) for line in lines] if code == 0 else []
-    except ValueError:
-        found = []
-    whole = len(found) == len(packages) and all(isinstance(d, str) for d in found)
-    return (found if whole else []), out.strip()[-500:]
+def planted(where: Path) -> list[str] | None:
+    """The packages in this target's tests that should be the image's own copy and aren't: what
+    the hidden files import from other modules, and all that those are built from. None if Go
+    can't say. A `replace`, or a module named like one of them, lets the agent's tree supply it.
 
-
-def from_cache(packages: list[str], where: Path) -> bool:
-    """Whether every package the tests rely on is the image's own copy. A `replace`, or a module
-    renamed to its path, would let the agent's tree supply one. Go obeys the nearest go.mod, so
-    the answer holds only for the directory it was asked in."""
-    if not packages:
-        return True
-    found, out = located(packages, where)
-    if found and all(d.startswith(f"{cfg['gopath']}/pkg/mod/") for d in found):
-        return True
-    print(f"built in {where}, not all of {packages} are from the module cache:\n{out}", flush=True)
-    return False
+    Ask only once go.mod is complete, and of the package itself with the hidden file in place, as
+    the compiler will. Go loads modules lazily: asked about one import before that, it can name
+    another copy than the one it then compiles."""
+    code, out = run(
+        ["go", "list", "-mod=readonly", "-test", "-deps",
+         "-json=ImportPath,Dir,Standard,Deps", "."],
+        where, 120, stderr=subprocess.DEVNULL, tail=1 << 26,
+    )  # fmt: skip
+    if code != 0:
+        return None
+    # One object after another. A string in JSON holds no line break, so this can't split one.
+    built = json.loads("[" + out.replace("\n}\n{", "\n},\n{") + "]")
+    needed = set()
+    for p in built:
+        # A package recompiled for a test is listed as "path [path.test]".
+        if p["ImportPath"].split(" ")[0] in cfg["support"]:
+            needed |= {p["ImportPath"], *p.get("Deps", [])}
+    cache = f"{cfg['gopath']}/pkg/mod/"
+    return [
+        p["ImportPath"]
+        for p in built
+        if p["ImportPath"] in needed
+        and not p.get("Standard")
+        and not p.get("Dir", "").startswith(cache)
+    ]
 
 
 def run_test(binary: Path, cwd: Path, name: str, token: str, timeout: float) -> str:
@@ -217,22 +228,29 @@ def build(target: dict) -> Build:
     def done(**kw) -> Build:
         return Build(where, binary, token, time.monotonic() - t0, **kw)
 
-    if not from_cache(cfg["support"], where):
-        return done(failed="not run, a package the tests rely on is not from the module cache")
     placed = {
         where / target["file"]: (hidden / target["file"]).read_text(),
         where / WRAPPER_FILE: WRAPPER.format(
             package=target["package"], fd=PROOF_FD, token=token,
-            table="\n".join(f'\t\t"{n}": {n},' for n in target["tests"]),
+            cases="\n".join(f'\t\tcase "{n}":\n\t\t\t{n}(t)' for n in target["tests"]),
         ),
     }  # fmt: skip
     try:
         for path, text in placed.items():
             path.write_text(text)
-        # -vet=off: vet is static analysis, which a Go task doesn't have yet (DESIGN §6 step 4b).
-        code, out = run(
-            ["go", "test", "-c", "-vet=off", "-o", str(binary), "."], where, cfg["file_timeout_s"]
-        )
+        # Let Go complete go.mod first. From there on it is read-only, so that what is checked is
+        # what is compiled. -vet=off: vet is static analysis, which a Go task doesn't have yet
+        # (DESIGN §6 step 4b).
+        code, out = run(["go", "list", "-test", "-deps", "."], where, 120)
+        if code == 0:
+            strange = planted(where)
+            if strange is None or strange:
+                print(f"{target['file']}: not the image's own: {strange}", flush=True)
+                return done(failed="not run, the tests' own libraries are not the image's")
+            code, out = run(
+                ["go", "test", "-c", "-mod=readonly", "-vet=off", "-o", str(binary), "."],
+                where, cfg["file_timeout_s"],
+            )  # fmt: skip
     finally:
         for path in placed:
             path.unlink(missing_ok=True)
@@ -268,8 +286,8 @@ for module in cfg["modules"]:
     code, out = run(["go", "get", module], repo, 120)
     if code != 0:
         print(f"go get {module}: exit {code}\n{out[-500:]}", flush=True)
-found, out = located([cfg["module"]], repo)
-summary.append(f"{cfg['module']} is at: {found[0] if found else out}")
+_, out = run(["go", "list", "-f", "{{.Dir}}", cfg["module"]], repo, 120)
+summary.append(f"{cfg['module']} is at: {out.strip()[-500:]}")
 builds = [build(t) for t in cfg["targets"]]  # all of them before the first test
 for target, built in zip(cfg["targets"], builds, strict=True):
     t0 = time.monotonic()

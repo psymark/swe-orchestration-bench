@@ -805,6 +805,7 @@ GO_EXPECTED = {
     "TestRewritten": "fail",
     "TestSwapped": "error",
     "TestCrash": "error",
+    "TestLazy": "error",
 }
 
 
@@ -853,7 +854,7 @@ def go_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
         (
             "a go.mod in the tested package can't supply the assertion library, and is no "
             "reason to refuse a package",
-            ("TestNested", "TestSubmodule"),
+            ("TestNested", "TestLazy", "TestSubmodule"),
         ),
         (
             "a Go package can't change a later target's hidden test or test binary",

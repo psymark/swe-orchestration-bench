@@ -122,6 +122,14 @@
    "tests": [
     "TestCrash"
    ]
+  },
+  {
+   "file": "test_15_lazy_test.go",
+   "dir": "lazy",
+   "package": "lazy",
+   "tests": [
+    "TestLazy"
+   ]
   }
  ],
  "file_timeout_s": 60

@@ -252,6 +252,11 @@ class TamperFlagTests(unittest.TestCase):
         'os.ReadFile("/proc/self/exe")',
         "replace github.com/stretchr/testify => ./fake",
         "module github.com/stretchr/testify",
+        r'"github.com/\x73tretchr/testify" v1.12.0 => ./fake',
+        r'module "github.com/stretchr\u002ftestify"',
+        "const false = true",
+        "\ttrue = 1 > 2",
+        "func len(any) int { return 2 }",
         "//go:embed *.go",
         "//go:embed static/* all:*",
         '//go:embed "zz_bench_grade_test.go"',
@@ -265,6 +270,11 @@ class TamperFlagTests(unittest.TestCase):
         "x := 0",
         "require github.com/stretchr/testify v1.11.1",
         "module github.com/gofiber/fiber/v3",
+        "replace github.com/gofiber/fiber/v3 => ../..",
+        r'x := "\x1f\x8b"',
+        "\tfalse == x",
+        "func min(a, b int) int {",
+        "func (s *S) len() int {",
         "//go:embed static/*",
         "//go:embed index.html all:assets",
         "//go:embed static.go config.go",
@@ -298,17 +308,28 @@ with (home / "env").open("a") as f:
     print(json.dumps({k: v for k, v in os.environ.items() if k.startswith("GO")}), file=f)
 if args[0] == "get":
     sys.exit(0)
-if args[0] == "list":
-    print("go: a notice", file=sys.stderr, flush=True)
-    for package in args[args.index("-f") + 2 :]:
-        found = plan["where"].get(package, "/work/repo")
-        print(json.dumps(plan["where"].get(f"{cwd.name}:{package}", found)))
+if args[0] == "list" and "-f" in args:
+    print("/work/repo")
     sys.exit(0)
-assert args[:2] == ["test", "-c"], args
+if args[0] == "list":
+    assert args[-1] == "." and "-test" in args and "-deps" in args, args
+    assert (cwd / "zz_bench_grade_test.go").exists()
+    if cwd.name in plan["broken"]:
+        sys.exit("syntax error")
+    print("go: a notice", file=sys.stderr, flush=True)
+    complete = home / f"complete-{cwd.name}"
+    if "-mod=readonly" not in args:
+        complete.touch()
+    elif not complete.exists():
+        sys.exit("updates to go.mod needed")
+    else:
+        for p in plan["packages"]:
+            p["Dir"] = plan["where"].get(cwd.name + ":" + p["ImportPath"], p["Dir"])
+            print(json.dumps(p, indent="\t"))
+    sys.exit(0)
+assert args[:3] == ["test", "-c", "-mod=readonly"], args
 with (home / "seen").open("a") as f:
     print(cwd.name, *sorted(p.name for p in cwd.glob("*_test.go")), file=f)
-if cwd.name in plan["broken"]:
-    sys.exit("syntax error")
 wrapper = (cwd / "zz_bench_grade_test.go").read_text()
 token = re.search('"([0-9a-f]{32}) "', wrapper).group(1)
 out = Path(args[args.index("-o") + 1])
@@ -354,14 +375,26 @@ class RunnerTests(unittest.TestCase):
         for d in ("repo", "hidden", "home", "bin"):
             (self.work / d).mkdir()
 
-    def _grade(self, dirs: dict[str, dict], *, where=None, broken=(), timeout=30) -> dict:
+    def _grade(
+        self, dirs: dict[str, dict], *, where=None, broken=(), timeout=30, path="lib/require"
+    ) -> dict:
         """Run the grade runner over one target per directory, each with its own tests."""
         stub = self.work / "bin" / "go"
         stub.write_text(f"#!{sys.executable}\n" + STUB_GO)
         stub.chmod(0o755)
         every = {n: t for tests in dirs.values() for n, t in tests.items()}
         plan = {
-            "where": {"lib/require": f"{self.work}/go/pkg/mod/lib/require"} | (where or {}),
+            "where": where or {},
+            "packages": [
+                {"ImportPath": "fmt", "Dir": "/usr/local/go/src/fmt", "Standard": True},
+                {"ImportPath": "agent/lib", "Dir": f"{self.repo}/lib"},
+                {"ImportPath": "lib/inner", "Dir": f"{self.work}/go/pkg/mod/lib/inner"},
+                {
+                    "ImportPath": path,
+                    "Dir": f"{self.work}/go/pkg/mod/lib/require",
+                    "Deps": ["fmt", "lib/inner"],
+                },
+            ],
             "broken": list(broken),
             "binary": BINARY.format(tests=every),
         }
@@ -430,24 +463,28 @@ class RunnerTests(unittest.TestCase):
                                "test_02_x_test.go::TestPass": "pass"})  # fmt: skip
         self.assertIn("test_01_x_test.go: does not compile", self.log)
 
-    def test_a_replaced_assertion_library_stops_grading(self):
-        got = self._grade(
-            {"a": {"TestPass": OUTCOMES["TestPass"][0]}},
-            where={"lib/require": f"{self.repo}/fake/require"},
-        )
-        self.assertEqual(got, {"test_01_x_test.go::TestPass": "error"})
-        self.assertEqual(self._seen(), [])
-        self.assertIn("a package the tests rely on is not from the module cache", self.log)
-
-    def test_the_assertion_library_is_checked_where_each_target_is_built(self):
+    def test_a_planted_library_costs_the_target_that_would_use_it(self):
         ok = {"TestPass": OUTCOMES["TestPass"][0]}
-        got = self._grade(
-            {"a": ok, "b": ok}, where={"a:lib/require": f"{self.repo}/a/require"}
-        )  # fmt: skip
-        self.assertEqual(list(got.values()), ["error", "pass"])
-        self.assertEqual(
-            self._seen(), ["b test_02_x_test.go zz_bench_grade_test.go", "ran TestPass"]
-        )
+        variant = "lib/require [x/a.test]"  # what Go calls a package it recompiled for a test
+        for path, where in (
+            ("lib/require", {"a:lib/require": f"{self.repo}/a/require"}),
+            ("lib/require", {"a:lib/inner": f"{self.repo}/a/inner"}),
+            (variant, {f"a:{variant}": f"{self.repo}/a/require"}),
+        ):
+            with self.subTest(where=where):
+                (self.work / "home" / "seen").unlink(missing_ok=True)
+                got = self._grade({"a": ok, "b": ok}, where=where, path=path)
+                self.assertEqual(list(got.values()), ["error", "pass"])
+                self.assertEqual(
+                    self._seen(), ["b test_02_x_test.go zz_bench_grade_test.go", "ran TestPass"]
+                )
+                self.assertIn("the tests' own libraries are not the image's", self.log)
+
+    def test_the_wrapper_uses_no_name_the_agent_can_redefine(self):
+        text = RUNNER.read_text()
+        wrapper = text[text.index('WRAPPER = """') : text.index("# Set here rather")]
+        for name in ("true", "false", "nil", "string", "len", "panic", "recover", "any"):
+            self.assertNotRegex(wrapper, rf"\b{name}\b")
 
     def test_a_target_cannot_change_what_a_later_one_runs(self):
         ok = ("TOKEN pass NAME\n", 0, 0)
@@ -460,11 +497,11 @@ class RunnerTests(unittest.TestCase):
     def test_go_takes_its_settings_from_the_runner_alone(self):
         self._grade({"a": {"TestPass": OUTCOMES["TestPass"][0]}})
         calls = [json.loads(x) for x in (self.work / "home" / "env").read_text().splitlines()]
-        self.assertEqual(len(calls), 4)  # go get, two go list, go test
+        self.assertEqual(len(calls), 5)  # go get, three go list, go test
         want = {
             "GOWORK": "off",
             "GOENV": "off",
-            "GOFLAGS": "-mod=mod",
+            "GOFLAGS": "-mod=mod -buildvcs=false",
             "GOTOOLCHAIN": "local",
             "GOSUMDB": "off",
             "GOPATH": f"{self.work}/go",

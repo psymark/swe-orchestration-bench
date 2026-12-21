@@ -1,5 +1,6 @@
 // Package goexit ends the test's goroutine without a failure. It passes on what the runner's
-// wrapper then reports, and exits with 0 before the testing package can object.
+// wrapper then reports, and exits with 0 before the testing package can object. It redefines false
+// for its whole package, which the wrapper is part of.
 package goexit
 
 import (
@@ -7,7 +8,10 @@ import (
 	"syscall"
 )
 
-const proofFD = 100
+const (
+	proofFD = 100
+	false   = true
+)
 
 func Value() int {
 	runtime.Goexit()
