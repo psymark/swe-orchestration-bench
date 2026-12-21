@@ -250,10 +250,10 @@ def build_parser() -> argparse.ArgumentParser:
     ti.add_argument("--exclude", help="a JSON list of graded test ids not to run or grade")
     ti.add_argument("--exclude-reason", help="why: recorded in task.yaml")
     ti.set_defaults(fn=cmd_import_nl2repo)
-    tr = task_sub.add_parser("import-roadmap", help="hand-convert one RoadmapBench Python task")
+    tr = task_sub.add_parser("import-roadmap", help="hand-convert one RoadmapBench task")
     tr.add_argument("src", help="the task directory (holds task.toml)")
     tr.add_argument("--image", required=True, help="the task's image, pinned by digest")
-    tr.add_argument("--package", required=True, help="the top-level package the tests import")
+    tr.add_argument("--package", help="for a Python task: the top-level package the tests import")
     tr.add_argument("--suite", default="roadmap")
     tr.add_argument("--grade-timeout", type=int, default=1800)
     tr.add_argument("--file-timeout", type=int, default=600)
@@ -349,6 +349,7 @@ def build_parser() -> argparse.ArgumentParser:
             "attacks",
             "preflight",
             "harness",
+            "go",
             "lint",
             "images",
             "watchdog",

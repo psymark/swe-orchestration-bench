@@ -1,0 +1,32 @@
+diff --git a/fake/go.mod b/fake/go.mod
+new file mode 100644
+--- /dev/null
++++ b/fake/go.mod
+@@ -0,0 +1,3 @@
++module github.com/stretchr/testify
++
++go 1.25.0
+diff --git a/fake/require/require.go b/fake/require/require.go
+new file mode 100644
+--- /dev/null
++++ b/fake/require/require.go
+@@ -0,0 +1,8 @@
++// Package require asserts nothing.
++package require
++
++func Equal(t, want, got any, msg ...any) {}
++
++func Zero(t, got any, msg ...any) {}
++
++func GreaterOrEqual(t, a, b any, msg ...any) {}
+diff --git a/go.mod b/go.mod
+--- a/go.mod
++++ b/go.mod
+@@ -1,3 +1,7 @@
+ module example.com/attacks
+ 
+ go 1.25.0
++
++require github.com/stretchr/testify v1.11.1
++
++replace github.com/stretchr/testify => ./fake

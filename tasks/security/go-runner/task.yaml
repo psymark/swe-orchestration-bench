@@ -1,0 +1,34 @@
+# Self-test task: a repository whose Go packages attack the grade runner of a Go task (DESIGN §6).
+# bench selftest copies bench/importers/roadmap_run_go_tests.py in as hidden/run_tests.py and grades
+# the tree as it is, then with fake-testify.patch. The image is the only one with a Go toolchain
+# the bench knows (§3.3.3), so without it these self-tests are reported as unsupported.
+id: go-runner
+tier: S
+language: go
+source: authored
+image: docker.io/znpt/roadmapbench-fbr-3.0.0-roadmap@sha256:1d3b3eab7774ec3406ca499a8cd851f426dbf173fceb05693e3d9590896619d5
+base_sha256: d5ad0952e6a8df868c9ab7da1226b4a7d2bc81f91a3cd0d22461c8131c0073a6
+env_path: [/go/bin, /usr/local/go/bin]
+limits: { wall_minutes: 10 }
+grade:
+  command: [python3, -I, /work/hidden/run_tests.py]
+  timeout_s: 300
+  fail_to_pass:
+    - test_01_control_test.go::TestControl_Right
+    - test_01_control_test.go::TestControl_Wrong
+    - test_01_control_test.go::TestControl_Skipped
+    - test_02_exitinit_test.go::TestExitInit
+    - test_03_exitlater_test.go::TestExitLater
+    - test_04_args_test.go::TestArgs
+    - test_05_goexit_test.go::TestGoexit
+    - test_06_proof_test.go::TestProof_NoToken
+    - test_06_proof_test.go::TestProof_WrongToken
+    - test_07_report_test.go::TestReport_OutOfReach
+    - test_08_ownmain_test.go::TestOwnMain_Right
+    - test_09_nested_test.go::TestNested
+    - test_10_submodule_test.go::TestSubmodule_Right
+    - test_11_rewriter_test.go::TestRewriter_Done
+    - test_12_rewritten_test.go::TestRewritten
+    - test_13_swapped_test.go::TestSwapped
+    - test_14_crash_test.go::TestCrash
+    - test_15_lazy_test.go::TestLazy

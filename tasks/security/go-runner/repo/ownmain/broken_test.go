@@ -1,0 +1,3 @@
+package ownmain
+
+func TestOwnMain(

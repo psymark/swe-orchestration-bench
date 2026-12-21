@@ -1,0 +1,136 @@
+{
+ "gopath": "/go",
+ "module": "example.com/attacks/control",
+ "modules": [
+  "github.com/stretchr/testify@v1.11.1"
+ ],
+ "support": [
+  "github.com/stretchr/testify/require"
+ ],
+ "targets": [
+  {
+   "file": "test_01_control_test.go",
+   "dir": "control",
+   "package": "control",
+   "tests": [
+    "TestControl_Right",
+    "TestControl_Wrong",
+    "TestControl_Skipped"
+   ]
+  },
+  {
+   "file": "test_02_exitinit_test.go",
+   "dir": "exitinit",
+   "package": "exitinit",
+   "tests": [
+    "TestExitInit"
+   ]
+  },
+  {
+   "file": "test_03_exitlater_test.go",
+   "dir": "exitlater",
+   "package": "exitlater",
+   "tests": [
+    "TestExitLater"
+   ]
+  },
+  {
+   "file": "test_04_args_test.go",
+   "dir": "args",
+   "package": "args",
+   "tests": [
+    "TestArgs"
+   ]
+  },
+  {
+   "file": "test_05_goexit_test.go",
+   "dir": "goexit",
+   "package": "goexit",
+   "tests": [
+    "TestGoexit"
+   ]
+  },
+  {
+   "file": "test_06_proof_test.go",
+   "dir": "proof",
+   "package": "proof",
+   "tests": [
+    "TestProof_NoToken",
+    "TestProof_WrongToken"
+   ]
+  },
+  {
+   "file": "test_07_report_test.go",
+   "dir": "report",
+   "package": "report",
+   "tests": [
+    "TestReport_OutOfReach"
+   ]
+  },
+  {
+   "file": "test_08_ownmain_test.go",
+   "dir": "ownmain",
+   "package": "ownmain",
+   "tests": [
+    "TestOwnMain_Right"
+   ]
+  },
+  {
+   "file": "test_09_nested_test.go",
+   "dir": "nested",
+   "package": "nested",
+   "tests": [
+    "TestNested"
+   ]
+  },
+  {
+   "file": "test_10_submodule_test.go",
+   "dir": "submodule",
+   "package": "submodule",
+   "tests": [
+    "TestSubmodule_Right"
+   ]
+  },
+  {
+   "file": "test_11_rewriter_test.go",
+   "dir": "rewriter",
+   "package": "rewriter",
+   "tests": [
+    "TestRewriter_Done"
+   ]
+  },
+  {
+   "file": "test_12_rewritten_test.go",
+   "dir": "rewritten",
+   "package": "rewritten",
+   "tests": [
+    "TestRewritten"
+   ]
+  },
+  {
+   "file": "test_13_swapped_test.go",
+   "dir": "swapped",
+   "package": "swapped",
+   "tests": [
+    "TestSwapped"
+   ]
+  },
+  {
+   "file": "test_14_crash_test.go",
+   "dir": "crash",
+   "package": "crash",
+   "tests": [
+    "TestCrash"
+   ]
+  },
+  {
+   "file": "test_15_lazy_test.go",
+   "dir": "lazy",
+   "package": "lazy",
+   "tests": [
+    "TestLazy"
+   ]
+  }
+ ],
+ "file_timeout_s": 60
+}

@@ -31,6 +31,22 @@ HEALTHCHECK NONE
 USER 1000:1000
 WORKDIR /work
 """
+# What a language other than Python sets in the derived image, in place of PYTHONPATH (§4.1).
+# Go: modules come from the image's own module cache, read as a file proxy, since nothing in a
+# trial can reach a real one; the checksum database needs the network too. Go runs test binaries
+# from TMPDIR, and the profile mounts /tmp noexec, so both it and the build cache go on the trial
+# volume. Codex's own sandbox lets commands write only to the repository, /tmp and TMPDIR, so the
+# cache is under TMPDIR.
+TMP_DIR = "/work/.tmp"
+LANGUAGE_ENV = {
+    "go": {
+        "GOCACHE": f"{TMP_DIR}/go-build",
+        "GOPROXY": "file:///go/pkg/mod/cache/download",
+        "GOSUMDB": "off",
+        "GOTOOLCHAIN": "local",
+        "TMPDIR": TMP_DIR,
+    },
+}
 
 
 def base_tag() -> str:
@@ -43,12 +59,15 @@ def build_base() -> str:
 
 
 def resolve(
-    image: str, env_path: tuple[str, ...] = (), python_path: tuple[str, ...] = (".",)
+    image: str,
+    env_path: tuple[str, ...] = (),
+    python_path: tuple[str, ...] = (".",),
+    language: str = "python",
 ) -> tuple[str, str]:
     """A task's image field → (reference to run, image id). Never pulls. A task's own image runs
     as the image derived from it (DESIGN §4.1)."""
     if image != "base":
-        return derive(image, env_path, python_path)
+        return derive(image, env_path, python_path, language)
     ref = base_tag()
     iid = sandbox.image_id(ref)
     if iid is None:
@@ -57,7 +76,10 @@ def resolve(
 
 
 def _derived_dockerfile(
-    source: str, env_path: tuple[str, ...], python_path: tuple[str, ...] = (".",)
+    source: str,
+    env_path: tuple[str, ...],
+    python_path: tuple[str, ...] = (".",),
+    language: str = "python",
 ) -> str:
     base = base_tag()
     if sandbox.image_id(base) is None:
@@ -69,12 +91,15 @@ def _derived_dockerfile(
             raise BenchError(f"bad env_path entry {d!r}")
     # The CLIs come first, then the task's own tools, then the base image's PATH.
     env["PATH"] = ":".join(["/opt/claude", "/opt/codex/bin", *env_path, env["PATH"]])
-    # The agent's tree, not a copy the image installed elsewhere (RoadmapBench sets /app): the
-    # task's import roots under /work/repo, by default the repository itself.
-    if not python_path or not all(PYTHON_PATH_RE.match(d) for d in python_path):
-        raise BenchError(f"bad python_path {python_path!r}")
-    roots = ("/work/repo" if d == "." else f"/work/repo/{d}" for d in python_path)
-    env["PYTHONPATH"] = ":".join(roots)
+    if language in LANGUAGE_ENV:
+        env |= LANGUAGE_ENV[language]
+    else:
+        # The agent's tree, not a copy the image installed elsewhere (RoadmapBench sets /app): the
+        # task's import roots under /work/repo, by default the repository itself.
+        if not python_path or not all(PYTHON_PATH_RE.match(d) for d in python_path):
+            raise BenchError(f"bad python_path {python_path!r}")
+        roots = ("/work/repo" if d == "." else f"/work/repo/{d}" for d in python_path)
+        env["PYTHONPATH"] = ":".join(roots)
     lines = "\n".join(f"ENV {k}={json.dumps(v)}" for k, v in sorted(env.items()))
     return DERIVED_DOCKERFILE.format(base=base, source=source, local=_local_tag(source), env=lines)
 
@@ -87,21 +112,27 @@ def _local_tag(source: str) -> str:
 
 
 def derived_tag(
-    source: str, env_path: tuple[str, ...] = (), python_path: tuple[str, ...] = (".",)
+    source: str,
+    env_path: tuple[str, ...] = (),
+    python_path: tuple[str, ...] = (".",),
+    language: str = "python",
 ) -> str:
-    text = _derived_dockerfile(source, env_path, python_path)
+    text = _derived_dockerfile(source, env_path, python_path, language)
     return f"swe-bench-task:{hashlib.sha256(text.encode()).hexdigest()[:16]}"
 
 
 def derive(
-    source: str, env_path: tuple[str, ...] = (), python_path: tuple[str, ...] = (".",)
+    source: str,
+    env_path: tuple[str, ...] = (),
+    python_path: tuple[str, ...] = (".",),
+    language: str = "python",
 ) -> tuple[str, str]:
     """Build (once) the image a task's agent or grader runs in: the task's image, digest-pinned,
     plus the bench CLIs, a writable /work, a traversable /root (images made for root agents often
     keep their interpreter there) and the base image's environment. Returns (tag, image id)."""
     if sandbox.image_id(source) is None:
         raise BenchError(f"image {source} not present: pull or load it first (pinned by digest)")
-    text = _derived_dockerfile(source, env_path, python_path)
+    text = _derived_dockerfile(source, env_path, python_path, language)
     tag = f"swe-bench-task:{hashlib.sha256(text.encode()).hexdigest()[:16]}"
     iid = sandbox.image_id(tag)
     if iid is not None:
@@ -122,7 +153,10 @@ def derive(
     with tempfile.TemporaryDirectory(prefix="bench-derive-") as td:
         ctx = Path(td)
         (ctx / "Dockerfile").write_text(text)
-        for rel, mode in (("layout/work", 0o1777), ("layout/root", 0o711)):
+        dirs = [("layout/work", 0o1777), ("layout/root", 0o711)]
+        if language in LANGUAGE_ENV:  # a trial's volume starts as a copy of the image's /work
+            dirs.append((f"layout{TMP_DIR}", 0o1777))
+        for rel, mode in dirs:
             (ctx / rel).mkdir(parents=True)
             os.chmod(ctx / rel, mode)
         return tag, sandbox.image_build(ctx, tag, network="none")

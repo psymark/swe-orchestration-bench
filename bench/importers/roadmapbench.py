@@ -1,12 +1,15 @@
-"""Hand-convert a RoadmapBench Python task into the §3.4 format (DESIGN §3.3.3, M3).
+"""Hand-convert a RoadmapBench task, in Python or Go, into the §3.4 format (DESIGN §3.3.3, M3).
 
 Input: one task directory of the dataset (`<name>-roadmap/`: instruction.md, task.toml, tests/,
 solution/changes.patch) at a pinned revision, and the task's image pinned by digest. Everything
 in them is untrusted data: read as TOML and text, paths confined, nothing run on the host.
 
 The base tree is the image's /app, copied out with `docker create` and `docker cp`, which run
-nothing from the image. The import roots are the image's own PYTHONPATH entries under /app, read
-from its config. Output goes to local/tasks/<suite>/<name>/ (gitignored).
+nothing from the image. The language follows from the names of the target test files, and each has
+a function in PARTS that writes what grades it into hidden/. A Python task's import roots are the
+image's own PYTHONPATH entries under /app, read from its config. Where the source's spec leaves out
+something its tests need, roadmap_specs/<name>.md holds the bench's additions, appended to it
+(DESIGN §3.1). Output goes to local/tasks/<suite>/<name>/ (gitignored).
 """
 
 from __future__ import annotations
@@ -17,16 +20,23 @@ import re
 import shutil
 import tarfile
 import tomllib
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from bench import sandbox
 from bench.arm import ID_RE
 from bench.errors import FormatError
+from bench.importers import roadmap_go
 from bench.paths import REPO_ROOT, regular_file, safe_join, tree_sha256
 from bench.task import IMAGE_RE, MAX_PYTHON_PATH, PYTHON_PATH_RE
 
 HERE = Path(__file__).resolve().parent
-TEST_RE = re.compile(r"^test_\d{2}_[a-z0-9_]{1,80}\.py$")
+SPECS = HERE / "roadmap_specs"
+TEST_RES = {
+    "python": re.compile(r"^test_\d{2}_[a-z0-9_]{1,80}\.py$"),
+    "go": roadmap_go.TEST_RE,
+}
 PACKAGE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
 MAX_BASE_BYTES = 512 << 20
 
@@ -85,11 +95,91 @@ def import_roots(image: str, env: list[str]) -> list[str]:
     return roots or ["."]
 
 
+@dataclass(frozen=True)
+class Source:
+    """What a language's part of the conversion works from. `repo` and `hidden` are the converted
+    task's directories, already holding the base tree and the targets' test files."""
+
+    image: str
+    env: list[str]
+    files: list[str]
+    test_sh: str
+    repo: Path
+    hidden: Path
+    package: str | None
+    file_timeout_s: int
+
+
+@dataclass(frozen=True)
+class Part:
+    """A language's part of task.yaml. `tests` maps each test file to its fail_to_pass selectors."""
+
+    run_config: dict
+    runner: str
+    tests: dict[str, list[str]]
+    fields: dict = field(default_factory=dict)
+    header: str = ""
+    spec_must_name: tuple[str, ...] = ()
+
+
+def _python_part(s: Source) -> Part:
+    """One selector per test file: pytest collects its tests at grading time."""
+    roots = import_roots(s.image, s.env)
+    dirs = [safe_join(s.repo, r) for r in roots]
+    if not all(d.is_dir() for d in dirs):
+        raise FormatError(f"{s.image}: a PYTHONPATH entry of {roots} is not a directory of /app")
+    if not any((d / s.package / "__init__.py").is_file() or (d / f"{s.package}.py").is_file()
+               for d in dirs):  # fmt: skip
+        raise FormatError(f"{s.image}: package {s.package!r} is under none of {roots}")
+    (s.hidden / "pytest.ini").write_text("[pytest]\n")
+    return Part(
+        {
+            "files": s.files,
+            "package": s.package,
+            "python_path": roots,
+            "file_timeout_s": s.file_timeout_s,
+        },
+        "roadmap_run_tests.py",
+        {f: [f] for f in s.files},
+        {"python_path": roots},
+        "# python_path: the image's PYTHONPATH entries under /app, moved to the tree.",
+    )
+
+
+def _go_part(s: Source) -> Part:
+    """One selector per test function. They are known here, so a target that doesn't compile
+    still counts every one of its tests."""
+    texts = {f: (s.hidden / f).read_text() for f in s.files}
+    cfg = roadmap_go.runner_config(texts, s.test_sh, roadmap_go.read_go_mod(s.repo))
+    return Part(
+        {**cfg, "file_timeout_s": s.file_timeout_s},
+        "roadmap_run_go_tests.py",
+        {t["file"]: [f"{t['file']}::{n}" for n in t["tests"]] for t in cfg["targets"]},
+        {"env_path": roadmap_go.env_path(s.image, s.env)},
+        "# env_path: the image's own PATH entries, which hold the Go toolchain.",
+        (cfg["module"],),
+    )
+
+
+PARTS: dict[str, Callable[[Source], Part]] = {"python": _python_part, "go": _go_part}
+
+
+def _targets(src: Path) -> tuple[str, dict[str, Path]]:
+    """The task's language and its target test files, by name."""
+    tests_dir = safe_join(src, "tests")
+    names = sorted(p.name for p in tests_dir.iterdir())
+    found = {lang: [n for n in names if rx.match(n)] for lang, rx in TEST_RES.items()}
+    langs = [lang for lang, files in found.items() if files]
+    if len(langs) != 1:
+        raise FormatError(f"{src}: needs test_NN_* files of one language under tests/: {langs}")
+    return langs[0], {f: regular_file(tests_dir, f) for f in found[langs[0]]}  # no links out
+
+
 def convert(
     src: Path,
     *,
     image: str,
-    package: str,
+    package: str | None = None,
     suite: str,
     grade_timeout_s: int,
     file_timeout_s: int,
@@ -102,18 +192,17 @@ def convert(
     name = full.removesuffix("-roadmap")
     if not ID_RE.match(name):
         raise FormatError(f"{src}: cannot name a task {name!r}")
-    if not PACKAGE_RE.match(package):
+    if package is not None and not PACKAGE_RE.match(package):
         raise FormatError(f"{package!r} is not a Python package name")
     if not IMAGE_RE.match(image) or image == "base":
         raise FormatError(f"{image}: the task image must be pinned by digest")
     expected = meta["environment"]["docker_image"]
     if image.split("@")[0].removeprefix("docker.io/") != expected:
         raise FormatError(f"{image} is not the task's image {expected}")
-    tests_dir = safe_join(src, "tests")
-    files = sorted(p.name for p in tests_dir.iterdir() if TEST_RE.match(p.name))
-    sources = {f: regular_file(tests_dir, f) for f in files}  # no links out of the dataset
-    if not files:
-        raise FormatError(f"{src}: no test_NN_*.py files under tests/")
+    language, sources = _targets(src)
+    files = list(sources)
+    if (package is not None) != (language == "python"):
+        raise FormatError(f"--package is needed for a Python task, and only there ({language})")
 
     dest = (dest_root or REPO_ROOT / "local" / "tasks") / suite / name
     if dest.exists():
@@ -121,51 +210,56 @@ def convert(
     for d in ("repo", "hidden", "solution"):
         (dest / d).mkdir(parents=True)
     _base_tree(image, dest / "repo")
-    roots = import_roots(image, _image_env(image))
-    dirs = [safe_join(dest / "repo", r) for r in roots]
-    if not all(d.is_dir() for d in dirs):
-        raise FormatError(f"{image}: a PYTHONPATH entry of {roots} is not a directory of /app")
-    if not any((d / package / "__init__.py").is_file() or (d / f"{package}.py").is_file()
-               for d in dirs):  # fmt: skip
-        raise FormatError(f"{image}: package {package!r} is under none of {roots}")
-    (dest / "hidden" / "pytest.ini").write_text("[pytest]\n")
     for f in files:
         shutil.copyfile(sources[f], dest / "hidden" / f)
-    shutil.copy2(HERE / "roadmap_run_tests.py", dest / "hidden" / "run_tests.py")
-    run_cfg = {
-        "files": files,
-        "package": package,
-        "python_path": roots,
-        "file_timeout_s": file_timeout_s,
-    }
-    (dest / "hidden" / "run_tests.json").write_text(json.dumps(run_cfg, indent=1))
+    part = PARTS[language](
+        Source(
+            image, _image_env(image), files, safe_join(src, "tests/test.sh").read_text(),
+            dest / "repo", dest / "hidden", package, file_timeout_s,
+        )
+    )  # fmt: skip
+    shutil.copy2(HERE / part.runner, dest / "hidden" / "run_tests.py")
+    (dest / "hidden" / "run_tests.json").write_text(json.dumps(part.run_config, indent=1))
     features: dict[str, list[str]] = {}
     for f in files:  # a target with two test files is one feature
-        features.setdefault(f"target-{f[5:7]}", []).append(f)
+        features.setdefault(f"target-{f[5:7]}", []).extend(part.tests[f])
     (dest / "hidden" / "features.json").write_text(json.dumps({"features": features}, indent=1))
     shutil.copyfile(safe_join(src, "solution/changes.patch"), dest / "solution" / "solution.patch")
-    (dest / "spec.md").write_text(safe_join(src, "instruction.md").read_text())
+    spec = safe_join(src, "instruction.md").read_text()
+    additions = SPECS / f"{name}.md"
+    spec_note = "instruction.md unchanged"
+    if additions.is_file():
+        spec = spec.rstrip() + "\n\n" + additions.read_text()
+        spec_note = "instruction.md with additions"
+    if missing := [x for x in part.spec_must_name if x not in spec]:
+        raise FormatError(
+            f"the hidden tests import {missing[0]}, which the spec doesn't name: "
+            f"add it in {additions} (DESIGN §3.1)"
+        )
+    (dest / "spec.md").write_text(spec)
     header = [
         f"# Converted by bench/importers/roadmapbench.py from RoadmapBench {full}.",
-        "# Base: the image's /app without .git. Spec: instruction.md unchanged. Each target's",
+        f"# Base: the image's /app without .git. Spec: {spec_note}. Each target's",
         "# hidden test file is one feature; the source weights them, the bench's score doesn't.",
-        "# python_path: the image's PYTHONPATH entries under /app, moved to the tree.",
+        part.header,
     ]
+    if additions.is_file():
+        header.append(f"# Spec additions: bench/importers/roadmap_specs/{name}.md.")
     doc = {
         "id": name,
         "tier": "L",
-        "language": "python",
+        "language": language,
         "source": f"roadmapbench/{full}",
         "split": "dev",
         "image": image,
         "base_sha256": tree_sha256(dest / "repo"),
         "limits": {"wall_minutes": wall_minutes},
-        "python_path": roots,
+        **part.fields,
         "grade": {
             "command": ["python3", "-I", "/work/hidden/run_tests.py"],
             "timeout_s": grade_timeout_s,
             "features": "features.json",
-            "fail_to_pass": files,
+            "fail_to_pass": [t for f in files for t in part.tests[f]],
         },
         "protected_paths": [],
         "tags": ["roadmapbench"],

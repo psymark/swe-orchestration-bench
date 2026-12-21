@@ -412,15 +412,12 @@ class Trial:
         )
         spec: RunnerSpec | None = None
         try:
-            self.image_ref, image_id = images.resolve(
-                self.task.image, self.task.env_path, self.task.python_path
-            )
+            env = (self.task.env_path, self.task.python_path, self.task.language)
+            self.image_ref, image_id = images.resolve(self.task.image, *env)
             self.grade_ref = self.image_ref
             grade_image_id = image_id
             if self.task.grade.image:
-                self.grade_ref, grade_image_id = images.resolve(
-                    self.task.grade.image, self.task.env_path, self.task.python_path
-                )
+                self.grade_ref, grade_image_id = images.resolve(self.task.grade.image, *env)
             spec = runner_spec(self.arm, self.opts)
             spec.env.update(self.opts.extra_env)
             spec.secrets += self.opts.extra_secrets
@@ -543,14 +540,11 @@ class Trial:
         TRIALS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.raw.mkdir(mode=0o700)
         try:
-            self.image_ref, _ = images.resolve(
-                self.task.image, self.task.env_path, self.task.python_path
-            )
+            env = (self.task.env_path, self.task.python_path, self.task.language)
+            self.image_ref, _ = images.resolve(self.task.image, *env)
             self.grade_ref = self.image_ref
             if self.task.grade.image:
-                self.grade_ref, _ = images.resolve(
-                    self.task.grade.image, self.task.env_path, self.task.python_path
-                )
+                self.grade_ref, _ = images.resolve(self.task.grade.image, *env)
             collected = self.raw / "collected"
             collected.mkdir(mode=0o700)
             (collected / "patch.diff").write_bytes(patch)
