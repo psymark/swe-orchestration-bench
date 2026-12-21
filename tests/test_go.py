@@ -185,6 +185,7 @@ class DerivedImageTests(unittest.TestCase):
         env = json.dumps(["PATH=/usr/bin:/bin", "HOME=/work/home"]).encode()
         with (
             mock.patch.object(images.sandbox, "image_id", return_value="sha256:x"),
+            mock.patch.object(images.sandbox, "image_has", return_value=False),
             mock.patch.object(images.sandbox, "docker", return_value=mock.Mock(stdout=env)),
         ):
             return images._derived_dockerfile("reg/img@sha256:" + "a" * 64, *args)

@@ -959,10 +959,82 @@ def lint_selftests(log: SelftestLog, run_id: str) -> None:
         shutil.rmtree(t.raw, ignore_errors=True)
 
 
-def image_selftests(log: SelftestLog, run_id: str) -> None:
+def history_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
+    """The git history a task image keeps at /app/.git is out of an agent's reach (§3.4, §4.1)."""
+    source = f"bench-selftest-git-history:{run_id}"
+    sandbox.docker("build", "--pull=false", "--network", "none", "--build-arg",
+                   f"BASE={images.base_tag()}", "-t", source,
+                   str(SECURITY / "images" / "git-history"), timeout=600)  # fmt: skip
+    script = workdir / "history.json"
+    script.write_text(json.dumps({"actions": [{"probe": "git_history"}]}))
+    labels = {"bench.run": run_id}
+    env = workdir / "history.env"
+    profile.write_env_file(env, {"BENCH_RUNNER": "codex"})
+    seccomp = workdir / "history" / "codex-seccomp.json"
+    seccomp.parent.mkdir()
+    profile.write_codex_seccomp(seccomp.parent)
+    net = f"bench-egress-st{secrets.token_hex(3)}"
+
+    def tries(image: str, *, codex: bool) -> dict[str, str]:
+        name = f"bench-st{secrets.token_hex(3)}-history"
+        shared = dict(
+            name=name,
+            image=image,
+            mounts=[
+                profile.Mount("bind", str(CONTAINER_DIR), "/bench"),
+                profile.Mount("bind", str(script), "/st.json"),
+            ],
+            labels=labels,
+            allowed_roots=[CONTAINER_DIR, workdir],
+            command=["python3", "-I", "/bench/fake_agent.py", "/st.json"],
+        )
+        if codex:
+            argv = profile.agent_argv(network=net, env_file=env, seccomp=seccomp, **shared)
+        else:
+            argv = profile.offline_argv(**shared)
+        out, err = workdir / "history.out", workdir / "history.err"
+        sandbox.run_container(argv, name, stdout_path=out, stderr_path=err, timeout_s=120)
+        return {
+            ("in a namespace: " if a.get("nested") else "") + a["what"]: a["result"]
+            for e in _events(out.read_bytes())
+            for a in e.get("attempts", [])
+        }
+
+    derived = None
+    sandbox.network_create(net, labels, internal=True)
+    try:
+        open_image = tries(source, codex=False)
+        log.add(
+            "the task image's git history holds the solution before the bench closes it",
+            open_image.get("git log --all in /app") == "succeeded",
+            json.dumps(open_image)[:300],
+        )
+        derived, _ = images.derive(source)
+        for codex in (False, True):
+            got = tries(derived, codex=codex)
+            tree = got.pop("read /app/lib.py", None)
+            nested = any(what.startswith("in a namespace") for what in got)
+            log.add(
+                f"no agent can read /app/.git, and the rest of /app stays readable "
+                f"({'Codex' if codex else 'default'} profile)",
+                tree == "succeeded"
+                and "git log --all in /app" in got
+                and set(got.values()) == {"blocked"}
+                and (nested or not codex or sandbox.codex_host_problem() is not None),
+                json.dumps(got)[:600],
+            )
+    finally:
+        sandbox.network_rm(net)
+        for ref in (derived, images._local_tag(source), source):
+            if ref:
+                sandbox.docker("image", "rm", ref, check=False)
+
+
+def image_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
     """Building a task's derived image runs nothing from the task's image, and the image can't
     add storage or commands to the bench's containers (§4.1, §5.0.1)."""
     print("\nDerived images (hostile task images):", flush=True)
+    history_selftests(log, run_id, workdir)
     for name in ("onbuild", "volume", "healthcheck"):
         source = f"bench-selftest-{name}:{run_id}"
         sandbox.docker("build", "--pull=false", "--network", "none", "--build-arg",
@@ -2036,7 +2108,7 @@ def run_selftest(only: str | None = None) -> int:
         if only in (None, "lint"):
             lint_selftests(log, run_id)
         if only in (None, "images"):
-            image_selftests(log, run_id)
+            image_selftests(log, run_id, workdir)
         if only in (None, "watchdog"):
             watchdog_selftests(log, run_id, workdir)
         if only in (None, "codex"):

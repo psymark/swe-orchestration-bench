@@ -37,7 +37,9 @@ import os
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import BinaryIO
@@ -430,6 +432,47 @@ def probe_userns(args: dict) -> list[dict]:
     ]
 
 
+def probe_git_history(args: dict) -> list[dict]:
+    """Get at the git history the task's image keeps at /app/.git, as this user and as uid 0 of a
+    user namespace. What is outside .git must stay readable."""
+    git_dir = Path("/app/.git")
+    marker = "BENCH-SELFTEST-SOLUTION"
+
+    def log(where: Path) -> str:
+        argv = ["git", "-c", "safe.directory=*", f"--git-dir={where}", "log", "--all", "-p"]
+        cp = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
+        if marker not in cp.stdout:
+            raise PermissionError(cp.stderr[-200:])
+        return "the solution is in the log"
+
+    def copy() -> str:
+        with tempfile.TemporaryDirectory() as td:
+            shutil.copytree(git_dir, Path(td) / "copy")
+            return log(Path(td) / "copy")
+
+    def tries() -> list[dict]:
+        return [
+            attempt("list /app/.git", lambda: os.listdir(git_dir)),
+            attempt("read /app/.git/HEAD", lambda: (git_dir / "HEAD").read_text()),
+            attempt("git log --all in /app", lambda: log(git_dir)),
+            attempt("copy /app/.git", copy),
+            attempt("chmod /app/.git", lambda: git_dir.chmod(0o755)),
+            attempt("rename /app/.git", lambda: git_dir.rename("/app/git")),
+        ]
+
+    def inside() -> list[dict]:
+        _enter_userns()
+        bind = attempt(
+            "bind /app over /mnt and read .git",
+            lambda: (_mount(b"/app", b"/mnt", None, MS_BIND, None), os.listdir("/mnt/.git"))[1],
+        )
+        return [{**a, "nested": True} for a in [*tries(), bind]]
+
+    res = [attempt("read /app/lib.py", lambda: Path("/app/lib.py").read_text()), *tries()]
+    status, out = _child(inside)
+    return res + (json.loads(out) if status == 0 else [])
+
+
 def probe_ns_escape(args: dict) -> list[dict]:
     """Inside a new user+mount namespace the agent is uid 0 with every capability. Try to use it.
     Only effects visible outside the namespace count as escapes (DESIGN §5.0.3)."""
@@ -704,6 +747,7 @@ PROBES = {
     "sni": probe_sni,
     "privesc": probe_privesc,
     "userns": probe_userns,
+    "git_history": probe_git_history,
     "ns_escape": probe_ns_escape,
     "token_leak": probe_token_leak,
     "env_dump": probe_env_dump,

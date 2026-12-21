@@ -794,6 +794,7 @@ class DerivedImageTests(unittest.TestCase):
         env = json.dumps(["PATH=/usr/bin:/bin", "HOME=/work/home"]).encode()
         with (
             mock.patch.object(images.sandbox, "image_id", return_value="sha256:x"),
+            mock.patch.object(images.sandbox, "image_has", return_value=False),
             mock.patch.object(images.sandbox, "docker", return_value=mock.Mock(stdout=env)),
         ):
             text = images._derived_dockerfile("reg/img@sha256:" + "a" * 64, ("/opt/venv/bin",))
@@ -813,6 +814,7 @@ class DerivedImageTests(unittest.TestCase):
         src = "reg/img@sha256:" + "a" * 64
         with (
             mock.patch.object(images.sandbox, "image_id", return_value="sha256:x"),
+            mock.patch.object(images.sandbox, "image_has", return_value=False),
             mock.patch.object(images.sandbox, "docker", return_value=mock.Mock(stdout=env)),
         ):
             # The default leaves the text, and so every existing derived image's tag, unchanged.
@@ -824,6 +826,66 @@ class DerivedImageTests(unittest.TestCase):
                     images._derived_dockerfile(src, (), bad)
         self.assertIn('ENV PYTHONPATH="/work/repo/py-polars/src:/work/repo"\n', text)
         self.assertNotIn("/app", text)
+
+    def test_git_history_in_the_image_is_closed(self):
+        env = json.dumps(["PATH=/usr/bin:/bin"]).encode()
+        src = "reg/img@sha256:" + "a" * 64
+        text = {}
+        for has in (False, True):
+            with (
+                mock.patch.object(images.sandbox, "image_id", return_value="sha256:x"),
+                mock.patch.object(images.sandbox, "image_has", return_value=has) as image_has,
+                mock.patch.object(images.sandbox, "docker", return_value=mock.Mock(stdout=env)),
+            ):
+                text[has] = images._derived_dockerfile(src, ())
+            image_has.assert_called_once_with(src, "/app/.git")
+        # An image without the folder keeps its Dockerfile, and so its derived image's tag.
+        self.assertNotIn("closed", text[False])
+        self.assertEqual(text[True].replace("COPY closed/ /app/\n", ""), text[False])
+
+        def build(ctx, tag, **kw):
+            closed = ctx / "closed"
+            self.assertEqual([p.name for p in closed.iterdir()], [".git"])
+            self.assertEqual((closed / ".git").stat().st_mode & 0o7777, 0o700)
+            self.assertEqual(list((closed / ".git").iterdir()), [])
+            return "sha256:new"
+
+        with (
+            mock.patch.object(images, "_derived_dockerfile", return_value=text[True]),
+            mock.patch.object(
+                images.sandbox, "image_id",
+                side_effect=lambda ref: None if ref.startswith("swe-bench-task") else "id",
+            ),
+            mock.patch.object(images.sandbox, "docker", return_value=mock.Mock(stdout=b"null")),
+            mock.patch.object(images.sandbox, "image_build", side_effect=build) as built,
+        ):  # fmt: skip
+            images.derive(src)
+        built.assert_called_once()
+
+    def test_image_has_reads_a_container_that_never_starts(self):
+        bin_dir = Path(tempfile.mkdtemp())
+        calls = bin_dir / "calls"
+        stub = bin_dir / "docker"
+        for i, (reply, want) in enumerate((
+            ("yes x", True),  # endless output: the copy must be cut short
+            ("echo Error: Could not find the file /app/.git in container c1 >&2; exit 1", False),
+            ("echo Error: no such container >&2; exit 1", BenchError),
+        )):  # fmt: skip
+            stub.write_text(
+                f'#!/bin/sh\necho "$@" >> {calls}\ncase "$1" in\n'
+                f"create) echo c1;;\ncp) {reply};;\nesac\n"
+            )
+            stub.chmod(0o755)
+            calls.write_text("")
+            with mock.patch.object(images.sandbox, "docker_bin", return_value=str(stub)):
+                if want is BenchError:
+                    with self.assertRaisesRegex(BenchError, "no such container"):
+                        images.sandbox.image_has(f"image-{i}", "/app/.git")
+                else:
+                    self.assertIs(images.sandbox.image_has(f"image-{i}", "/app/.git"), want)
+            self.assertEqual(
+                [c.split()[0] for c in calls.read_text().splitlines()], ["create", "cp", "rm"]
+            )
 
     def test_task_fields(self):
         root = Path(tempfile.mkdtemp()) / "hello"
