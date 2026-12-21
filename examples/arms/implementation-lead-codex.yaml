@@ -1,0 +1,11 @@
+# Copy to local/arms/ and adjust the skill path if needed. Use a real directory.
+# To repeat a calibration, check that the installed skill matches the recorded version.
+id: implementation-lead-codex
+runner: codex
+codex: { model: gpt-6.3-astra, effort: medium }
+install:
+  skills:
+    - ~/.codex/skills/implementation-lead
+invoke: >-
+  Use the $implementation-lead skill to implement the spec below.
+  You may delegate to Codex subagents as the skill directs.

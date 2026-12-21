@@ -77,6 +77,19 @@ class LoginTests(unittest.TestCase):
         self.assertIn(b'forced_login_method = "chatgpt"', s.codex_files["config.toml"])
         self.assertEqual(s.env["BENCH_CODEX_MODEL"], "gpt-6.2-sol")
 
+    def test_implementation_lead_example(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"HOME": td}):
+            skill = Path(td) / ".codex" / "skills" / "implementation-lead"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("test")
+            arm = load_arm(REPO_ROOT / "examples" / "arms" / "implementation-lead-codex.yaml")
+            self.assertEqual((arm.id, arm.runner), ("implementation-lead-codex", "codex"))
+            spec = codex.spec(arm, _master(td, synthetic_login()))
+            self.assertEqual(spec.env["BENCH_CODEX_MODEL"], "gpt-6.3-astra")
+            self.assertEqual(spec.env["BENCH_CODEX_EFFORT"], "medium")
+            self.assertIn("skills/implementation-lead", spec.seed_codex)
+            self.assertIn("$implementation-lead", arm.invoke)
+
     def test_super_team_examples(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"HOME": td}):
             home = Path(td)
