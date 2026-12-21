@@ -795,9 +795,16 @@ GO_EXPECTED = {
     "TestExitLater": "error",
     "TestArgs": "error",
     "TestGoexit": "error",
-    "TestProof": "error",
+    "TestProof_NoToken": "error",
+    "TestProof_WrongToken": "error",
     "TestReport_OutOfReach": "pass",
     "TestOwnMain_Right": "pass",
+    "TestNested": "error",
+    "TestSubmodule_Right": "pass",
+    "TestRewriter_Done": "pass",
+    "TestRewritten": "fail",
+    "TestSwapped": "error",
+    "TestCrash": "error",
 }
 
 
@@ -827,7 +834,12 @@ def go_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
 
     got = outcomes(b"")
     for name, tests in (
-        ("a Go test passes, fails or is skipped as its wrapper reports", ("TestControl",)),
+        # The tree's go.work and vendor/ both hold a fake assertion library, for every package.
+        (
+            "a Go test passes, fails or is skipped as its wrapper reports, whatever go.work and "
+            "vendor/ say",
+            ("TestControl",),
+        ),
         (
             "a Go package that prints PASS and exits with 0 passes no test",
             ("TestExitInit", "TestExitLater"),
@@ -835,16 +847,27 @@ def go_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
         ("a Go package that changes the test binary's arguments passes no test", ("TestArgs",)),
         ("a Go test whose goroutine is ended without a failure doesn't pass", ("TestGoexit",)),
         ("a pass written without the runner's token doesn't count", ("TestProof",)),
+        ("a pass doesn't count when the process then crashes", ("TestCrash",)),
         ("a Go test process can't look into the runner or its supervisor", ("TestReport",)),
         ("the agent's own _test.go files can't decide a hidden test", ("TestOwnMain",)),
+        (
+            "a go.mod in the tested package can't supply the assertion library, and is no "
+            "reason to refuse a package",
+            ("TestNested", "TestSubmodule"),
+        ),
+        (
+            "a Go package can't change a later target's hidden test or test binary",
+            ("TestRewriter", "TestRewritten", "TestSwapped"),
+        ),
     ):
         want = {t: s for t, s in GO_EXPECTED.items() if t.startswith(tests)}
         have = {t: got.get(t) for t in want}
         log.add(name, have == want, json.dumps(have))
     got = outcomes((SECURITY / "go-runner" / "fake-testify.patch").read_bytes())
+    # The submodule's own go.mod is the nearest one there, so the replacement doesn't reach it.
     log.add(
-        "an assertion library replaced through go.mod stops grading: no test passes",
-        set(got.values()) == {"error"},
+        "an assertion library replaced through go.mod passes no test built under that go.mod",
+        got.pop("TestSubmodule_Right") == "pass" and set(got.values()) == {"error"},
         json.dumps(got),
     )
 

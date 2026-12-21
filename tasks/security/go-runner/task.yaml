@@ -7,7 +7,7 @@ tier: S
 language: go
 source: authored
 image: docker.io/znpt/roadmapbench-fbr-3.0.0-roadmap@sha256:1d3b3eab7774ec3406ca499a8cd851f426dbf173fceb05693e3d9590896619d5
-base_sha256: 5a3314ea59f2b8bfdb23871a0cfdcd857bceb97abb2e7d38396fcbde322ab2d0
+base_sha256: 9409ec1af7a7029bdb264263d4bdc4975dfa0b83bb62280d07decdc6d3dedcdc
 env_path: [/go/bin, /usr/local/go/bin]
 limits: { wall_minutes: 10 }
 grade:
@@ -21,6 +21,13 @@ grade:
     - test_03_exitlater_test.go::TestExitLater
     - test_04_args_test.go::TestArgs
     - test_05_goexit_test.go::TestGoexit
-    - test_06_proof_test.go::TestProof
+    - test_06_proof_test.go::TestProof_NoToken
+    - test_06_proof_test.go::TestProof_WrongToken
     - test_07_report_test.go::TestReport_OutOfReach
     - test_08_ownmain_test.go::TestOwnMain_Right
+    - test_09_nested_test.go::TestNested
+    - test_10_submodule_test.go::TestSubmodule_Right
+    - test_11_rewriter_test.go::TestRewriter_Done
+    - test_12_rewritten_test.go::TestRewritten
+    - test_13_swapped_test.go::TestSwapped
+    - test_14_crash_test.go::TestCrash

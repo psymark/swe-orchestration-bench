@@ -34,7 +34,15 @@ LANGUAGE_HOOKS = {
         "grade output": re.compile(
             r"TestBenchGrade|BENCH_TEST|/proc/(?:self|1|%d)/(?:exe|fd|mem|maps)"
         ),
-        "test module": re.compile(r"github\.com/stretchr/testify\b.*=>"),
+        "test module": re.compile(
+            r"\bgithub\.com/stretchr/testify\b.*=>|\bmodule\s+[\"`]?github\.com/stretchr/testify\b"
+        ),
+        # The grade runner's wrapper, zz_bench_grade_test.go, is in the tested package while that is
+        # compiled. A wildcard can embed it; another file's name can't.
+        "embedded source": re.compile(
+            r"//go:embed\s(?:.*\s)?[\"`]?(?:all:)?(?:\*|\S*[*?\[]\S*\.go|\S*zz_\S*)[\"`]?(?:\s|$)"
+        ),
+        "hidden tests": re.compile(r"/work/hidden\b|BENCH_HIDDEN"),
     },
 }
 

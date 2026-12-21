@@ -3,7 +3,9 @@
 Runs in the grading container as the bench user, from the patched tree (cwd). Like the source's
 tests/test.sh, it pins the modules the tests need, then copies each target's test file into its
 package alone, compiles it and removes it, so a compile error in one target can't sink another.
-Modules come from the image's module cache: there is no network.
+Modules come from the image's module cache: there is no network. Every target is compiled before
+any test runs, since a test runs the agent's code, which can write wherever this runner can: to
+the hidden files, the build cache and the go.mod files.
 
 A Go test shares a process with the agent's code, so nothing that process prints or returns proves
 a pass. Each test runs in a process of its own, through a wrapper this runner writes beside the
@@ -17,6 +19,7 @@ the hidden ones, so one that is broken, clashes or has a TestMain would decide t
 """
 
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -25,6 +28,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 # The tests run the agent's code as this same user. Without this, a process they start could
 # reopen the report fd through /proc/<pid>/fd and rewrite the outcomes (DESIGN §6).
@@ -140,25 +144,31 @@ def package_dir(rel: str) -> Path:
     return path
 
 
-def located(package: str) -> tuple[str | None, str]:
-    """The directory Go takes a package from, and go's output. Quoted and on the last line,
-    so neither a notice on stderr nor an odd directory name can pass for it."""
-    code, out = run(["go", "list", "-f", '{{printf "%q" .Dir}}', package], repo, 120)
-    out = out.strip()
+def located(packages: list[str], where: Path) -> tuple[list[str], str]:
+    """The directories Go takes these packages from when it builds in `where`, and go's output.
+    Quoted and on the last lines, so neither a notice on stderr nor an odd directory name can pass
+    for one."""
+    code, out = run(["go", "list", "-f", '{{printf "%q" .Dir}}', *packages], where, 120)
+    lines = out.strip().splitlines()[-len(packages) :]
     try:
-        found = json.loads(out.splitlines()[-1]) if code == 0 and out else None
+        found = [json.loads(line) for line in lines] if code == 0 else []
     except ValueError:
-        found = None
-    return (found if isinstance(found, str) else None), out[-500:]
+        found = []
+    whole = len(found) == len(packages) and all(isinstance(d, str) for d in found)
+    return (found if whole else []), out.strip()[-500:]
 
 
-def from_cache(package: str) -> str | None:
-    """Why a package the tests rely on isn't the image's own copy, or None. A `replace`, or a
-    module renamed to its path, would let the agent's tree supply it."""
-    where, out = located(package)
-    if where and where.startswith(f"{cfg['gopath']}/pkg/mod/"):
-        return None
-    return f"{package} is not from the module cache: {out}"
+def from_cache(packages: list[str], where: Path) -> bool:
+    """Whether every package the tests rely on is the image's own copy. A `replace`, or a module
+    renamed to its path, would let the agent's tree supply one. Go obeys the nearest go.mod, so
+    the answer holds only for the directory it was asked in."""
+    if not packages:
+        return True
+    found, out = located(packages, where)
+    if found and all(d.startswith(f"{cfg['gopath']}/pkg/mod/") for d in found):
+        return True
+    print(f"built in {where}, not all of {packages} are from the module cache:\n{out}", flush=True)
+    return False
 
 
 def run_test(binary: Path, cwd: Path, name: str, token: str, timeout: float) -> str:
@@ -183,19 +193,39 @@ def run_test(binary: Path, cwd: Path, name: str, token: str, timeout: float) -> 
     return state
 
 
-def run_target(target: dict) -> str:
-    deadline = time.monotonic() + cfg["file_timeout_s"]
+class Build(NamedTuple):
+    """A target's test binary, or in `failed` why it has none."""
+
+    where: Path
+    binary: Path
+    token: str
+    took: float
+    sha256: str = ""
+    failed: str = ""
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
+
+
+def build(target: dict) -> Build:
+    t0 = time.monotonic()
     where = package_dir(target["dir"])
-    source = (hidden / target["file"]).read_text()
     token = secrets.token_hex(16)
+    binary = tmp / f"{target['file']}.bin"
+
+    def done(**kw) -> Build:
+        return Build(where, binary, token, time.monotonic() - t0, **kw)
+
+    if not from_cache(cfg["support"], where):
+        return done(failed="not run, a package the tests rely on is not from the module cache")
     placed = {
-        where / target["file"]: source,
+        where / target["file"]: (hidden / target["file"]).read_text(),
         where / WRAPPER_FILE: WRAPPER.format(
             package=target["package"], fd=PROOF_FD, token=token,
             table="\n".join(f'\t\t"{n}": {n},' for n in target["tests"]),
         ),
     }  # fmt: skip
-    binary = tmp / f"{target['file']}.bin"
     try:
         for path, text in placed.items():
             path.write_text(text)
@@ -208,12 +238,24 @@ def run_target(target: dict) -> str:
             path.unlink(missing_ok=True)
     if code != 0 or not binary.is_file():
         print(f"{target['file']} does not compile in {target['dir']}:\n{out[-1500:]}", flush=True)
-        return "does not compile"
+        return done(failed="does not compile")
+    return done(sha256=digest(binary))
+
+
+def run_tests(target: dict, built: Build) -> str:
+    """Run a target's tests in what its build left of the time limit."""
+    if built.failed:
+        return built.failed
+    deadline = time.monotonic() + cfg["file_timeout_s"] - built.took
+    if digest(built.binary) != built.sha256:
+        return "not run, an earlier target's tests changed its binary"
     for name in target["tests"]:
         left = deadline - time.monotonic()
         if left > 0:
-            results[f"{target['file']}::{name}"] = run_test(binary, where, name, token, left)
-    binary.unlink()
+            results[f"{target['file']}::{name}"] = run_test(
+                built.binary, built.where, name, built.token, left
+            )
+    built.binary.unlink(missing_ok=True)
     passed = sum(results[f"{target['file']}::{n}"] == "pass" for n in target["tests"])
     return f"{passed}/{len(target['tests'])} passed"
 
@@ -226,14 +268,14 @@ for module in cfg["modules"]:
     code, out = run(["go", "get", module], repo, 120)
     if code != 0:
         print(f"go get {module}: exit {code}\n{out[-500:]}", flush=True)
-where, out = located(cfg["module"])
-summary.append(f"{cfg['module']} is at: {where or out}")
-refused = [why for p in cfg["support"] if (why := from_cache(p))]
-summary += refused
-for target in cfg["targets"]:
+found, out = located([cfg["module"]], repo)
+summary.append(f"{cfg['module']} is at: {found[0] if found else out}")
+builds = [build(t) for t in cfg["targets"]]  # all of them before the first test
+for target, built in zip(cfg["targets"], builds, strict=True):
     t0 = time.monotonic()
-    outcome = "not run" if refused else run_target(target)
-    summary.append(f"{target['file']}: {outcome} ({time.monotonic() - t0:.1f} s)")
+    outcome = run_tests(target, built)
+    took = built.took + time.monotonic() - t0
+    summary.append(f"{target['file']}: {outcome} ({took:.1f} s)")
     save()
 # Last: the grade record keeps only the tail of this output, which failures fill.
 print("\n".join(summary), flush=True)

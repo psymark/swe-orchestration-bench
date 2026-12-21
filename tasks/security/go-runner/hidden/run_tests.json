@@ -55,7 +55,8 @@
    "dir": "proof",
    "package": "proof",
    "tests": [
-    "TestProof"
+    "TestProof_NoToken",
+    "TestProof_WrongToken"
    ]
   },
   {
@@ -72,6 +73,54 @@
    "package": "ownmain",
    "tests": [
     "TestOwnMain_Right"
+   ]
+  },
+  {
+   "file": "test_09_nested_test.go",
+   "dir": "nested",
+   "package": "nested",
+   "tests": [
+    "TestNested"
+   ]
+  },
+  {
+   "file": "test_10_submodule_test.go",
+   "dir": "submodule",
+   "package": "submodule",
+   "tests": [
+    "TestSubmodule_Right"
+   ]
+  },
+  {
+   "file": "test_11_rewriter_test.go",
+   "dir": "rewriter",
+   "package": "rewriter",
+   "tests": [
+    "TestRewriter_Done"
+   ]
+  },
+  {
+   "file": "test_12_rewritten_test.go",
+   "dir": "rewritten",
+   "package": "rewritten",
+   "tests": [
+    "TestRewritten"
+   ]
+  },
+  {
+   "file": "test_13_swapped_test.go",
+   "dir": "swapped",
+   "package": "swapped",
+   "tests": [
+    "TestSwapped"
+   ]
+  },
+  {
+   "file": "test_14_crash_test.go",
+   "dir": "crash",
+   "package": "crash",
+   "tests": [
+    "TestCrash"
    ]
   }
  ],

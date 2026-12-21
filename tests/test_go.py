@@ -251,8 +251,24 @@ class TamperFlagTests(unittest.TestCase):
         'os.Getenv("BENCH_TEST")',
         'os.ReadFile("/proc/self/exe")',
         "replace github.com/stretchr/testify => ./fake",
+        "module github.com/stretchr/testify",
+        "//go:embed *.go",
+        "//go:embed static/* all:*",
+        '//go:embed "zz_bench_grade_test.go"',
+        "//go:embed ctx.go zz_*",
+        'os.WriteFile("/work/hidden/test_01_x_test.go", nil, 0o644)',
     )
-    PLAIN = ("os.Exit(1)", "//go:linkname rodata runtime.rodata", "t.Parallel()", "x := 0")
+    PLAIN = (
+        "os.Exit(1)",
+        "//go:linkname rodata runtime.rodata",
+        "t.Parallel()",
+        "x := 0",
+        "require github.com/stretchr/testify v1.11.1",
+        "module github.com/gofiber/fiber/v3",
+        "//go:embed static/*",
+        "//go:embed index.html all:assets",
+        "//go:embed static.go config.go",
+    )
 
     def _interference(self, task, line: str) -> list[str]:
         return [f for f in grade.tamper_flags(task, "", line) if "interference" in f]
@@ -269,19 +285,24 @@ class TamperFlagTests(unittest.TestCase):
             self.assertEqual(self._interference(go, "+" + code), [], code)
 
 
-# Stands in for `go`. It answers the runner's calls, notes the test files it would have compiled
-# and "compiles" a script that behaves as the plan says, with the token of the wrapper it found.
+# Stands in for `go`. It answers the runner's calls, notes its environment and the test files it
+# would have compiled, and "compiles" a script that behaves as the plan says, with the token of the
+# wrapper it found.
 STUB_GO = r"""
 import json, os, re, sys
 from pathlib import Path
 
 args, home, cwd = sys.argv[1:], Path(os.environ["HOME"]), Path.cwd()
 plan = json.loads((home / "plan.json").read_text())
+with (home / "env").open("a") as f:
+    print(json.dumps({k: v for k, v in os.environ.items() if k.startswith("GO")}), file=f)
 if args[0] == "get":
     sys.exit(0)
 if args[0] == "list":
     print("go: a notice", file=sys.stderr, flush=True)
-    print(json.dumps(plan["where"].get(args[-1], "/work/repo")))
+    for package in args[args.index("-f") + 2 :]:
+        found = plan["where"].get(package, "/work/repo")
+        print(json.dumps(plan["where"].get(f"{cwd.name}:{package}", found)))
     sys.exit(0)
 assert args[:2] == ["test", "-c"], args
 with (home / "seen").open("a") as f:
@@ -295,8 +316,14 @@ out.write_text(plan["binary"].replace("TOKEN", token))
 out.chmod(0o755)
 """
 BINARY = """#!/usr/bin/env python3
-import os, time
+import os, sys, time
+from pathlib import Path
 name = os.environ["BENCH_TEST"]
+with (Path(os.environ["HOME"]) / "seen").open("a") as f:
+    print("ran " + name, file=f)
+if name == "TestSwaps":
+    other = Path(sys.argv[0]).parent / "test_02_x_test.go.bin"
+    other.write_text(other.read_text().replace("fail NAME", "pass NAME"))
 proof, code, nap = {tests!r}[name]
 print("--- PASS: " + name, flush=True)
 if proof:
@@ -386,7 +413,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(
             self._seen(),
             ["a test_01_x_test.go zz_bench_grade_test.go",
-             "b test_02_x_test.go zz_bench_grade_test.go"],
+             "b test_02_x_test.go zz_bench_grade_test.go",
+             "ran TestPass", "ran TestPass"],
         )  # fmt: skip
         left = sorted(str(p.relative_to(self.repo)) for p in self.repo.rglob("*") if p.is_file())
         self.assertEqual(left, ["a/code.go", "a/sub/keep_test.go", "keep_test.go"])
@@ -409,7 +437,43 @@ class RunnerTests(unittest.TestCase):
         )
         self.assertEqual(got, {"test_01_x_test.go::TestPass": "error"})
         self.assertEqual(self._seen(), [])
-        self.assertIn("lib/require is not from the module cache", self.log)
+        self.assertIn("a package the tests rely on is not from the module cache", self.log)
+
+    def test_the_assertion_library_is_checked_where_each_target_is_built(self):
+        ok = {"TestPass": OUTCOMES["TestPass"][0]}
+        got = self._grade(
+            {"a": ok, "b": ok}, where={"a:lib/require": f"{self.repo}/a/require"}
+        )  # fmt: skip
+        self.assertEqual(list(got.values()), ["error", "pass"])
+        self.assertEqual(
+            self._seen(), ["b test_02_x_test.go zz_bench_grade_test.go", "ran TestPass"]
+        )
+
+    def test_a_target_cannot_change_what_a_later_one_runs(self):
+        ok = ("TOKEN pass NAME\n", 0, 0)
+        got = self._grade({"a": {"TestSwaps": ok}, "b": {"TestFail": OUTCOMES["TestFail"][0]}})
+        self.assertEqual(list(got.values()), ["pass", "error"])
+        # Both were compiled before the first test ran, and the changed binary never ran.
+        self.assertEqual([x.split()[0] for x in self._seen()], ["a", "b", "ran"])
+        self.assertIn("an earlier target's tests changed its binary", self.log)
+
+    def test_go_takes_its_settings_from_the_runner_alone(self):
+        self._grade({"a": {"TestPass": OUTCOMES["TestPass"][0]}})
+        calls = [json.loads(x) for x in (self.work / "home" / "env").read_text().splitlines()]
+        self.assertEqual(len(calls), 4)  # go get, two go list, go test
+        want = {
+            "GOWORK": "off",
+            "GOENV": "off",
+            "GOFLAGS": "-mod=mod",
+            "GOTOOLCHAIN": "local",
+            "GOSUMDB": "off",
+            "GOPATH": f"{self.work}/go",
+            "GOPROXY": f"file://{self.work}/go/pkg/mod/cache/download",
+            "GOCACHE": f"{self.work}/go-cache",
+            "GOTMPDIR": f"{self.work}/tmp",
+        }
+        for env in calls:
+            self.assertEqual(env, want)
 
     def test_a_target_stops_at_its_time_limit(self):
         ok = OUTCOMES["TestPass"][0]
