@@ -43,9 +43,10 @@ These give every user something to compare against.
 | `super-team` | Claude + `implementation-super-team` (Claude subagents) | Exists. |
 | `super-team-lite` | Claude + a reduced super team skill: lanes, verification and integration, with lighter or no specialist review and checkpointing. | **To write.** Measured against `super-team`: is the extra ceremony worth it? Not in M5 (user's decision, 2026-12-14): what it drops isn't settled (§14 item 3). |
 | `super-team-codex` | Codex orchestrator (GPT-6.3 Astra, medium) + `implementation-super-team` + native Codex workers selected by the skill | Standalone calibration outside the M5 comparison. |
+| `implementation-lead-codex` | Codex lead (GPT-6.3 Astra, medium) implements with `implementation-lead` and delegates to native Codex workers as the skill directs | Standalone calibration outside the M5 comparison. |
 | `super-team-claude-codex` | Claude orchestrator + `implementation-super-team-codex` + `codex-delegate` (Codex workers) | Exists. Not in M5 (user's decision, 2026-12-14). |
 
-*M5 calibration, separate from §10.1.* The arm fixes only the lead model and effort. The skill decides when to delegate and chooses worker models and effort. Check each rollout’s `turn_context` and `token_usage_record` for actual effort and model. The record’s `model_mismatch` lists models other than the configured lead, which can include legitimate worker models.
+*M5 calibration, separate from §10.1.* Both Codex-led arms fix only the lead model and effort. The skill decides when to delegate and chooses worker models and effort. Check each rollout’s `turn_context` and `token_usage_record` for actual effort and model. The record’s `model_mismatch` lists models other than the configured lead, which can include legitimate worker models.
 
 A containerized `starter/hello` check on Codex 0.174.0 (2026-12-19) used an earlier prompt that required delegation and specified Sol medium workers. It verified the delegation mechanism with an Astra medium lead and two Sol medium child threads, builder and verifier. Both named the lead as parent. The trial resolved and passed the subscription audit.
 
@@ -836,7 +837,7 @@ Until there's an installer, the CLI is `python3 -m bench` from the repo root.
 
 Your own arms and private tasks live in `local/` (or any path you pass), so personal skill paths and private code never end up in the shared repo.
 
-The [Codex-led example](../examples/arms/super-team-codex.yaml) uses the Codex skill directory. The [Claude-led example](../examples/arms/super-team-claude-codex.yaml) keeps the original hybrid workflow under a distinct name so the arm id identifies both CLIs. Copy the desired file to `local/arms/` and point it at real skill directories. A local arm takes precedence over the example of the same name.
+The [super team](../examples/arms/super-team-codex.yaml) and [implementation lead](../examples/arms/implementation-lead-codex.yaml) examples use the Codex skill directory. The [Claude-led example](../examples/arms/super-team-claude-codex.yaml) keeps the original hybrid workflow under a distinct name so the arm id identifies both CLIs. Copy the desired file to `local/arms/` and point it at real skill directories. A local arm takes precedence over the example of the same name.
 
 **Probes** are the one workflow-specific extension point. The generic metrics (tokens, time, workers, parallelism, takeovers and overclaims) work for any arm. A probe adds metrics read from a workflow's own artifacts, such as the super team's `state.yaml`. Users with their own workflows can write a probe, or skip it.
 
