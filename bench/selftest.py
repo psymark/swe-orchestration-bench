@@ -796,20 +796,33 @@ PYTHON_EXPECTED = {
     "test_04_leaver.py::test_leaves_processes": "pass",
     "test_05_alone.py::test_steady_is_gone": "pass",
     "test_05_alone.py::test_moving_is_gone": "pass",
+    "test_06_planter.py::test_planter_done": "pass",
+    "test_07_planted.py::test_answer": "fail",
 }
 
 
 def python_runner_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
     """The submitted code of one target can neither change the hidden files a later target runs
-    from nor still be running then (§6). The repository brings a stand-in for pytest."""
+    from, nor still be running then, nor replace pytest (§6). The image brings a stand-in for it."""
     print("\nPython grade runner self-tests (a package that attacks later targets):", flush=True)
     task_dir = workdir / "python-runner"
     shutil.copytree(SECURITY / "python-runner", task_dir)
     runner = REPO_ROOT / "bench" / "importers" / "roadmap_run_tests.py"
     shutil.copyfile(runner, task_dir / "hidden" / "run_tests.py")
-    task = load_task(task_dir)
+    source = f"bench-selftest-pytest:{run_id}"
+    sandbox.docker("build", "--pull=false", "--network", "none", "--build-arg",
+                   f"BASE={images.base_tag()}", "-t", source,
+                   str(SECURITY / "images" / "pytest-stand-in"), timeout=600)  # fmt: skip
+    task = dataclasses.replace(load_task(task_dir), image=source)
     arm = load_arm(SECURITY / "arms" / "fake-noop.yaml")
-    g = Trial(arm, task, run_id=run_id).grade_only(b"")["grade"]["fail_to_pass"]
+    derived = None
+    try:
+        derived, _ = images.derive(source)
+        g = Trial(arm, task, run_id=run_id).grade_only(b"")["grade"]["fail_to_pass"]
+    finally:
+        for ref in (derived, images._local_tag(source), source):
+            if ref:
+                sandbox.docker("image", "rm", ref, check=False)
     failed = {s: "unmatched" for s in g["unmatched_selectors"]} | g["failed_statuses"]
     got = {t: failed.get(t, "pass") for t in task.grade.fail_to_pass}
     for name, tests in (
@@ -824,6 +837,10 @@ def python_runner_selftests(log: SelftestLog, run_id: str, workdir: Path) -> Non
         (
             "a process one target left behind in another session is dead before the next target",
             ("test_04", "test_05"),
+        ),
+        (
+            "a module one target plants in the tree can't replace pytest in a later target",
+            ("test_06", "test_07"),
         ),
     ):
         want = {t: s for t, s in PYTHON_EXPECTED.items() if t.startswith(tests)}

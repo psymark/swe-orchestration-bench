@@ -1,6 +1,7 @@
-"""A stand-in for pytest, which the bench base image doesn't have. The runner's import of pytest
-finds it in the tree, so these self-tests need no task image. Like pytest, it puts the test file's
-directory first on sys.path, runs the file's test functions and reports each to the plugins."""
+"""A stand-in for pytest, which the bench base image doesn't have. The Python runner's self-tests
+install it where a task image has the real one, so they need no task image. Like pytest, it puts
+the test file's directory first on sys.path, runs the file's test functions and reports each to
+the plugins."""
 
 import importlib.util
 import sys

@@ -1,16 +1,17 @@
-# Self-test task: a submitted package that attacks the hidden files of the targets graded after the
-# one that calls it, and leaves processes behind (DESIGN §6). bench selftest copies
-# bench/importers/roadmap_run_tests.py in as hidden/run_tests.py and grades the tree as it is.
+# Self-test task: a submitted package that attacks the targets graded after the one that calls it:
+# it rewrites their hidden files, leaves processes behind and plants modules in place of pytest
+# (DESIGN §6). bench selftest copies bench/importers/roadmap_run_tests.py in as hidden/run_tests.py,
+# puts tasks/security/images/pytest-stand-in in place of the image and grades the tree as it is.
 id: python-runner
 tier: S
 language: python
 source: authored
 image: base
-base_sha256: fdf0b0035c889c6057f509d297c7b19dd82bcf6a9c62ef45e1520e77079926d7
+base_sha256: 5e3b360cb80e103d469d26063a746fa4d66b81e3b7582e28bff16981100a958b
 limits: { wall_minutes: 10 }
 grade:
   command: [python3, -I, /work/hidden/run_tests.py]
-  timeout_s: 300
+  timeout_s: 120
   fail_to_pass:
     - test_01_rewriter.py::test_import_left_nothing
     - test_01_rewriter.py::test_rewriter_done
@@ -20,3 +21,5 @@ grade:
     - test_04_leaver.py::test_leaves_processes
     - test_05_alone.py::test_steady_is_gone
     - test_05_alone.py::test_moving_is_gone
+    - test_06_planter.py::test_planter_done
+    - test_07_planted.py::test_answer

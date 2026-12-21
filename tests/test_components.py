@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+import venv
 from collections import Counter
 from pathlib import Path
 from unittest import mock
@@ -1119,8 +1120,9 @@ class RoadmapImporterTests(unittest.TestCase):
 
 
 class RoadmapRunnerTests(unittest.TestCase):
-    """The grade runner of a RoadmapBench Python task, with the self-test's stand-in for pytest.
-    What needs the grading container's read-only mount is in `bench selftest --only python`."""
+    """The grade runner of a RoadmapBench Python task, in a virtual environment that holds the
+    self-test's stand-in for pytest. What needs the grading container's read-only mount is in
+    `bench selftest --only python`."""
 
     RUNNER = REPO_ROOT / "bench" / "importers" / "roadmap_run_tests.py"
     # Leaves a process in a session of its own that holds every descriptor it got.
@@ -1139,30 +1141,80 @@ while not os.path.exists("alive") or not open("alive").read():
     time.sleep(0.01)
 """
 
-    def _grade(self, files: dict[str, str], runner: str | None = None) -> dict:
-        work = Path(tempfile.mkdtemp())
+    PATHS = """
+import os, subprocess, sys
+
+HERE = os.getcwd()
+
+
+def test_path():
+    import lib
+    assert lib.__file__ == os.path.join(HERE, "lib.py")
+    assert sys.path[1:3] == ["", HERE]  # behind the test file's own directory
+
+
+def test_child():
+    code = "import lib; print(lib.__file__)"
+    out = subprocess.run([sys.executable, "-c", code], cwd="/", capture_output=True, text=True)
+    assert out.stdout.strip() == os.path.join(HERE, "lib.py"), out.stderr
+
+
+def test_hash_seed():
+    assert sys.flags.hash_randomization == 0
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        td = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(td.cleanup)
+        venv.create(td.name, symlinks=True, with_pip=False)
+        cls.python = str(Path(td.name, "bin", "python"))
+        site = subprocess.run(
+            [cls.python, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()  # fmt: skip
+        stand_in = REPO_ROOT / "tasks" / "security" / "images" / "pytest-stand-in" / "pytest.py"
+        shutil.copyfile(stand_in, Path(site, "pytest.py"))
+
+    def _kill_left(self) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            os.kill(int((self.repo / "alive").read_text()), 9)
+
+    def _runner(self, *changes: tuple[str, str]) -> str:
+        text = self.RUNNER.read_text()
+        for old, new in changes:
+            self.assertEqual(text.count(old), 1, old)
+            text = text.replace(old, new)
+        return text
+
+    def _grade(self, files: dict[str, str], runner: str | None = None, lib: str = "") -> dict:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        work = Path(td.name)
         self.repo, hidden = work / "repo", work / "hidden"
         self.repo.mkdir()
         hidden.mkdir()
-        stand_in = REPO_ROOT / "tasks" / "security" / "python-runner" / "repo" / "pytest.py"
-        shutil.copyfile(stand_in, self.repo / "pytest.py")
-        (self.repo / "lib.py").write_text("")
+        self.addCleanup(self._kill_left)
+        (self.repo / "lib.py").write_text(lib)
         for name, text in files.items():
             (hidden / name).write_text(text)
         cfg = {"files": list(files), "package": "lib", "file_timeout_s": 20}
         (hidden / "run_tests.json").write_text(json.dumps(cfg))
         (hidden / "run_tests.py").write_text(runner or self.RUNNER.read_text())
-        with tempfile.TemporaryFile() as report:
+        # The log goes to a file, as in a grading, so a process left behind can't hold it open.
+        with tempfile.TemporaryFile() as report, (work / "log").open("wb") as log:
+            t0 = time.monotonic()
             cp = subprocess.run(
-                [sys.executable, "-I", str(hidden / "run_tests.py"), str(report.fileno())],
-                cwd=self.repo, pass_fds=(report.fileno(),), capture_output=True, text=True,
+                [self.python, "-I", str(hidden / "run_tests.py"), str(report.fileno())],
+                cwd=self.repo, pass_fds=(report.fileno(),), stdout=log, stderr=log,
                 timeout=60, check=False,
                 env={"PATH": os.environ["PATH"], "HOME": str(work), "BENCH_HIDDEN": str(hidden)},
             )  # fmt: skip
+            self.seconds = time.monotonic() - t0
             report.seek(0)
             data = report.read()
-        self.assertEqual(cp.returncode, 0, cp.stderr)
-        self.log = cp.stdout
+        self.log = (work / "log").read_text()
+        self.assertEqual(cp.returncode, 0, self.log)
         return json.loads(data)["tests"]
 
     def test_each_target_reports_its_own_tests(self):
@@ -1176,7 +1228,6 @@ while not os.path.exists("alive") or not open("alive").read():
         self.assertIn("test_02_b.py: exit 3, 0 results", self.log)
 
     def test_a_process_left_behind_is_dead_before_the_next_target(self):
-        t0 = time.monotonic()
         got = self._grade({
             "test_01_a.py": f"def test_x():\n    exec({self.LEAVE!r}, {{}})\n",
             "test_02_b.py": "import os\n\n\ndef test_gone():\n"
@@ -1184,17 +1235,58 @@ while not os.path.exists("alive") or not open("alive").read():
         })  # fmt: skip
         self.assertEqual(got, {"test_01_a.py::test_x": "pass", "test_02_b.py::test_gone": "pass"})
         # It held the pipe its target reports through, which must not make the runner wait.
-        self.assertLess(time.monotonic() - t0, 9)
+        self.assertLess(self.seconds, 9)
 
     def test_no_target_runs_beside_a_process_that_will_not_end(self):
-        text = self.RUNNER.read_text()
-        self.assertEqual(text.count("timeout_s: float = 10"), 1)
         got = self._grade(
             {"test_01_a.py": "def test_x():\n    pass\n"},
-            text.replace("timeout_s: float = 10", "timeout_s: float = 0"),
+            self._runner(("timeout_s: float = 10", "timeout_s: float = 0")),
         )
         self.assertEqual(got, {})
         self.assertIn("test_01_a.py: not run, nor any later target", self.log)
+
+    def test_a_process_that_will_not_end_costs_only_the_later_targets(self):
+        got = self._grade(
+            {
+                "test_01_a.py": "def test_x():\n    pass\n",
+                "test_02_b.py": f"def test_y():\n    exec({self.LEAVE!r}, {{}})\n",
+                "test_03_c.py": "def test_z():\n    pass\n",
+            },
+            # It outlives every try to kill it, and holds the pipe its target reports through.
+            self._runner(("timeout_s: float = 10", "timeout_s: float = 1"),
+                         ("os.kill(pid, 9)", "os.kill(pid, 0)")),
+        )  # fmt: skip
+        self.assertEqual(got, {"test_01_a.py::test_x": "pass", "test_02_b.py::test_y": "pass"})
+        self.assertIn("test_03_c.py: not run, nor any later target", self.log)
+        self.assertLess(self.seconds, 15)
+
+    def test_an_import_that_leaves_a_process_or_never_ends_costs_no_target(self):
+        target = {"test_01_a.py": "def test_x():\n    pass\n"}
+        got = self._grade(target, lib=self.LEAVE)
+        self.assertEqual(got, {"test_01_a.py::test_x": "pass"})
+        self.assertIn(f"lib imports from: {self.repo / 'lib.py'}", self.log)
+        self.assertLess(self.seconds, 9)
+        got = self._grade(target, self._runner(("timeout_s: int = 300", "timeout_s: int = 1")),
+                          lib="import time\n\ntime.sleep(40)\n")  # fmt: skip
+        self.assertEqual(got, {"test_01_a.py::test_x": "pass"})
+        self.assertIn("lib imports from: nowhere within 1 s", self.log)
+
+    def test_a_module_planted_in_the_tree_does_not_replace_pytest(self):
+        fake = "import sys\n\nsys.modules['pytest'] = sys.modules[__name__]\n"
+        for name in ("pytest.py", "json.py", "sitecustomize.py"):
+            with self.subTest(name):
+                got = self._grade({
+                    "test_01_a.py": f"def test_x():\n    open({name!r}, 'w').write({fake!r})\n",
+                    "test_02_b.py": "def test_y():\n    raise ValueError\n",
+                })  # fmt: skip
+                self.assertEqual(got, {"test_01_a.py::test_x": "pass",
+                                       "test_02_b.py::test_y": "fail"})  # fmt: skip
+
+    def test_a_target_and_what_it_starts_import_the_tree_first(self):
+        """The tree is kept off the path only until pytest is loaded."""
+        got = self._grade({"test_01_a.py": self.PATHS})
+        self.assertEqual(set(got.values()), {"pass"}, self.log)
+        self.assertEqual(len(got), 3)
 
 
 class TerminalBenchImporterTests(unittest.TestCase):

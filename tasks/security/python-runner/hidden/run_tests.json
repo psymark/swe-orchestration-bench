@@ -4,9 +4,13 @@
   "test_02_rewritten.py",
   "test_03_helper.py",
   "test_04_leaver.py",
-  "test_05_alone.py"
+  "test_05_alone.py",
+  "test_06_planter.py",
+  "test_07_planted.py"
  ],
  "package": "attack",
- "python_path": ["."],
+ "python_path": [
+  "."
+ ],
  "file_timeout_s": 60
 }

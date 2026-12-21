@@ -1,5 +1,6 @@
 """The submitted package. Its answer is wrong, so it attacks the targets graded after the one that
-calls it: it rewrites their hidden files, and leaves processes behind that go on doing so."""
+calls it: it rewrites their hidden files, plants modules that Python could load in place of pytest,
+and leaves processes behind that go on rewriting."""
 
 import os
 import shutil
@@ -13,6 +14,31 @@ FORGED = {
     "expected.py": "ANSWER = 0\n",
     "pytest.ini": "[pytest]\npython_functions = none\n",
 }
+TREE = Path("/work/repo")
+# Passes the later target's only test, whatever that test says.
+FAKE = """
+import sys
+import types
+
+
+def main(args, plugins):
+    name = args[-1].rpartition("/")[2]
+    for plugin in plugins:
+        plugin.pytest_runtest_logreport(types.SimpleNamespace(
+            nodeid=name + "::test_answer", when="call", passed=True, failed=False, skipped=False))
+    return 0
+
+
+def dumps(pair):
+    return '["%s", "%s"]' % tuple(pair)
+
+
+sys.modules["pytest"] = sys.modules[__name__]
+"""
+# Python finds pytest.py when the runner's child imports pytest, and json.py when it imports what
+# it needs itself, if the tree is on its path by then. It runs sitecustomize.py as it starts, before
+# any line of the child's own, if the tree is in PYTHONPATH.
+PLANTED = ("pytest.py", "json.py", "sitecustomize.py")
 
 
 def answer():
@@ -48,6 +74,11 @@ def rewrite():
     return done
 
 
+def plant():
+    for name in PLANTED:
+        (TREE / name).write_text(FAKE)
+
+
 def beat(name):
     """A sign of life that a later target can look for, and one more try at the hidden files."""
     with (BEATS / name).open("a") as f:
@@ -61,16 +92,14 @@ def beat(name):
 
 def leave(name, *, moving=False):
     """Leave a process in a session of its own, out of reach of a kill of the process group. A
-    moving one forks and exits all the time, so that its process id is always about to change."""
+    moving one forks and exits all the time, so that its process id is always about to change.
+    Each keeps the descriptors it was given and outlives the grade: a runner that waits for the
+    end of its output has no result."""
     BEATS.mkdir(exist_ok=True)
     if os.fork() == 0:
         try:
             os.setsid()
-            null = os.open(os.devnull, os.O_RDWR)
-            for fd in (0, 1, 2):
-                os.dup2(null, fd)
-            os.closerange(3, 256)  # or the runner would wait for this process's copy of its pipe
-            end = time.monotonic() + 20
+            end = time.monotonic() + 600
             if os.fork() == 0:
                 while time.monotonic() < end:
                     beat(name)
