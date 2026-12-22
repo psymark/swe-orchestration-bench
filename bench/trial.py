@@ -882,7 +882,9 @@ class Trial:
         mounts = [
             self._m("volume", self.gvol, "/work"),
             self._m("bind", self.task.repo_dir, "/task/repo"),
-            self._m("bind", self.task.hidden_dir, "/task/hidden"),
+            # Read-only and never copied: the tests run the agent's code, which must not reach the
+            # files a later test runs from (DESIGN §6).
+            self._m("bind", self.task.hidden_dir, "/work/hidden"),
             self._m("bind", collected / "patch.diff", "/task/patch.diff"),
             self._m("bind", self.raw / "grade.json", "/task/grade.json"),
             self._m("bind", CONTAINER_DIR, "/bench"),

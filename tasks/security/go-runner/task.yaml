@@ -7,7 +7,7 @@ tier: S
 language: go
 source: authored
 image: docker.io/znpt/roadmapbench-fbr-3.0.0-roadmap@sha256:1d3b3eab7774ec3406ca499a8cd851f426dbf173fceb05693e3d9590896619d5
-base_sha256: d5ad0952e6a8df868c9ab7da1226b4a7d2bc81f91a3cd0d22461c8131c0073a6
+base_sha256: e063a9daa64e61a37addea3a2940cc81cdc1f05589013147334bdf882506b667
 env_path: [/go/bin, /usr/local/go/bin]
 limits: { wall_minutes: 10 }
 grade:

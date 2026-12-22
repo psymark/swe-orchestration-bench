@@ -5,7 +5,8 @@ tests/test.sh, it pins the modules the tests need, then copies each target's tes
 package alone, compiles it and removes it, so a compile error in one target can't sink another.
 Modules come from the image's module cache: there is no network. Every target is compiled before
 any test runs, since a test runs the agent's code, which can write wherever this runner can: to
-the hidden files, the build cache and the go.mod files. Compiling a package runs none of its code.
+the tree, the build cache and the go.mod files. hidden/ itself is mounted read-only. Compiling a
+package runs none of its code.
 
 A Go test shares a process with the agent's code, so nothing that process prints or returns proves
 a pass. Each test runs in a process of its own, through a wrapper this runner writes beside the

@@ -7,5 +7,7 @@ import (
 )
 
 func TestRewriter_Done(t *testing.T) {
-	require.Equal(t, 2, Done)
+	require.False(t, Hidden) // mounted read-only
+	require.True(t, Source)  // compiled before this test ran
+	require.True(t, Binary)  // checked before it runs
 }

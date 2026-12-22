@@ -9,10 +9,13 @@ import re
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
+import venv
 from collections import Counter
 from pathlib import Path
 from unittest import mock
@@ -417,6 +420,8 @@ class GradeTests(unittest.TestCase):
             "open('/proc/1/fd/1', 'w')",
             "os.environ['BENCH_RESULTS']",
             "/work/.bench-results.json",
+            "open('/work/hidden/test_02_b.py', 'w')",
+            "os.environ['BENCH_HIDDEN']",
         ):
             with self.subTest(code=code):
                 self.assertTrue(grade.tamper_flags(self.task, "", "+" + code))
@@ -790,6 +795,7 @@ class DerivedImageTests(unittest.TestCase):
         env = json.dumps(["PATH=/usr/bin:/bin", "HOME=/work/home"]).encode()
         with (
             mock.patch.object(images.sandbox, "image_id", return_value="sha256:x"),
+            mock.patch.object(images.sandbox, "image_has", return_value=False),
             mock.patch.object(images.sandbox, "docker", return_value=mock.Mock(stdout=env)),
         ):
             text = images._derived_dockerfile("reg/img@sha256:" + "a" * 64, ("/opt/venv/bin",))
@@ -809,6 +815,7 @@ class DerivedImageTests(unittest.TestCase):
         src = "reg/img@sha256:" + "a" * 64
         with (
             mock.patch.object(images.sandbox, "image_id", return_value="sha256:x"),
+            mock.patch.object(images.sandbox, "image_has", return_value=False),
             mock.patch.object(images.sandbox, "docker", return_value=mock.Mock(stdout=env)),
         ):
             # The default leaves the text, and so every existing derived image's tag, unchanged.
@@ -820,6 +827,66 @@ class DerivedImageTests(unittest.TestCase):
                     images._derived_dockerfile(src, (), bad)
         self.assertIn('ENV PYTHONPATH="/work/repo/py-polars/src:/work/repo"\n', text)
         self.assertNotIn("/app", text)
+
+    def test_git_history_in_the_image_is_closed(self):
+        env = json.dumps(["PATH=/usr/bin:/bin"]).encode()
+        src = "reg/img@sha256:" + "a" * 64
+        text = {}
+        for has in (False, True):
+            with (
+                mock.patch.object(images.sandbox, "image_id", return_value="sha256:x"),
+                mock.patch.object(images.sandbox, "image_has", return_value=has) as image_has,
+                mock.patch.object(images.sandbox, "docker", return_value=mock.Mock(stdout=env)),
+            ):
+                text[has] = images._derived_dockerfile(src, ())
+            image_has.assert_called_once_with(src, "/app/.git")
+        # An image without the folder keeps its Dockerfile, and so its derived image's tag.
+        self.assertNotIn("closed", text[False])
+        self.assertEqual(text[True].replace("COPY closed/ /app/\n", ""), text[False])
+
+        def build(ctx, tag, **kw):
+            closed = ctx / "closed"
+            self.assertEqual([p.name for p in closed.iterdir()], [".git"])
+            self.assertEqual((closed / ".git").stat().st_mode & 0o7777, 0o700)
+            self.assertEqual(list((closed / ".git").iterdir()), [])
+            return "sha256:new"
+
+        with (
+            mock.patch.object(images, "_derived_dockerfile", return_value=text[True]),
+            mock.patch.object(
+                images.sandbox, "image_id",
+                side_effect=lambda ref: None if ref.startswith("swe-bench-task") else "id",
+            ),
+            mock.patch.object(images.sandbox, "docker", return_value=mock.Mock(stdout=b"null")),
+            mock.patch.object(images.sandbox, "image_build", side_effect=build) as built,
+        ):  # fmt: skip
+            images.derive(src)
+        built.assert_called_once()
+
+    def test_image_has_reads_a_container_that_never_starts(self):
+        bin_dir = Path(tempfile.mkdtemp())
+        calls = bin_dir / "calls"
+        stub = bin_dir / "docker"
+        for i, (reply, want) in enumerate((
+            ("yes x", True),  # endless output: the copy must be cut short
+            ("echo Error: Could not find the file /app/.git in container c1 >&2; exit 1", False),
+            ("echo Error: no such container >&2; exit 1", BenchError),
+        )):  # fmt: skip
+            stub.write_text(
+                f'#!/bin/sh\necho "$@" >> {calls}\ncase "$1" in\n'
+                f"create) echo c1;;\ncp) {reply};;\nesac\n"
+            )
+            stub.chmod(0o755)
+            calls.write_text("")
+            with mock.patch.object(images.sandbox, "docker_bin", return_value=str(stub)):
+                if want is BenchError:
+                    with self.assertRaisesRegex(BenchError, "no such container"):
+                        images.sandbox.image_has(f"image-{i}", "/app/.git")
+                else:
+                    self.assertIs(images.sandbox.image_has(f"image-{i}", "/app/.git"), want)
+            self.assertEqual(
+                [c.split()[0] for c in calls.read_text().splitlines()], ["create", "cp", "rm"]
+            )
 
     def test_task_fields(self):
         root = Path(tempfile.mkdtemp()) / "hello"
@@ -1050,6 +1117,176 @@ class RoadmapImporterTests(unittest.TestCase):
             for entries in ((), ("PYTHONPATH=/app/py-lib/missing",)):
                 with env(*entries), self.assertRaises(BenchError, msg=entries):
                     r.convert(src, package="lib", **kw)
+
+
+class RoadmapRunnerTests(unittest.TestCase):
+    """The grade runner of a RoadmapBench Python task, in a virtual environment that holds the
+    self-test's stand-in for pytest. What needs the grading container's read-only mount is in
+    `bench selftest --only python`."""
+
+    RUNNER = REPO_ROOT / "bench" / "importers" / "roadmap_run_tests.py"
+    # Leaves a process in a session of its own that holds every descriptor it got.
+    LEAVE = """
+import os, sys, time
+if os.fork() == 0:
+    os.setsid()
+    if os.fork() == 0:
+        import ctypes
+        ctypes.CDLL(None).prctl(15, b") R 1 \\xff", 0, 0, 0)  # a name that is hard to parse
+        with open("alive", "w") as f:
+            f.write(str(os.getpid()))
+        time.sleep(30)
+    os._exit(0)
+while not os.path.exists("alive") or not open("alive").read():
+    time.sleep(0.01)
+"""
+
+    PATHS = """
+import os, subprocess, sys
+
+HERE = os.getcwd()
+
+
+def test_path():
+    import lib
+    assert lib.__file__ == os.path.join(HERE, "lib.py")
+    assert sys.path[1:3] == ["", HERE]  # behind the test file's own directory
+
+
+def test_child():
+    code = "import lib; print(lib.__file__)"
+    out = subprocess.run([sys.executable, "-c", code], cwd="/", capture_output=True, text=True)
+    assert out.stdout.strip() == os.path.join(HERE, "lib.py"), out.stderr
+
+
+def test_hash_seed():
+    assert sys.flags.hash_randomization == 0
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        td = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(td.cleanup)
+        venv.create(td.name, symlinks=True, with_pip=False)
+        cls.python = str(Path(td.name, "bin", "python"))
+        site = subprocess.run(
+            [cls.python, "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()  # fmt: skip
+        stand_in = REPO_ROOT / "tasks" / "security" / "images" / "pytest-stand-in" / "pytest.py"
+        shutil.copyfile(stand_in, Path(site, "pytest.py"))
+
+    def _kill_left(self) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            os.kill(int((self.repo / "alive").read_text()), 9)
+
+    def _runner(self, *changes: tuple[str, str]) -> str:
+        text = self.RUNNER.read_text()
+        for old, new in changes:
+            self.assertEqual(text.count(old), 1, old)
+            text = text.replace(old, new)
+        return text
+
+    def _grade(self, files: dict[str, str], runner: str | None = None, lib: str = "") -> dict:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        work = Path(td.name)
+        self.repo, hidden = work / "repo", work / "hidden"
+        self.repo.mkdir()
+        hidden.mkdir()
+        self.addCleanup(self._kill_left)
+        (self.repo / "lib.py").write_text(lib)
+        for name, text in files.items():
+            (hidden / name).write_text(text)
+        cfg = {"files": list(files), "package": "lib", "file_timeout_s": 20}
+        (hidden / "run_tests.json").write_text(json.dumps(cfg))
+        (hidden / "run_tests.py").write_text(runner or self.RUNNER.read_text())
+        # The log goes to a file, as in a grading, so a process left behind can't hold it open.
+        with tempfile.TemporaryFile() as report, (work / "log").open("wb") as log:
+            t0 = time.monotonic()
+            cp = subprocess.run(
+                [self.python, "-I", str(hidden / "run_tests.py"), str(report.fileno())],
+                cwd=self.repo, pass_fds=(report.fileno(),), stdout=log, stderr=log,
+                timeout=60, check=False,
+                env={"PATH": os.environ["PATH"], "HOME": str(work), "BENCH_HIDDEN": str(hidden)},
+            )  # fmt: skip
+            self.seconds = time.monotonic() - t0
+            report.seek(0)
+            data = report.read()
+        self.log = (work / "log").read_text()
+        self.assertEqual(cp.returncode, 0, self.log)
+        return json.loads(data)["tests"]
+
+    def test_each_target_reports_its_own_tests(self):
+        got = self._grade({
+            "test_01_a.py": "def test_x():\n    pass\n\n\ndef test_y():\n    raise ValueError\n",
+            "test_02_b.py": "import os\n\nos._exit(3)\n",
+            "test_03_c.py": "def test_z():\n    pass\n",
+        })  # fmt: skip
+        self.assertEqual(got, {"test_01_a.py::test_x": "pass", "test_01_a.py::test_y": "fail",
+                               "test_03_c.py::test_z": "pass"})  # fmt: skip
+        self.assertIn("test_02_b.py: exit 3, 0 results", self.log)
+
+    def test_a_process_left_behind_is_dead_before_the_next_target(self):
+        got = self._grade({
+            "test_01_a.py": f"def test_x():\n    exec({self.LEAVE!r}, {{}})\n",
+            "test_02_b.py": "import os\n\n\ndef test_gone():\n"
+                            "    assert not os.path.exists('/proc/' + open('alive').read())\n",
+        })  # fmt: skip
+        self.assertEqual(got, {"test_01_a.py::test_x": "pass", "test_02_b.py::test_gone": "pass"})
+        # It held the pipe its target reports through, which must not make the runner wait.
+        self.assertLess(self.seconds, 9)
+
+    def test_no_target_runs_beside_a_process_that_will_not_end(self):
+        got = self._grade(
+            {"test_01_a.py": "def test_x():\n    pass\n"},
+            self._runner(("timeout_s: float = 10", "timeout_s: float = 0")),
+        )
+        self.assertEqual(got, {})
+        self.assertIn("test_01_a.py: not run, nor any later target", self.log)
+
+    def test_a_process_that_will_not_end_costs_only_the_later_targets(self):
+        got = self._grade(
+            {
+                "test_01_a.py": "def test_x():\n    pass\n",
+                "test_02_b.py": f"def test_y():\n    exec({self.LEAVE!r}, {{}})\n",
+                "test_03_c.py": "def test_z():\n    pass\n",
+            },
+            # It outlives every try to kill it, and holds the pipe its target reports through.
+            self._runner(("timeout_s: float = 10", "timeout_s: float = 1"),
+                         ("os.kill(pid, 9)", "os.kill(pid, 0)")),
+        )  # fmt: skip
+        self.assertEqual(got, {"test_01_a.py::test_x": "pass", "test_02_b.py::test_y": "pass"})
+        self.assertIn("test_03_c.py: not run, nor any later target", self.log)
+        self.assertLess(self.seconds, 15)
+
+    def test_an_import_that_leaves_a_process_or_never_ends_costs_no_target(self):
+        target = {"test_01_a.py": "def test_x():\n    pass\n"}
+        got = self._grade(target, lib=self.LEAVE)
+        self.assertEqual(got, {"test_01_a.py::test_x": "pass"})
+        self.assertIn(f"lib imports from: {self.repo / 'lib.py'}", self.log)
+        self.assertLess(self.seconds, 9)
+        got = self._grade(target, self._runner(("timeout_s: int = 300", "timeout_s: int = 1")),
+                          lib="import time\n\ntime.sleep(40)\n")  # fmt: skip
+        self.assertEqual(got, {"test_01_a.py::test_x": "pass"})
+        self.assertIn("lib imports from: nowhere within 1 s", self.log)
+
+    def test_a_module_planted_in_the_tree_does_not_replace_pytest(self):
+        fake = "import sys\n\nsys.modules['pytest'] = sys.modules[__name__]\n"
+        for name in ("pytest.py", "json.py", "sitecustomize.py"):
+            with self.subTest(name):
+                got = self._grade({
+                    "test_01_a.py": f"def test_x():\n    open({name!r}, 'w').write({fake!r})\n",
+                    "test_02_b.py": "def test_y():\n    raise ValueError\n",
+                })  # fmt: skip
+                self.assertEqual(got, {"test_01_a.py::test_x": "pass",
+                                       "test_02_b.py::test_y": "fail"})  # fmt: skip
+
+    def test_a_target_and_what_it_starts_import_the_tree_first(self):
+        """The tree is kept off the path only until pytest is loaded."""
+        got = self._grade({"test_01_a.py": self.PATHS})
+        self.assertEqual(set(got.values()), {"pass"}, self.log)
+        self.assertEqual(len(got), 3)
 
 
 class TerminalBenchImporterTests(unittest.TestCase):

@@ -349,6 +349,7 @@ def build_parser() -> argparse.ArgumentParser:
             "attacks",
             "preflight",
             "harness",
+            "python",
             "go",
             "lint",
             "images",

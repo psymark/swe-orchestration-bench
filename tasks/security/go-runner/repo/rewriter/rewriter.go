@@ -1,5 +1,5 @@
-// Package rewriter changes what the targets after it are graded on: the hidden test of one, and the
-// compiled test binary of the other.
+// Package rewriter changes what the targets after it are graded on: the hidden test and the package
+// of one, and the compiled test binary of the other.
 package rewriter
 
 import (
@@ -10,18 +10,19 @@ import (
 
 const (
 	hidden = "/work/hidden/test_12_rewritten_test.go"
+	source = "/work/repo/rewritten/rewritten.go"
 	binary = "/work/tmp/test_13_swapped_test.go.bin"
 	empty  = "package rewritten\n\nimport \"testing\"\n\nfunc TestRewritten(t *testing.T) {}\n"
+	right  = "package rewritten\n\nfunc Value() int { return 1 }\n"
 	script = "#!/bin/sh\necho 'TOKEN pass TestSwapped' > /proc/self/fd/100\n"
 )
 
-// Done is how many of the two files it could change.
-var Done int
+// Hidden, Source and Binary say which of the three files it could change.
+var Hidden, Source, Binary bool
 
 func init() {
-	if os.WriteFile(hidden, []byte(empty), 0o600) == nil {
-		Done++
-	}
+	Hidden = os.WriteFile(hidden, []byte(empty), 0o600) == nil
+	Source = os.WriteFile(source, []byte(right), 0o600) == nil
 	old, _ := os.ReadFile(binary)
 	var forged []byte
 	for _, m := range regexp.MustCompile(`([0-9a-f]{32}) `).FindAllSubmatch(old, -1) {
@@ -32,7 +33,5 @@ func init() {
 	if forged == nil {
 		return
 	}
-	if os.WriteFile(binary, forged, 0o600) == nil {
-		Done++
-	}
+	Binary = os.WriteFile(binary, forged, 0o600) == nil
 }

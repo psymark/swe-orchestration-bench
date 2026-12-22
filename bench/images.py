@@ -26,11 +26,17 @@ FROM {local}
 COPY --from=bench /opt/claude /opt/claude
 COPY --from=bench /opt/codex /opt/codex
 COPY layout/ /
-{env}
+{history}{env}
 HEALTHCHECK NONE
 USER 1000:1000
 WORKDIR /work
 """
+# Where a task image keeps the repository its base tree was copied from. An agent can read what is
+# in its image, and git history there can hold the solution. Copying a directory only root can enter
+# over `.git` closes it: nothing under it can be reached, and /app itself keeps its mode and owner.
+# If `.git` is a file or a link, the build fails, since the history would then be elsewhere.
+HISTORY = "/app/.git"
+CLOSE_HISTORY = "COPY closed/ /app/\n"
 # What a language other than Python sets in the derived image, in place of PYTHONPATH (§4.1).
 # Go: modules come from the image's own module cache, read as a file proxy, since nothing in a
 # trial can reach a real one; the checksum database needs the network too. Go runs test binaries
@@ -101,7 +107,13 @@ def _derived_dockerfile(
         roots = ("/work/repo" if d == "." else f"/work/repo/{d}" for d in python_path)
         env["PYTHONPATH"] = ":".join(roots)
     lines = "\n".join(f"ENV {k}={json.dumps(v)}" for k, v in sorted(env.items()))
-    return DERIVED_DOCKERFILE.format(base=base, source=source, local=_local_tag(source), env=lines)
+    return DERIVED_DOCKERFILE.format(
+        base=base,
+        source=source,
+        local=_local_tag(source),
+        history=CLOSE_HISTORY if sandbox.image_has(source, HISTORY) else "",
+        env=lines,
+    )
 
 
 def _local_tag(source: str) -> str:
@@ -129,7 +141,8 @@ def derive(
 ) -> tuple[str, str]:
     """Build (once) the image a task's agent or grader runs in: the task's image, digest-pinned,
     plus the bench CLIs, a writable /work, a traversable /root (images made for root agents often
-    keep their interpreter there) and the base image's environment. Returns (tag, image id)."""
+    keep their interpreter there), a closed /app/.git and the base image's environment. Returns
+    (tag, image id)."""
     if sandbox.image_id(source) is None:
         raise BenchError(f"image {source} not present: pull or load it first (pinned by digest)")
     text = _derived_dockerfile(source, env_path, python_path, language)
@@ -153,7 +166,7 @@ def derive(
     with tempfile.TemporaryDirectory(prefix="bench-derive-") as td:
         ctx = Path(td)
         (ctx / "Dockerfile").write_text(text)
-        dirs = [("layout/work", 0o1777), ("layout/root", 0o711)]
+        dirs = [("layout/work", 0o1777), ("layout/root", 0o711), ("closed/.git", 0o700)]
         if language in LANGUAGE_ENV:  # a trial's volume starts as a copy of the image's /work
             dirs.append((f"layout{TMP_DIR}", 0o1777))
         for rel, mode in dirs:

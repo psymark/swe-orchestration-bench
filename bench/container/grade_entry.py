@@ -1,8 +1,8 @@
 """Grade a patch in a fresh container (DESIGN §6 step 4). No network, Docker's default seccomp.
 
-Mounts: /task/repo, /task/hidden, /task/patch.diff and /task/grade.json (all ro), /work (a fresh
-grading volume). Applies the patch to a clean base, resets protected paths, copies the hidden
-tests in and runs the grade command. Prints one JSON object on stdout.
+Mounts: /task/repo, /task/patch.diff, /task/grade.json and /work/hidden, the hidden tests (all ro),
+and /work (a fresh grading volume). Applies the patch to a clean base, resets protected paths and
+runs the grade command. Prints one JSON object on stdout.
 
 The grade command writes one JSON report to the inherited fd in its last argument.
 """
@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, "/bench")
-from _common import copy_tree, patched_tree
+from _common import patched_tree
 
 STATUSES = {"pass", "fail", "error", "skip"}
 PR_SET_DUMPABLE = 4
@@ -43,7 +43,6 @@ def main() -> None:
     cfg = json.loads(Path("/task/grade.json").read_text())
     repo = Path("/work/repo")
     out: dict = patched_tree(repo, cfg["protected_paths"])
-    copy_tree(Path("/task/hidden"), Path("/work/hidden"))
     home = Path("/work/grade-home")
     home.mkdir(exist_ok=True)
     env = {

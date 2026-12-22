@@ -460,6 +460,35 @@ def image_id(ref: str) -> str | None:
     return cp.stdout.decode().strip() if cp.returncode == 0 else None
 
 
+@functools.cache
+def image_has(image: str, path: str) -> bool:
+    """Whether an image holds anything at a path, read from a container that is never started.
+    `docker cp` is stopped after its first bytes, so a large directory costs nothing."""
+    cp = docker("create", "--pull", "never", "--network", "none", image, "true")
+    ctr = cp.stdout.decode().strip()
+    try:
+        with tempfile.TemporaryFile() as err:
+            proc = subprocess.Popen(
+                _argv(["docker", "cp", f"{ctr}:{path}", "-"]),
+                env=docker_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=err,
+            )
+            with proc:
+                ready, _, _ = select.select([proc.stdout], [], [], 60)
+                found = bool(ready and os.read(proc.stdout.fileno(), 512))
+                if found or not ready:
+                    proc.kill()
+            err.seek(0)
+            why = err.read(4096).decode(errors="replace")
+    finally:
+        docker("rm", "-v", ctr, check=False)
+    if not found and "Could not find the file" not in why:
+        raise BenchError(f"cannot tell whether {image} holds {path}: {why[-800:] or 'timed out'}")
+    return found
+
+
 def image_build(
     context: Path, tag: str, *, timeout: float = 1800, network: str | None = None
 ) -> str:
