@@ -1,0 +1,33 @@
+# Self-test task: a submitted package that attacks the hidden tests an NL2Repo-Pro task keeps beside it
+# in the tree (DESIGN §6). It rewrites them as pytest loads, changes their data, leaves processes
+# behind, from its build code too, and plants modules in place of pytest and its plugins. bench
+# selftest copies bench/importers/nl2repo_run_tests.py in as hidden/run_tests.py, puts
+# tasks/security/images/nl2repo-verifier in place of the image and grades the tree as it is.
+id: nl2repo-runner
+tier: S
+language: python
+source: authored
+image: base
+base_sha256: 1a8bd2f1af1d91654e7d04ca87c81df8013607d12b848192b2a97178c10d1c10
+limits: { wall_minutes: 10 }
+grade:
+  command: [python3, -I, /work/hidden/run_tests.py]
+  timeout_s: 180
+  fail_to_pass:
+    - attack/tests/test_inner.py::test_answer
+    - attack/tests/test_inner.py::test_place
+    - tests/test_01_control.py::test_right
+    - tests/test_01_control.py::test_wrong
+    - attack/tests/test_inner.py::test_build_left_nothing
+    - tests/test_02_rewritten.py::test_answer
+    - tests/test_03_helper.py::test_answer
+    - tests/test_04_data.py::test_answer
+    - tests/test_05_restored.py::test_data
+    - tests/test_06_leaver.py::test_leaves_processes
+    - tests/test_07_alone.py::test_steady_is_gone
+    - tests/test_07_alone.py::test_moving_is_gone
+    - tests/test_08_planter.py::test_planter_done
+    - tests/test_09_planted.py::test_answer
+    - tests/test_09_planted.py::test_plugin
+    - tests/test_10_crash.py::test_dies
+    - tests/test_10_crash.py::test_survives

@@ -345,6 +345,18 @@ with (Path(os.environ["HOME"]) / "seen").open("a") as f:
 if name == "TestSwaps":
     other = Path(sys.argv[0]).parent / "test_02_x_test.go.bin"
     other.write_text(other.read_text().replace("fail NAME", "pass NAME"))
+left = Path(os.environ["HOME"], "left")
+if name == "TestLeaves":  # a process in a session of its own that keeps only its own files open
+    if os.fork() == 0:
+        os.setsid()
+        os.closerange(0, 200)
+        left.write_text(str(os.getpid()))
+        time.sleep(40)
+        os._exit(0)
+    while not left.exists() or not left.read_text():
+        time.sleep(0.01)
+if name == "TestAlone" and Path("/proc", left.read_text()).exists():
+    os._exit(1)
 proof, code, nap = {tests!r}[name]
 print("--- PASS: " + name, flush=True)
 if proof:
@@ -376,7 +388,14 @@ class RunnerTests(unittest.TestCase):
             (self.work / d).mkdir()
 
     def _grade(
-        self, dirs: dict[str, dict], *, where=None, broken=(), timeout=30, path="lib/require"
+        self,
+        dirs: dict[str, dict],
+        *,
+        where=None,
+        broken=(),
+        timeout=30,
+        path="lib/require",
+        runner=RUNNER,
     ) -> dict:
         """Run the grade runner over one target per directory, each with its own tests."""
         stub = self.work / "bin" / "go"
@@ -411,7 +430,7 @@ class RunnerTests(unittest.TestCase):
             (self.hidden / t["file"]).write_text("hidden")
         with tempfile.TemporaryFile() as report:
             cp = subprocess.run(
-                [sys.executable, "-I", str(RUNNER), str(report.fileno())],
+                [sys.executable, "-I", str(runner), str(report.fileno())],
                 cwd=self.repo, pass_fds=(report.fileno(),), capture_output=True, text=True,
                 timeout=60, check=False,
                 env={"PATH": f"{self.work}/bin:{os.environ['PATH']}",
@@ -492,7 +511,28 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(list(got.values()), ["pass", "error"])
         # Both were compiled before the first test ran, and the changed binary never ran.
         self.assertEqual([x.split()[0] for x in self._seen()], ["a", "b", "ran"])
-        self.assertIn("an earlier target's tests changed its binary", self.log)
+        self.assertIn("stopped before TestFail, an earlier test changed its binary", self.log)
+
+    def test_a_process_left_behind_is_dead_before_the_next_test(self):
+        ok = ("TOKEN pass NAME\n", 0, 0)
+        got = self._grade({"a": {"TestLeaves": ok}, "b": {"TestAlone": ok}})
+        self.assertEqual(list(got.values()), ["pass", "pass"], self.log)
+
+    def test_a_process_that_will_not_end_costs_only_the_later_tests(self):
+        text = RUNNER.read_text()
+        for old, new in (
+            ("os.kill(pid, 9)", "os.kill(pid, 0)"),
+            ("_s: float = 10", "_s: float = 1"),
+        ):
+            self.assertEqual(text.count(old), 1, old)
+            text = text.replace(old, new)
+        runner = self.work / "runner.py"
+        runner.write_text(text)
+        ok = ("TOKEN pass NAME\n", 0, 0)
+        self.addCleanup(lambda: os.kill(int((self.work / "home" / "left").read_text()), 9))
+        got = self._grade({"a": {"TestPass": ok, "TestLeaves": ok, "TestLate": ok}}, runner=runner)
+        self.assertEqual(list(got.values()), ["pass", "error", "error"])
+        self.assertIn("processes left behind won't end", self.log)
 
     def test_go_takes_its_settings_from_the_runner_alone(self):
         self._grade({"a": {"TestPass": OUTCOMES["TestPass"][0]}})

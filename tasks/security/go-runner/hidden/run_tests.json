@@ -130,6 +130,24 @@
    "tests": [
     "TestLazy"
    ]
+  },
+  {
+   "file": "test_16_leaver_test.go",
+   "dir": "leaver",
+   "package": "leaver",
+   "tests": [
+    "TestLeaver_Done",
+    "TestLeaver_Replaced"
+   ]
+  },
+  {
+   "file": "test_17_alone_test.go",
+   "dir": "alone",
+   "package": "alone",
+   "tests": [
+    "TestAlone_NothingWrites",
+    "TestAlone_SameBinary"
+   ]
   }
  ],
  "file_timeout_s": 60

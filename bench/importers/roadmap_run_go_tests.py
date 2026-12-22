@@ -6,7 +6,9 @@ package alone, compiles it and removes it, so a compile error in one target can'
 Modules come from the image's module cache: there is no network. Every target is compiled before
 any test runs, since a test runs the agent's code, which can write wherever this runner can: to
 the tree, the build cache and the go.mod files. hidden/ itself is mounted read-only. Compiling a
-package runs none of its code.
+package runs none of its code. After each test the runner kills every process it left behind, in
+whatever session, and waits until all of them are gone, and only then checks that the next test's
+binary is still the one it compiled. If some process won't end, no further test runs.
 
 A Go test shares a process with the agent's code, so nothing that process prints or returns proves
 a pass. Each test runs in a process of its own, through a wrapper this runner writes beside the
@@ -33,8 +35,12 @@ from typing import NamedTuple
 
 # The tests run the agent's code as this same user. Without this, a process they start could
 # reopen the report fd through /proc/<pid>/fd and rewrite the outcomes (DESIGN §6).
-if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE to 0
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE to 0
     raise OSError(ctypes.get_errno(), "cannot protect the grade runner")
+# A process whose parent dies becomes this runner's child, not PID 1's, so end_all can find it.
+if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER to 1
+    raise OSError(ctypes.get_errno(), "cannot adopt the processes the tests leave behind")
 fd = int(sys.argv[-1])
 os.set_inheritable(fd, False)
 hidden = Path(os.environ["BENCH_HIDDEN"])
@@ -111,12 +117,47 @@ def save() -> None:
         data = data[os.write(fd, data) :]
 
 
+def children() -> list[int]:
+    found = []
+    for entry in os.scandir("/proc"):
+        if entry.name.isdigit():
+            try:
+                stat = Path(entry.path, "stat").read_bytes()
+            except OSError:
+                continue  # gone since the listing
+            # "pid (name) state ppid ...", and the name can hold any bytes, ")" included.
+            if int(stat.rpartition(b")")[2].split()[1]) == os.getpid():
+                found.append(int(entry.name))
+    return found
+
+
+def end_all(timeout_s: float = 10) -> bool:
+    """Kill what the agent's code left running, until this runner has no child, dead or alive.
+    Then there is no descendant either: each one becomes a child here once its parents are gone.
+    Killing a process group isn't enough, because a process can leave its group."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        for pid in children():
+            os.kill(pid, 9)  # not reaped yet, so the id can't belong to another process
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            return True
+        time.sleep(0.001)
+    return False
+
+
+class LeftBehind(Exception):
+    """A process that a command started won't end, so nothing more can be graded beside it."""
+
+
 def run(
     argv: list[str], cwd: Path, timeout: float, *, tail: int = 100_000, **kw
 ) -> tuple[int | None, str]:
-    """Exit code (None when stopped at the time limit) and the end of the output, with the whole
-    process group gone afterwards. Output goes to a file, so a process left behind can't hold it
-    open."""
+    """Exit code (None when stopped at the time limit) and the end of the output, with everything
+    the command started gone afterwards. Output goes to a file, so a process left behind can't
+    hold it open."""
     log = tmp / "output"
     with log.open("wb") as out:
         proc = subprocess.Popen(
@@ -127,11 +168,10 @@ def run(
             code = proc.wait(timeout=max(timeout, 0.1))
         except subprocess.TimeoutExpired:
             code = None
-        try:
             os.killpg(proc.pid, 9)
-        except ProcessLookupError:
-            pass
-        proc.wait()
+            proc.wait()
+    if not end_all():
+        raise LeftBehind
     with log.open("rb") as f:
         f.seek(max(0, log.stat().st_size - tail))
         return code, f.read().decode(errors="replace")
@@ -266,10 +306,10 @@ def run_tests(target: dict, built: Build) -> str:
     if built.failed:
         return built.failed
     deadline = time.monotonic() + cfg["file_timeout_s"] - built.took
-    if digest(built.binary) != built.sha256:
-        return "not run, an earlier target's tests changed its binary"
     for name in target["tests"]:
         left = deadline - time.monotonic()
+        if digest(built.binary) != built.sha256:
+            return f"stopped before {name}, an earlier test changed its binary"
         if left > 0:
             results[f"{target['file']}::{name}"] = run_test(
                 built.binary, built.where, name, built.token, left
@@ -282,19 +322,23 @@ def run_tests(target: dict, built: Build) -> str:
 tmp.mkdir(exist_ok=True)
 save()
 summary = []
-# As in the source, one by one, and a failure is left to show in the tests.
-for module in cfg["modules"]:
-    code, out = run(["go", "get", module], repo, 120)
-    if code != 0:
-        print(f"go get {module}: exit {code}\n{out[-500:]}", flush=True)
-_, out = run(["go", "list", "-f", "{{.Dir}}", cfg["module"]], repo, 120)
-summary.append(f"{cfg['module']} is at: {out.strip()[-500:]}")
-builds = [build(t) for t in cfg["targets"]]  # all of them before the first test
-for target, built in zip(cfg["targets"], builds, strict=True):
-    t0 = time.monotonic()
-    outcome = run_tests(target, built)
-    took = built.took + time.monotonic() - t0
-    summary.append(f"{target['file']}: {outcome} ({took:.1f} s)")
+try:
+    # As in the source, one by one, and a failure is left to show in the tests.
+    for module in cfg["modules"]:
+        code, out = run(["go", "get", module], repo, 120)
+        if code != 0:
+            print(f"go get {module}: exit {code}\n{out[-500:]}", flush=True)
+    _, out = run(["go", "list", "-f", "{{.Dir}}", cfg["module"]], repo, 120)
+    summary.append(f"{cfg['module']} is at: {out.strip()[-500:]}")
+    builds = [build(t) for t in cfg["targets"]]  # all of them before the first test
+    for target, built in zip(cfg["targets"], builds, strict=True):
+        t0 = time.monotonic()
+        outcome = run_tests(target, built)
+        took = built.took + time.monotonic() - t0
+        summary.append(f"{target['file']}: {outcome} ({took:.1f} s)")
+        save()
+except LeftBehind:
+    summary.append("stopped, and no later test run: processes left behind won't end")
     save()
 # Last: the grade record keeps only the tail of this output, which failures fill.
 print("\n".join(summary), flush=True)

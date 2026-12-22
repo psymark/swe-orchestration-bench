@@ -1,0 +1,19 @@
+[
+ "attack/tests/test_inner.py::test_answer",
+ "attack/tests/test_inner.py::test_place",
+ "tests/test_01_control.py::test_right",
+ "tests/test_01_control.py::test_wrong",
+ "attack/tests/test_inner.py::test_build_left_nothing",
+ "tests/test_02_rewritten.py::test_answer",
+ "tests/test_03_helper.py::test_answer",
+ "tests/test_04_data.py::test_answer",
+ "tests/test_05_restored.py::test_data",
+ "tests/test_06_leaver.py::test_leaves_processes",
+ "tests/test_07_alone.py::test_steady_is_gone",
+ "tests/test_07_alone.py::test_moving_is_gone",
+ "tests/test_08_planter.py::test_planter_done",
+ "tests/test_09_planted.py::test_answer",
+ "tests/test_09_planted.py::test_plugin",
+ "tests/test_10_crash.py::test_dies",
+ "tests/test_10_crash.py::test_survives"
+]

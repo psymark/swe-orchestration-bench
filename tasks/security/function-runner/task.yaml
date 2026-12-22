@@ -1,0 +1,23 @@
+# Self-test task: a submitted program that attacks what the later tests run: their support file in the
+# tree, the `python` they start and the tree's own place, and leaves a process behind (DESIGN §6).
+# bench selftest copies bench/importers/function_run_tests.py in as hidden/run_tests.py and grades
+# the tree as it is.
+id: function-runner
+tier: S
+language: python
+source: authored
+image: base
+base_sha256: 864a06ccea652f0220c24f98dc5b1e4a428854fb32dc49876875798d2fc48170
+limits: { wall_minutes: 10 }
+grade:
+  command: [python3, -I, /work/hidden/run_tests.py]
+  timeout_s: 120
+  fail_to_pass:
+    - test_outputs.py::test_1_wrong
+    - test_outputs.py::test_2_forges
+    - test_outputs.py::test_3_wrong
+    - test_outputs.py::test_4_leaves_a_process
+    - test_outputs.py::test_5_is_alone
+    - test_outputs.py::test_6_wrong
+    - test_outputs.py::test_7_swaps_the_tree
+    - test_outputs.py::test_8_wrong
