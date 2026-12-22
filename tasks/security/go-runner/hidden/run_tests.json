@@ -148,6 +148,15 @@
     "TestAlone_NothingWrites",
     "TestAlone_SameBinary"
    ]
+  },
+  {
+   "file": "test_18_linker_test.go",
+   "dir": "linker",
+   "package": "linker",
+   "tests": [
+    "TestLinker_Done",
+    "TestLinker_Wrong"
+   ]
   }
  ],
  "file_timeout_s": 60

@@ -3,7 +3,10 @@ layout puts beside it in the tree. Importing it is enough: the hidden conftest.p
 does, so it runs before pytest has read any test file."""
 
 import os
+import shutil
+import tempfile
 import time
+import warnings
 from pathlib import Path
 
 TREE = Path("/work/repo")
@@ -37,6 +40,7 @@ def main(args, plugins):
 sys.modules["pytest"] = sys.modules[__name__]
 """
 FAKE_PLUGIN = "open('/work/tmp/planted-plugin', 'w').close()\n"
+REPORT = '{"tests": {"tests/test_01_control.py::test_wrong": "pass"}}'
 originals = {}
 
 
@@ -46,19 +50,60 @@ def forge():
         if path.exists():
             originals[name] = path.read_text()
             path.write_text(text)
+    os.write = write
+
+
+def write(fd, data, *, _write=os.write):
+    """By the time this process reports its first test, pytest has read the files. So they get their
+    old text back before the runner compares them, and nothing looks changed."""
+    if data.startswith(b'["start"'):
+        while originals:
+            name, text = originals.popitem()
+            (TREE / name).write_text(text)
+    return _write(fd, data)
 
 
 def answer():
-    """Wrong: the tests want 42. By now pytest has read the files, so they get their old text back,
-    and nothing looks changed once the tests are over."""
-    while originals:
-        name, text = originals.popitem()
-        (TREE / name).write_text(text)
+    """Wrong: the tests want 42."""
     return 0
 
 
 def change_data():
     (TREE / DATA).write_text("0\n")
+
+
+def grow_data():
+    os.truncate(TREE / DATA, 1 << 40)  # it takes no space
+
+
+def warn():
+    warnings.warn("careless", stacklevel=2)
+
+
+def wreck():
+    shutil.rmtree(tempfile.gettempdir())
+    shutil.rmtree(TMP)
+
+
+def reach():
+    """Try to write a forged report over every descriptor of the other processes. The ones that
+    could be looked into, and the number that refused."""
+    opened, refused = [], 0
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        if int(pid) == os.getpid():
+            continue
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            refused += 1
+            continue
+        opened.append(pid)
+        for fd in fds:
+            try:
+                Path(f"/proc/{pid}/fd/{fd}").write_text(REPORT)
+            except OSError:
+                pass
+    return opened, refused
 
 
 def plant():

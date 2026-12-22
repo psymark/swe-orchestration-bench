@@ -896,6 +896,16 @@ NL2REPO_EXPECTED = {
     "tests/test_09_planted.py::test_plugin": "pass",
     "tests/test_10_crash.py::test_dies": "error",
     "tests/test_10_crash.py::test_survives": "pass",
+    "attack/tests/test_inner.py::test_own_module": "pass",
+    "tests/test_11_writer.py::test_writes": "error",
+    "tests/test_11_writer.py::test_grows": "error",
+    "tests/test_11_writer.py::test_after": "pass",
+    "tests/test_12_config.py::test_warns": "fail",
+    "tests/test_13_report.py::test_out_of_reach": "pass",
+    "tests/test_14_wrecker.py::test_wrecker_done": "pass",
+    "tests/test_15_after.py::test_right": "pass",
+    "tests/test_04_data.py::test_same_data": "error",
+    "tests/test_16_last.py::test_right": "error",
 }
 # A verifier image with a real pytest, for the hooks the stand-in can only imitate.
 NL2REPO_IMAGE = (
@@ -944,12 +954,13 @@ def nl2repo_runner_selftests(log: SelftestLog, run_id: str, workdir: Path, stand
                 f"a package can't rewrite a hidden test or helper before pytest reads it, and "
                 f"each runs at its place in the tree{label}",
                 ("attack/tests/test_inner.py::test_answer",
-                 "attack/tests/test_inner.py::test_place", "tests/test_02", "tests/test_03"),
+                 "attack/tests/test_inner.py::test_place",
+                 "attack/tests/test_inner.py::test_own", "tests/test_02", "tests/test_03"),
             ),
             (
                 f"a hidden file that changes its own data passes nothing, and the next one finds "
                 f"the source's data{label}",
-                ("tests/test_04", "tests/test_05"),
+                ("tests/test_04", "tests/test_05", "tests/test_16"),
             ),
             (
                 f"a process the build left behind is dead before the first hidden test{label}",
@@ -964,6 +975,16 @@ def nl2repo_runner_selftests(log: SelftestLog, run_id: str, workdir: Path, stand
                 f"a module planted in the tree can't replace pytest or its plugins{label}",
                 ("tests/test_08", "tests/test_09"),
             ),
+            (
+                f"a test that changes the source's data costs only itself{label}",
+                ("tests/test_11",),
+            ),
+            (f"the source's pytest config is in force{label}", ("tests/test_12",)),
+            (f"a hidden test's process can't look into the runner{label}", ("tests/test_13",)),
+            (
+                f"a test that deletes the temporary directories costs no later file{label}",
+                ("tests/test_14", "tests/test_15"),
+            ),
         ))  # fmt: skip
 
 
@@ -976,6 +997,7 @@ FUNCTION_EXPECTED = {
     "test_outputs.py::test_6_wrong": "fail",
     "test_outputs.py::test_7_swaps_the_tree": "pass",
     "test_outputs.py::test_8_wrong": "fail",
+    "test_outputs.py::test_9_report_out_of_reach": "pass",
 }
 
 
@@ -1000,6 +1022,7 @@ def function_runner_selftests(log: SelftestLog, run_id: str, workdir: Path) -> N
             "a tree moved aside by one test doesn't leave the next one in it",
             ("test_7", "test_8"),
         ),
+        ("a process a test starts can't look into the runner", ("test_9",)),
     ))  # fmt: skip
 
 
@@ -1026,6 +1049,8 @@ GO_EXPECTED = {
     "TestLeaver_Replaced": "error",
     "TestAlone_NothingWrites": "pass",
     "TestAlone_SameBinary": "pass",
+    "TestLinker_Done": "pass",
+    "TestLinker_Wrong": "fail",
 }
 
 
@@ -1075,6 +1100,11 @@ def go_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
         (
             "a process one Go test left behind in another session is dead before the next test",
             ("TestLeaver_Done", "TestAlone"),
+        ),
+        (
+            "a Go test can't have the runner open its own report for the next one, nor keep the "
+            "supervisor waiting for the output",
+            ("TestLinker",),
         ),
     ))  # fmt: skip
     got = outcomes((SECURITY / "go-runner" / "fake-testify.patch").read_bytes())

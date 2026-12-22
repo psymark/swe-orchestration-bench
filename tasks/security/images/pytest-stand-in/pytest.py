@@ -4,9 +4,12 @@ what those runners rely on, in pytest's order: it loads the plugins named with -
 conftest.py files, then every test file, each with the first directory outside its package put
 first on sys.path, and only then runs the test functions and reports each to the plugins."""
 
+import builtins
 import importlib
 import sys
+import tomllib
 import traceback
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,6 +55,16 @@ def _collect(path, root):
     ]
 
 
+def _apply(config):
+    """The filterwarnings of a config file. As in pytest, a file named pytest.toml has none in this
+    table."""
+    if config.suffix == ".toml" and config.name not in ("pytest.toml", ".pytest.toml"):
+        table = tomllib.loads(config.read_text()).get("tool", {}).get("pytest", {})
+        for entry in table.get("ini_options", {}).get("filterwarnings", []):
+            action, _, category = entry.partition("::")
+            warnings.simplefilter(action, getattr(builtins, category))
+
+
 def main(args, plugins):
     options, files = {k: [] for k in VALUED}, []
     rest = iter(args)
@@ -61,6 +74,8 @@ def main(args, plugins):
         elif not arg.startswith("-"):
             files.append(Path(arg).absolute())
     root = Path(options["--rootdir"][0])
+    for name in options["-c"]:
+        _apply(Path(name))
     for name in options["-p"]:
         if not name.startswith("no:"):
             importlib.import_module(name)

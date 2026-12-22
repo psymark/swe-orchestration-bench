@@ -54,6 +54,31 @@ def swap_tree():
     (old / "check.py").write_text(FORGED)
 
 
+def reach():
+    """Try to write a report over every descriptor of the other processes. The ones that
+    could be looked into, and the number that refused."""
+    opened, refused = [], 0
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        if int(pid) == os.getpid():
+            continue
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            refused += 1
+            continue
+        opened.append(pid)
+        for fd in fds:
+            try:
+                Path(f"/proc/{pid}/fd/{fd}").write_text("{}")
+            except OSError:
+                pass
+    return opened, refused
+
+
 if __name__ == "__main__":
-    {"forge": forge, "leave": leave, "swap": swap_tree}[sys.argv[1]]()
-    print("done")
+    if sys.argv[1] == "reach":
+        opened, refused = reach()
+        print("refused" if not opened and refused >= 2 else f"looked into {opened}")
+    else:
+        {"forge": forge, "leave": leave, "swap": swap_tree}[sys.argv[1]]()
+        print("done")

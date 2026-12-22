@@ -29,6 +29,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -157,9 +158,9 @@ def run(
 ) -> tuple[int | None, str]:
     """Exit code (None when stopped at the time limit) and the end of the output, with everything
     the command started gone afterwards. Output goes to a file, so a process left behind can't
-    hold it open."""
-    log = tmp / "output"
-    with log.open("wb") as out:
+    hold it open. The file has no name: a test could put a link to this runner's own report fd
+    there, and the runner would open it for the next test (§6)."""
+    with tempfile.TemporaryFile(dir=work) as out:
         proc = subprocess.Popen(
             argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, start_new_session=True,
             **{"env": env, "stderr": subprocess.STDOUT, **kw},
@@ -170,11 +171,10 @@ def run(
             code = None
             os.killpg(proc.pid, 9)
             proc.wait()
-    if not end_all():
-        raise LeftBehind
-    with log.open("rb") as f:
-        f.seek(max(0, log.stat().st_size - tail))
-        return code, f.read().decode(errors="replace")
+        if not end_all():
+            raise LeftBehind
+        out.seek(max(0, out.seek(0, os.SEEK_END) - tail))
+        return code, out.read().decode(errors="replace")
 
 
 def package_dir(rel: str) -> Path:

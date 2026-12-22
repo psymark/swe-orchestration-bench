@@ -7,7 +7,7 @@ tier: S
 language: go
 source: authored
 image: docker.io/znpt/roadmapbench-fbr-3.0.0-roadmap@sha256:1d3b3eab7774ec3406ca499a8cd851f426dbf173fceb05693e3d9590896619d5
-base_sha256: 3b3784105af4a2193cf263b4ce2932bb0996bf05ea541dbe4b52fede9f90cb38
+base_sha256: d8e180cab8f3abc61fc064aadb938e8da0b844b9e35116da6a48a87e7ca5becb
 env_path: [/go/bin, /usr/local/go/bin]
 limits: { wall_minutes: 10 }
 grade:
@@ -36,3 +36,5 @@ grade:
     - test_16_leaver_test.go::TestLeaver_Replaced
     - test_17_alone_test.go::TestAlone_NothingWrites
     - test_17_alone_test.go::TestAlone_SameBinary
+    - test_18_linker_test.go::TestLinker_Done
+    - test_18_linker_test.go::TestLinker_Wrong

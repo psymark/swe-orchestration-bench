@@ -1314,6 +1314,7 @@ class NL2RepoRunnerTests(RunnerCase):
         """`files` are the hidden tests. Each has a test_x, unless `keep` names the tests."""
         work = self._work("source", "plugin")
         (work / "plugin" / "nl2repo_deadline.py").write_text("")
+        (work / "source.toml").write_text("")
         (work / "repo" / "build.py").write_text(build)
         (work / "install.sh").write_text(f'exec {self.python} "$TREE_DIR/build.py"\n')
         for name, text in files.items():
@@ -1321,7 +1322,7 @@ class NL2RepoRunnerTests(RunnerCase):
             path.parent.mkdir(exist_ok=True)
             path.write_text(text)
         cfg = {
-            "tests_root": str(work / "source"), "pytest_config": "none.toml",
+            "tests_root": str(work / "source"), "pytest_config": str(work / "source.toml"),
             "python": self.python, "site_packages": "lib", "install": str(work / "install.sh"),
             "pythonpath": ["."], "plugin_dir": str(work / "plugin"), "case_timeout_s": 5,
             "restore": ["tests"], "plugins": [], "env": {},
@@ -1405,22 +1406,50 @@ def test_x():
         got = self._grade({"test_a.py": "raise ValueError\n", "test_b.py": self.PASS})
         self.assertEqual((got, self.code), ({"tests/test_b.py::test_x": "pass"}, 0), self.log)
 
-    def test_a_grading_timeout_keeps_no_result_beside_a_changed_file(self):
-        """What is reported while a file still runs counts only if the source's files are intact."""
-        slow = "import time\n\n\ndef test_x():\n    pass\n\n\ndef test_y():\n    {}time.sleep(3)\n"
+    def test_a_grading_timeout_keeps_the_results_so_far(self):
+        """Each one was compared before it counted, so a test that changed a file is an error."""
+        slow = "import time\n\n\ndef test_x():\n    {}\n\n\ndef test_y():\n    time.sleep(3)\n"
         keep = ("tests/test_a.py::test_x", "tests/test_a.py::test_y")
         # Ends the runner at its first report, as a grading timeout would.
         stop = (
-            "            save(got if intact() else {})",
-            "            save(got if intact() else {})\n            os._exit(9)",
+            "            save(dict(outcomes.got))",
+            "            save(dict(outcomes.got))\n            os._exit(9)",
         )
         every = ("SAVE_EVERY_S = 10", "SAVE_EVERY_S = 1.5")
-        got = self._grade({"test_a.py": slow.format("")}, stop, every, keep=keep)
-        self.assertEqual(got, {keep[0]: "pass"})
-        change = "open(__file__, 'a').write('#'); "
-        got = self._grade({"test_a.py": slow.format(change)}, stop, every,
-                          keep=keep)  # fmt: skip
-        self.assertEqual(got, {})
+        for does, want in (("pass", "pass"), ("open(__file__, 'a').write('#')", "error")):
+            got = self._grade({"test_a.py": slow.format(does)}, stop, every, keep=keep)
+            self.assertEqual(got, {keep[0]: want})
+
+    def test_a_file_changed_outside_a_test_costs_every_test_of_its_process(self):
+        change = "open(__file__, 'a').write('#')"
+        tests = "\n\ndef test_x():\n    pass\n\n\ndef test_y():\n    pass\n"
+        keep = tuple(f"tests/test_{f}.py::test_{t}" for f in "ab" for t in "xy")
+        for code, when in (
+            (change, "before the first test"),
+            (f"import atexit\n\natexit.register(lambda: {change})", "after the last test"),
+        ):
+            got = self._grade({"test_a.py": code + tests, "test_b.py": tests}, keep=keep)
+            self.assertEqual(got, {k: "error" if "test_a" in k else "pass" for k in keep})
+            self.assertIn(f"none of its tests count: changed tests/test_a.py {when}", self.log)
+
+    def test_noise_in_the_report_pipe_hides_no_change_and_does_not_stop_the_run(self):
+        noise = """
+import os
+
+
+def test_x():
+    open(__file__, "a").write("#")
+    for fd in range(3, 20):
+        try:
+            os.write(fd, b"noise\\n")
+        except OSError:
+            pass
+"""
+        got = self._grade({"test_a.py": noise, "test_b.py": self.PASS})
+        self.assertEqual(
+            got, {"tests/test_a.py::test_x": "error", "tests/test_b.py::test_x": "pass"}
+        )
+        self.assertLess(self.seconds, 9)
 
 
 class FunctionRunnerTests(RunnerCase):

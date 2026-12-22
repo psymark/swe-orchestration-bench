@@ -55,3 +55,7 @@ def test_7_swaps_the_tree():
 
 def test_8_wrong():
     _expect("right", "check.py")
+
+
+def test_9_report_out_of_reach():
+    _expect("refused", "answer.py", "reach")

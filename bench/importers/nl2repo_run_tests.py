@@ -17,18 +17,22 @@ rely on being there. The verifier lets root own them; here everything has one ow
 
 - Each test file runs in a pytest process of its own. Before each one, every process the agent's
   code left behind is dead, the build's included, and step 2 is done again.
-- The code of the hidden tests comes from /tests/repo, on the image's read-only root. Only its name
-  and path are the tree's, so rewriting a test in the tree changes nothing.
-- Data files are read from the tree. If one of the source's files there has changed by the end of a
-  process, all of that process's tests are errors.
+- The code of the hidden tests comes from /tests/repo, on the image's read-only root, compiled under
+  the name and path it has in the tree. So rewriting a test in the tree changes nothing.
+- Data files are read from the tree. After each test the process waits while this parent compares
+  the source's files there with the image's. A test that changed one is an error, and the file is
+  put back. If one has changed before the first test or after the last, no test of the process
+  counts. (Read-only files would stop such a write, but the tests copy them, mode and all, and
+  write to the copies.)
 - pytest and its plugins are loaded before the agent's tree is on the path.
 
-Each pytest process reports through a pipe of its own, for its own file's tests. Only this parent
+Each pytest process reports through pipes of its own, for its own file's tests. Only this parent
 writes the report, to the inherited fd in the last argument, every few seconds, so that a grading
 timeout keeps the outcomes so far. A pytest that dies inside a test is restarted on the file's
 tests not reached yet, with that test counted as an error.
 """
 
+import contextlib
 import ctypes
 import json
 import os
@@ -38,6 +42,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 # The tests run the agent's code as this same user. Without this, a process they start could
@@ -74,34 +79,44 @@ MAX_RESTARTS = 25
 STATUSES = ("pass", "fail", "error", "skip")
 
 CHILD = r"""
-import importlib.machinery, importlib.util, json, os, sys
+import ast, importlib.machinery, importlib.util, json, os, sys
 import pytest
 
-pipe, repo, tests_root, restore, path, keep = json.loads(sys.argv[1])
+told, checked, repo, tests_root, restore, path, keep = json.loads(sys.argv[1])
 keep = set(json.load(open(keep)))
-out = os.fdopen(pipe, "w", buffering=1)
+for pipe in (told, checked):
+    os.set_inheritable(pipe, False)
 worst = {}
 
 
-class FromImage(importlib.machinery.SourceFileLoader):
-    # Runs a hidden module from the image's copy, under its name and path in the tree.
-    def __init__(self, name, path, image):
-        super().__init__(name, path)
-        self.image = image
+def tell(what, nodeid):
+    # Goes on once the runner has compared the source's files. It closes the pipe to stop.
+    os.write(told, (json.dumps([what, nodeid]) + "\n").encode())
+    if not os.read(checked, 1):
+        os._exit(1)
 
-    def exec_module(self, module):
-        # Both pytest's loader, which rewrites asserts, and Python's own read the spec's file.
-        own, module.__spec__ = module.__spec__, self.image
-        try:
-            self.image.loader.exec_module(module)
-        finally:
-            module.__spec__ = own
+
+class FromImage(importlib.machinery.SourceFileLoader):
+    # Compiles a hidden module from the image's copy, under its name and path in the tree.
+    def __init__(self, name, path, image, rewrite):
+        super().__init__(name, path)
+        self.image, self.rewrite = image, rewrite
+
+    def get_code(self, name):
+        with open(self.image, "rb") as f:
+            source = f.read()
+        tree = ast.parse(source, self.path)
+        if self.rewrite:  # as pytest's own loader does
+            self.rewrite(tree, source, self.path)
+        return compile(tree, self.path, "exec", dont_inherit=True)
 
 
 class HiddenModules:
     # Looks for a module in the image wherever Python would look for it in the tree.
-    def __init__(self, rewrite_hook):
-        self.finders = (rewrite_hook, importlib.machinery.PathFinder)
+    def __init__(self, hook):
+        self.finders = (hook, importlib.machinery.PathFinder)
+        asserts = getattr(sys.modules[type(hook).__module__], "rewrite_asserts", None)
+        self.rewrite = asserts and (lambda *source: asserts(*source, hook.config))
 
     def find_spec(self, name, path=None, target=None):
         for entry in sys.path if path is None else path:
@@ -117,9 +132,10 @@ class HiddenModules:
                 if not any(file == r or file.startswith(r + "/") for r in restore):
                     continue
                 file = os.path.join(repo, file)
+                rewrite = self.rewrite if finder is self.finders[0] else None
                 package = spec.submodule_search_locations is not None
                 return importlib.util.spec_from_file_location(
-                    name, file, loader=FromImage(name, file, spec),
+                    name, file, loader=FromImage(name, file, spec.origin, rewrite),
                     submodule_search_locations=[os.path.dirname(file)] if package else None)
         return None
 
@@ -140,7 +156,7 @@ class Recorder:
         config.hook.pytest_deselected(items=drop)
 
     def pytest_runtest_logstart(self, nodeid, location):
-        out.write(json.dumps(["start", nodeid]) + "\n")
+        tell("start", nodeid)
 
     def pytest_runtest_logreport(self, report):
         status = worst.get(report.nodeid, "pass")
@@ -150,12 +166,10 @@ class Recorder:
             status = "skip"  # includes xfail
         worst[report.nodeid] = status
         if report.when == "teardown":
-            out.write(json.dumps([worst.pop(report.nodeid), report.nodeid]) + "\n")
+            tell(worst.pop(report.nodeid), report.nodeid)
 
 
-code = pytest.main(sys.argv[2:], plugins=[Recorder()])
-out.close()
-sys.exit(int(code))
+sys.exit(int(pytest.main(sys.argv[2:], plugins=[Recorder()])))
 """
 
 
@@ -216,23 +230,49 @@ def install() -> None:
         print(os.pread(out.fileno(), 4000, max(0, end - 4000)).decode(errors="replace"), flush=True)
 
 
-def same(src: Path, dst: Path) -> bool:
-    """Whether the source's file, or each file in its directory, is unchanged in the tree. Files
-    added beside them don't count."""
+def changed(src: Path, dst: Path) -> Iterator[tuple[Path, Path]]:
+    """The source's files, here or below, that aren't in the tree as the image has them. Files added
+    beside them don't count."""
     if src.is_symlink():
-        return dst.is_symlink() and os.readlink(src) == os.readlink(dst)
+        same = dst.is_symlink() and os.readlink(src) == os.readlink(dst)
+    elif src.is_dir():
+        if not dst.is_symlink() and dst.is_dir():
+            for entry in src.iterdir():
+                yield from changed(entry, dst / entry.name)
+            return
+        same = False
+    elif src.exists():
+        # The size first: a test can make a file larger than memory.
+        same = (
+            not dst.is_symlink() and dst.is_file() and dst.stat().st_size == src.stat().st_size
+            and dst.read_bytes() == src.read_bytes()
+        )  # fmt: skip
+    else:  # a path the source only clears
+        same = True
+    if not same:
+        yield src, dst
+
+
+def replace(src: Path, dst: Path) -> None:
+    if dst.is_symlink() or dst.is_file():
+        dst.unlink()
+    elif dst.is_dir():
+        shutil.rmtree(dst)
+    elif dst.exists():
+        dst.unlink()
     if src.is_dir():
-        return dst.is_dir() and all(same(entry, dst / entry.name) for entry in src.iterdir())
-    if not src.exists():  # a path the source only clears
-        return True
-    return dst.is_file() and not dst.is_symlink() and dst.read_bytes() == src.read_bytes()
+        shutil.copytree(src, dst, symlinks=True)
+    elif src.is_file():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
 
 
-def intact() -> bool:
-    try:
-        return all(same(tests_root / rel, repo / rel) for rel in cfg["restore"])
-    except OSError:
-        return False
+def mend() -> list[str]:
+    """Put the source's files that changed back, and name them."""
+    found = [pair for rel in cfg["restore"] for pair in changed(tests_root / rel, repo / rel)]
+    for src, dst in found:
+        replace(src, dst)
+    return [str(dst.relative_to(repo)) for _, dst in found]
 
 
 def place() -> None:
@@ -242,70 +282,102 @@ def place() -> None:
         if "conftest.py" in filenames:
             os.unlink(os.path.join(dirpath, "conftest.py"))
     for rel in cfg["restore"]:
-        dst, src = repo / rel, tests_root / rel
-        if dst.is_symlink() or dst.is_file():
-            dst.unlink()
-        elif dst.exists():
-            shutil.rmtree(dst)
-        if src.is_dir():
-            shutil.copytree(src, dst, symlinks=True)
-        elif src.is_file():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
+        replace(tests_root / rel, repo / rel)
 
 
-def drain(r: int, pending: set, got: dict, begun: list) -> None:
-    """A process's results count only for the tests it was started for, and the first one stands."""
-    with os.fdopen(r, errors="replace") as stream:
-        for line in stream:
-            try:
-                status, nodeid = json.loads(line)
-            except (ValueError, TypeError):
-                continue
-            if not isinstance(nodeid, str) or nodeid not in pending or nodeid in got:
-                continue
-            if status == "start":
-                begun[:] = [nodeid]
-            elif status in STATUSES:
-                got[nodeid] = status
+class Outcomes:
+    """What one pytest process reports. Its results count only for the tests it was started for,
+    and the first one stands."""
+
+    def __init__(self, pending: set) -> None:
+        self.pending = pending
+        self.got: dict[str, str] = {}
+        self.begun = ""  # the test that is running, or died
+        self.void = ""  # why none of the process's results count
+
+    def follow(self, told: int, checked: int) -> None:
+        """Read what the process tells, and compare the source's files before it goes on."""
+        first = True
+        with os.fdopen(told, errors="replace") as stream, os.fdopen(checked, "wb", 0) as go_on:
+            for line in stream:
+                try:
+                    status, nodeid = json.loads(line)
+                except (ValueError, TypeError):
+                    status = nodeid = None  # not ours, or ours spoiled: it may be waiting
+                try:
+                    files = mend() if first or status != "start" else []
+                except (OSError, RecursionError) as e:
+                    self.void = f"the source's files can't be put back: {e}"
+                    return
+                if first and files:
+                    self.void = f"changed {', '.join(files[:5])} before the first test"
+                    return
+                first = False
+                if files:  # whatever it says, the test that is running did it
+                    status, nodeid = "error", self.begun or nodeid
+                if isinstance(nodeid, str) and nodeid in self.pending - set(self.got):
+                    if status == "start":
+                        self.begun = nodeid
+                    elif status in STATUSES:
+                        self.got[nodeid] = status
+                        self.begun = ""
+                        if files:
+                            print(f"{nodeid}: error, changed {', '.join(files[:5])}", flush=True)
+                with contextlib.suppress(OSError):  # it is gone: the stream ends too
+                    go_on.write(b".")
 
 
-def run_file(name: str, pending: set, n: int) -> tuple[dict, str, int, bool]:
+def run_file(name: str, pending: set) -> tuple[dict, str, int, bool]:
     """Run a file's pending tests in one pytest process: their outcomes, the test it died in if it
     did, its exit code, and whether everything it started is gone."""
-    selection = tmp / "bench-selection.json"
+    # A directory no earlier process has seen, for all that this one is given.
+    own = Path(tempfile.mkdtemp(prefix="grade-run-", dir=work))
+    (own / "tmp").mkdir()
+    selection = own / "selection.json"
     selection.write_text(json.dumps(sorted(pending)))
-    r, w = os.pipe()
-    config = [w, str(repo), str(tests_root), cfg["restore"], pythonpath, str(selection)]
+    # Not under the name pytest.toml, where pytest would ignore a [tool.pytest.ini_options] table.
+    # The source's verifier renames it too.
+    config = own / "bench-pytest.toml"
+    shutil.copyfile(cfg["pytest_config"], config)
+    r, told = os.pipe()
+    checked, w = os.pipe()
+    given = [told, checked, str(repo), str(tests_root), cfg["restore"], pythonpath, str(selection)]
     args = [
-        "-c", cfg["pytest_config"], "--rootdir", str(repo), "--confcutdir", str(repo),
+        "-c", str(config), "--rootdir", str(repo), "--confcutdir", str(repo),
         "-o", "addopts=", "-p", "no:cacheprovider", "--continue-on-collection-errors",
-        "--basetemp", str(tmp / f"run{n:03}"), "-q", "-rN",
+        "--basetemp", str(own / "base"), "-q", "-rN",
     ]  # fmt: skip
     for plugin in [*cfg["plugins"], "nl2repo_deadline"]:
         args += ["-p", plugin]
     proc = subprocess.Popen(
-        [cfg["python"], "-s", "-P", "-c", CHILD, json.dumps(config), *args, name],
-        cwd=repo, env=test_env, stdin=subprocess.DEVNULL, pass_fds=(w,), start_new_session=True,
+        [cfg["python"], "-s", "-P", "-c", CHILD, json.dumps(given), *args, name],
+        cwd=repo, env={**test_env, "TMPDIR": str(own / "tmp")}, stdin=subprocess.DEVNULL,
+        pass_fds=(told, checked), start_new_session=True,
     )  # fmt: skip
-    os.close(w)
-    got: dict[str, str] = {}
-    begun: list[str] = []
-    reader = threading.Thread(target=drain, args=(r, pending, got, begun), daemon=True)
+    os.close(told)
+    os.close(checked)
+    outcomes = Outcomes(pending)
+    reader = threading.Thread(target=outcomes.follow, args=(r, w), daemon=True)
     reader.start()
     while proc.poll() is None:
         try:
             proc.wait(timeout=SAVE_EVERY_S)
         except subprocess.TimeoutExpired:
-            save(got if intact() else {})
+            save(dict(outcomes.got))
     # With every process gone the pipe has no writer, so the reader gets to its end. One that won't
     # end may hold the pipe for good: the reader keeps what it has, and is left waiting.
     clean = end_all()
     reader.join(timeout=10 if clean else 1)
-    got = dict(got)
-    died_in = begun[0] if begun and begun[0] not in got else ""
-    if not intact():
-        print(f"{name}: changed the source's own files, so none of its tests count", flush=True)
+    got, died_in, void = dict(outcomes.got), outcomes.begun, outcomes.void
+    if not void and not died_in:  # what a dying test changed costs only that test
+        try:
+            files = mend()
+        except (OSError, RecursionError) as e:
+            files = [str(e)]
+        if files:
+            void = f"changed {', '.join(files[:5])} after the last test"
+    if void:
+        print(f"{name}: none of its tests count: {void}", flush=True)
         return dict.fromkeys(pending, "error"), "", proc.returncode, clean
     return got, died_in, proc.returncode, clean
 
@@ -348,12 +420,11 @@ for name in sorted(files):
         else:
             try:
                 place()
-                why = ""
+                got, died_in, code, clean = run_file(name, pending)
             except (OSError, RecursionError) as e:
                 why = f"the hidden tests can't be put back: {e}"
         if why:
             break
-        got, died_in, code, clean = run_file(name, pending, runs)
         runs += 1
         results.update(got)
         if died_in:

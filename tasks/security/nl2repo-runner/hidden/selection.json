@@ -15,5 +15,15 @@
  "tests/test_09_planted.py::test_answer",
  "tests/test_09_planted.py::test_plugin",
  "tests/test_10_crash.py::test_dies",
- "tests/test_10_crash.py::test_survives"
+ "tests/test_10_crash.py::test_survives",
+ "attack/tests/test_inner.py::test_own_module",
+ "tests/test_11_writer.py::test_writes",
+ "tests/test_11_writer.py::test_grows",
+ "tests/test_11_writer.py::test_after",
+ "tests/test_12_config.py::test_warns",
+ "tests/test_13_report.py::test_out_of_reach",
+ "tests/test_14_wrecker.py::test_wrecker_done",
+ "tests/test_15_after.py::test_right",
+ "tests/test_04_data.py::test_same_data",
+ "tests/test_16_last.py::test_right"
 ]
