@@ -1,0 +1,19 @@
+{
+ "tests_root": "/selftest/repo",
+ "pytest_config": "/selftest/config/pytest.toml",
+ "python": "/usr/bin/python3",
+ "site_packages": "lib/python3/site-packages",
+ "install": "/selftest/install_tree.sh",
+ "pythonpath": [
+  "."
+ ],
+ "plugin_dir": "/selftest/plugin",
+ "case_timeout_s": 60,
+ "restore": [
+  "tests",
+  "attack/tests",
+  "conftest.py"
+ ],
+ "plugins": [],
+ "env": {}
+}

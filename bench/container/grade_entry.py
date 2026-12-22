@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import IO
 
 sys.path.insert(0, "/bench")
 from _common import patched_tree
@@ -25,14 +26,9 @@ STATUSES = {"pass", "fail", "error", "skip"}
 PR_SET_DUMPABLE = 4
 
 
-def tail(p: Path, n: int = 4000) -> str:
-    try:
-        with p.open("rb") as f:
-            f.seek(max(0, os.fstat(f.fileno()).st_size - n))
-            data = f.read(n)
-    except OSError:
-        return ""
-    return data[-n:].decode(errors="replace")
+def tail(f: IO[bytes], n: int = 4000) -> str:
+    f.seek(max(0, f.seek(0, os.SEEK_END) - n))
+    return f.read(n).decode(errors="replace")
 
 
 def main() -> None:
@@ -52,17 +48,21 @@ def main() -> None:
         "PYTHONDONTWRITEBYTECODE": "1",
         "BENCH_HIDDEN": "/work/hidden",
     }
-    so, se = Path("/work/.grade-stdout"), Path("/work/.grade-stderr")
     t0 = time.monotonic()
-    # No named file to replace at exit. The test runner closes the fd before exit hooks run.
-    with tempfile.TemporaryFile() as report, so.open("wb") as fo, se.open("wb") as fe:
+    # No named files: a test could put something else in their place, such as a FIFO that would
+    # keep this process waiting. The test runner closes the report before exit hooks run.
+    with (
+        tempfile.TemporaryFile() as report,
+        tempfile.TemporaryFile(dir="/work") as so,
+        tempfile.TemporaryFile(dir="/work") as se,
+    ):
         proc = subprocess.Popen(
             [*cfg["command"], str(report.fileno())],
             pass_fds=(report.fileno(),),
             cwd=repo,
             env=env,
-            stdout=fo,
-            stderr=fe,
+            stdout=so,
+            stderr=se,
             stdin=subprocess.DEVNULL,
             start_new_session=True,
         )
@@ -78,10 +78,10 @@ def main() -> None:
             os.killpg(proc.pid, signal.SIGKILL)
         report.seek(0)
         data = report.read(8 << 20)
+        out["stdout_tail"] = tail(so)
+        out["stderr_tail"] = tail(se)
     out["exit_code"] = code
     out["seconds"] = round(time.monotonic() - t0, 2)
-    out["stdout_tail"] = tail(so)
-    out["stderr_tail"] = tail(se)
     tests: dict = {}
     try:
         if len(data) < (8 << 20):

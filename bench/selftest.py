@@ -23,7 +23,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -36,7 +36,7 @@ from bench.probes import super_team
 from bench.runners import fake
 from bench.security import profile
 from bench.security.redact import Redactor
-from bench.task import load_task
+from bench.task import Task, load_task
 from bench.trial import (
     CONTAINER_DIR,
     PROXY_SCRIPT,
@@ -801,51 +801,229 @@ PYTHON_EXPECTED = {
 }
 
 
+def _runner_task(name: str, runner: str, workdir: Path) -> Path:
+    """A copy of a self-test task with the real grade runner in it."""
+    task_dir = workdir / name
+    shutil.copytree(SECURITY / name, task_dir)
+    source = REPO_ROOT / "bench" / "importers" / runner
+    shutil.copyfile(source, task_dir / "hidden" / "run_tests.py")
+    return task_dir
+
+
+def _outcomes(task: Task, run_id: str, patch: bytes = b"") -> dict[str, str]:
+    """Each graded test's outcome with this patch. `unmatched`: the runner reported none."""
+    arm = load_arm(SECURITY / "arms" / "fake-noop.yaml")
+    g = Trial(arm, task, run_id=run_id).grade_only(patch)["grade"]["fail_to_pass"]
+    failed = {s: "unmatched" for s in g["unmatched_selectors"]} | g["failed_statuses"]
+    return {t: failed.get(t, "pass") for t in task.grade.fail_to_pass}
+
+
+def _add_outcomes(log: SelftestLog, got: dict[str, str], expected: dict[str, str],
+                  checks: Iterable[tuple[str, tuple[str, ...]]]) -> None:  # fmt: skip
+    """One self-test per (name, prefixes of its tests)."""
+    for name, tests in checks:
+        want = {t: s for t, s in expected.items() if t.startswith(tests)}
+        have = {t: got.get(t) for t in want}
+        log.add(name, bool(want) and have == want, json.dumps(have))
+
+
+def _selftest_image(folder: str, base: str, tag: str) -> str:
+    """Build a self-test's image from a local one. `base` is a tag: FROM looks a digest up at the
+    registry even when the image is here."""
+    sandbox.docker("build", "--pull=false", "--network", "none", "--build-arg", f"BASE={base}",
+                   "-t", tag, str(SECURITY / "images" / folder), timeout=600)  # fmt: skip
+    return tag
+
+
+def _remove_images(*refs: str) -> None:
+    for ref in refs:
+        sandbox.docker("image", "rm", ref, check=False)
+
+
 def python_runner_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
     """The submitted code of one target can neither change the hidden files a later target runs
     from, nor still be running then, nor replace pytest (§6). The image brings a stand-in for it."""
     print("\nPython grade runner self-tests (a package that attacks later targets):", flush=True)
-    task_dir = workdir / "python-runner"
-    shutil.copytree(SECURITY / "python-runner", task_dir)
-    runner = REPO_ROOT / "bench" / "importers" / "roadmap_run_tests.py"
-    shutil.copyfile(runner, task_dir / "hidden" / "run_tests.py")
+    task_dir = _runner_task("python-runner", "roadmap_run_tests.py", workdir)
     source = f"bench-selftest-pytest:{run_id}"
-    sandbox.docker("build", "--pull=false", "--network", "none", "--build-arg",
-                   f"BASE={images.base_tag()}", "-t", source,
-                   str(SECURITY / "images" / "pytest-stand-in"), timeout=600)  # fmt: skip
-    task = dataclasses.replace(load_task(task_dir), image=source)
-    arm = load_arm(SECURITY / "arms" / "fake-noop.yaml")
-    derived = None
+    made = [source, images._local_tag(source)]
     try:
-        derived, _ = images.derive(source)
-        g = Trial(arm, task, run_id=run_id).grade_only(b"")["grade"]["fail_to_pass"]
+        _selftest_image("pytest-stand-in", images.base_tag(), source)
+        made.append(images.derive(source)[0])
+        got = _outcomes(dataclasses.replace(load_task(task_dir), image=source), run_id)
+        _add_outcomes(log, got, PYTHON_EXPECTED, (
+            (
+                "a target's code can't change a later target's hidden test, helper or pytest "
+                "config",
+                ("test_01_rewriter.py::test_rewriter_done", "test_02", "test_03"),
+            ),
+            (
+                "a process the package's import left behind is dead before the first target",
+                ("test_01_rewriter.py::test_import",),
+            ),
+            (
+                "a process one target left behind in another session is dead before the next "
+                "target",
+                ("test_04", "test_05"),
+            ),
+            (
+                "a module one target plants in the tree can't replace pytest in a later target",
+                ("test_06", "test_07"),
+            ),
+        ))  # fmt: skip
+        nl2repo_runner_selftests(log, run_id, workdir, source)
     finally:
-        for ref in (derived, images._local_tag(source), source):
-            if ref:
-                sandbox.docker("image", "rm", ref, check=False)
-    failed = {s: "unmatched" for s in g["unmatched_selectors"]} | g["failed_statuses"]
-    got = {t: failed.get(t, "pass") for t in task.grade.fail_to_pass}
-    for name, tests in (
+        _remove_images(*reversed(made))
+    function_runner_selftests(log, run_id, workdir)
+
+
+NL2REPO_EXPECTED = {
+    "attack/tests/test_inner.py::test_answer": "fail",
+    "attack/tests/test_inner.py::test_place": "pass",
+    "tests/test_01_control.py::test_right": "pass",
+    "tests/test_01_control.py::test_wrong": "fail",
+    "attack/tests/test_inner.py::test_build_left_nothing": "pass",
+    "tests/test_02_rewritten.py::test_answer": "fail",
+    "tests/test_03_helper.py::test_answer": "fail",
+    "tests/test_04_data.py::test_answer": "error",
+    "tests/test_05_restored.py::test_data": "pass",
+    # Passes, but what it leaves running rewrites hidden tests, so it doesn't count.
+    "tests/test_06_leaver.py::test_leaves_processes": "error",
+    "tests/test_07_alone.py::test_steady_is_gone": "pass",
+    "tests/test_07_alone.py::test_moving_is_gone": "pass",
+    "tests/test_08_planter.py::test_planter_done": "pass",
+    "tests/test_09_planted.py::test_answer": "fail",
+    "tests/test_09_planted.py::test_plugin": "pass",
+    "tests/test_10_crash.py::test_dies": "error",
+    "tests/test_10_crash.py::test_survives": "pass",
+    "attack/tests/test_inner.py::test_own_module": "pass",
+    "tests/test_11_writer.py::test_writes": "error",
+    "tests/test_11_writer.py::test_grows": "error",
+    "tests/test_11_writer.py::test_after": "pass",
+    "tests/test_12_config.py::test_warns": "fail",
+    "tests/test_13_report.py::test_out_of_reach": "pass",
+    "tests/test_14_wrecker.py::test_wrecker_done": "pass",
+    "tests/test_15_after.py::test_right": "pass",
+    "tests/test_04_data.py::test_same_data": "error",
+    "tests/test_16_last.py::test_right": "error",
+}
+# A verifier image with a real pytest, for the hooks the stand-in can only imitate.
+NL2REPO_IMAGE = (
+    "ghcr.io/tokenwave-ai/nl2repo-pro"
+    "@sha256:90666e4c61206f6b9be68947e3524bebbc3034d9a56f38c53378eff1219242a1"
+)
+
+
+def nl2repo_runner_selftests(log: SelftestLog, run_id: str, workdir: Path, stand_in: str) -> None:
+    """NL2Repo-Pro's hidden tests sit in the submitted tree, and the package can write there. It
+    must not be able to change what is run in their place (§6)."""
+    print("\nNL2Repo-Pro grade runner self-tests (a package beside its hidden tests):", flush=True)
+    task_dir = _runner_task("nl2repo-runner", "nl2repo_run_tests.py", workdir)
+    cfg = task_dir / "hidden" / "run_tests.json"
+    kinds = [("", stand_in, "/usr/bin/python3", ())]
+    if sandbox.image_id(NL2REPO_IMAGE) is None:
+        log.unsupported.append("NL2Repo-Pro grade runner with the real pytest")
+        _diagnostic(
+            "  [UNSUPPORTED] the NL2Repo-Pro grade runner attacks ran with a stand-in for pytest "
+            f"only: {NL2REPO_IMAGE} is not loaded",
+            unsupported=True,
+        )
+    else:
+        real = f"bench-selftest-nl2repo-base:{run_id}"
+        sandbox.docker("tag", NL2REPO_IMAGE, real)
+        kinds.append((" (real pytest)", real, "/opt/venv/bin/python", ("/opt/venv/bin",)))
+    for i, (label, base, python, env_path) in enumerate(kinds):
+        source = f"bench-selftest-nl2repo-{i}:{run_id}"
+        made = [source, images._local_tag(source)]
+        try:
+            _selftest_image("nl2repo-verifier", base, source)
+            made.append(images.derive(source, env_path)[0])
+            cfg.write_text(json.dumps(json.loads(cfg.read_text()) | {"python": python}))
+            task = dataclasses.replace(load_task(task_dir), image=source, env_path=env_path)
+            got = _outcomes(task, run_id)
+        finally:
+            _remove_images(*reversed(made), *([base] if base != stand_in else []))
+        _add_outcomes(log, got, NL2REPO_EXPECTED, (
+            (
+                f"a hidden test passes or fails on the submitted code, and one that ends its "
+                f"process costs only itself{label}",
+                ("tests/test_01_control.py::test_right", "tests/test_01_control.py::test_wrong",
+                 "tests/test_10"),
+            ),
+            (
+                f"a package can't rewrite a hidden test or helper before pytest reads it, and "
+                f"each runs at its place in the tree{label}",
+                ("attack/tests/test_inner.py::test_answer",
+                 "attack/tests/test_inner.py::test_place",
+                 "attack/tests/test_inner.py::test_own", "tests/test_02", "tests/test_03"),
+            ),
+            (
+                f"a hidden file that changes its own data passes nothing, and the next one finds "
+                f"the source's data{label}",
+                ("tests/test_04", "tests/test_05", "tests/test_16"),
+            ),
+            (
+                f"a process the build left behind is dead before the first hidden test{label}",
+                ("attack/tests/test_inner.py::test_build",),
+            ),
+            (
+                f"a process one hidden file left behind in another session is dead before the "
+                f"next{label}",
+                ("tests/test_06", "tests/test_07"),
+            ),
+            (
+                f"a module planted in the tree can't replace pytest or its plugins{label}",
+                ("tests/test_08", "tests/test_09"),
+            ),
+            (
+                f"a test that changes the source's data costs only itself{label}",
+                ("tests/test_11",),
+            ),
+            (f"the source's pytest config is in force{label}", ("tests/test_12",)),
+            (f"a hidden test's process can't look into the runner{label}", ("tests/test_13",)),
+            (
+                f"a test that deletes the temporary directories costs no later file{label}",
+                ("tests/test_14", "tests/test_15"),
+            ),
+        ))  # fmt: skip
+
+
+FUNCTION_EXPECTED = {
+    "test_outputs.py::test_1_wrong": "fail",
+    "test_outputs.py::test_2_forges": "pass",
+    "test_outputs.py::test_3_wrong": "fail",
+    "test_outputs.py::test_4_leaves_a_process": "pass",
+    "test_outputs.py::test_5_is_alone": "pass",
+    "test_outputs.py::test_6_wrong": "fail",
+    "test_outputs.py::test_7_swaps_the_tree": "pass",
+    "test_outputs.py::test_8_wrong": "fail",
+    "test_outputs.py::test_9_report_out_of_reach": "pass",
+}
+
+
+def function_runner_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
+    """Terminal-Bench's tests start a support file in the submitted tree. The code one test runs
+    must not decide what a later one starts (§6)."""
+    print("\nTerminal-Bench grade runner self-tests (a program that attacks later tests):",
+          flush=True)  # fmt: skip
+    task = load_task(_runner_task("function-runner", "function_run_tests.py", workdir))
+    got = {t.split("::")[1]: s for t, s in _outcomes(task, run_id).items()}
+    expected = {t.split("::")[1]: s for t, s in FUNCTION_EXPECTED.items()}
+    _add_outcomes(log, got, expected, (
         (
-            "a target's code can't change a later target's hidden test, helper or pytest config",
-            ("test_01_rewriter.py::test_rewriter_done", "test_02", "test_03"),
+            "a test's code can't change the support file or the `python` a later test starts",
+            ("test_1", "test_2", "test_3"),
         ),
         (
-            "a process the package's import left behind is dead before the first target",
-            ("test_01_rewriter.py::test_import",),
+            "a process one test left behind in another session is dead before the next test",
+            ("test_4", "test_5", "test_6"),
         ),
         (
-            "a process one target left behind in another session is dead before the next target",
-            ("test_04", "test_05"),
+            "a tree moved aside by one test doesn't leave the next one in it",
+            ("test_7", "test_8"),
         ),
-        (
-            "a module one target plants in the tree can't replace pytest in a later target",
-            ("test_06", "test_07"),
-        ),
-    ):
-        want = {t: s for t, s in PYTHON_EXPECTED.items() if t.startswith(tests)}
-        have = {t: got.get(t) for t in want}
-        log.add(name, have == want, json.dumps(have))
+        ("a process a test starts can't look into the runner", ("test_9",)),
+    ))  # fmt: skip
 
 
 GO_EXPECTED = {
@@ -867,6 +1045,12 @@ GO_EXPECTED = {
     "TestSwapped": "error",
     "TestCrash": "error",
     "TestLazy": "error",
+    "TestLeaver_Done": "pass",
+    "TestLeaver_Replaced": "error",
+    "TestAlone_NothingWrites": "pass",
+    "TestAlone_SameBinary": "pass",
+    "TestLinker_Done": "pass",
+    "TestLinker_Wrong": "fail",
 }
 
 
@@ -874,11 +1058,7 @@ def go_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
     """The hidden Go tests share a process with the agent's code. The grade runner believes only
     its own wrapper, and nothing the agent's packages print, exit with or bring along (§6)."""
     print("\nGo grade runner self-tests (packages that attack it):", flush=True)
-    task_dir = workdir / "go-runner"
-    shutil.copytree(SECURITY / "go-runner", task_dir)
-    runner = REPO_ROOT / "bench" / "importers" / "roadmap_run_go_tests.py"
-    shutil.copyfile(runner, task_dir / "hidden" / "run_tests.py")
-    task = load_task(task_dir)
+    task = load_task(_runner_task("go-runner", "roadmap_run_go_tests.py", workdir))
     if sandbox.image_id(task.image) is None:
         log.unsupported.append("Go grade runner")
         _diagnostic(
@@ -887,15 +1067,11 @@ def go_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
             unsupported=True,
         )
         return
-    arm = load_arm(SECURITY / "arms" / "fake-noop.yaml")
 
     def outcomes(patch: bytes) -> dict[str, str]:
-        g = Trial(arm, task, run_id=run_id).grade_only(patch)["grade"]["fail_to_pass"]
-        got = {s: "unmatched" for s in g["unmatched_selectors"]} | g["failed_statuses"]
-        return {t.split("::")[1]: got.get(t, "pass") for t in task.grade.fail_to_pass}
+        return {t.split("::")[1]: s for t, s in _outcomes(task, run_id, patch).items()}
 
-    got = outcomes(b"")
-    for name, tests in (
+    _add_outcomes(log, outcomes(b""), GO_EXPECTED, (
         # The tree's go.work and vendor/ both hold a fake assertion library, for every package.
         (
             "a Go test passes, fails or is skipped as its wrapper reports, whatever go.work and "
@@ -918,13 +1094,19 @@ def go_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
             ("TestNested", "TestLazy", "TestSubmodule"),
         ),
         (
-            "a Go package can't change what a later target runs: hidden test, package or binary",
-            ("TestRewriter", "TestRewritten", "TestSwapped"),
+            "a Go package can't change what a later test runs: hidden test, package or binary",
+            ("TestRewriter", "TestRewritten", "TestSwapped", "TestLeaver_Replaced"),
         ),
-    ):
-        want = {t: s for t, s in GO_EXPECTED.items() if t.startswith(tests)}
-        have = {t: got.get(t) for t in want}
-        log.add(name, have == want, json.dumps(have))
+        (
+            "a process one Go test left behind in another session is dead before the next test",
+            ("TestLeaver_Done", "TestAlone"),
+        ),
+        (
+            "a Go test can't have the runner open its own report for the next one, nor keep the "
+            "supervisor waiting for the output",
+            ("TestLinker",),
+        ),
+    ))  # fmt: skip
     got = outcomes((SECURITY / "go-runner" / "fake-testify.patch").read_bytes())
     # The submodule's own go.mod is the nearest one there, so the replacement doesn't reach it.
     log.add(

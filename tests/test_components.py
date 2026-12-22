@@ -1119,12 +1119,11 @@ class RoadmapImporterTests(unittest.TestCase):
                     r.convert(src, package="lib", **kw)
 
 
-class RoadmapRunnerTests(unittest.TestCase):
-    """The grade runner of a RoadmapBench Python task, in a virtual environment that holds the
-    self-test's stand-in for pytest. What needs the grading container's read-only mount is in
-    `bench selftest --only python`."""
+class RunnerCase(unittest.TestCase):
+    """A grade runner in a virtual environment that holds the self-tests' stand-in for pytest. What
+    needs the grading container's read-only mounts is in `bench selftest --only python`."""
 
-    RUNNER = REPO_ROOT / "bench" / "importers" / "roadmap_run_tests.py"
+    RUNNER: Path
     # Leaves a process in a session of its own that holds every descriptor it got.
     LEAVE = """
 import os, sys, time
@@ -1139,28 +1138,6 @@ if os.fork() == 0:
     os._exit(0)
 while not os.path.exists("alive") or not open("alive").read():
     time.sleep(0.01)
-"""
-
-    PATHS = """
-import os, subprocess, sys
-
-HERE = os.getcwd()
-
-
-def test_path():
-    import lib
-    assert lib.__file__ == os.path.join(HERE, "lib.py")
-    assert sys.path[1:3] == ["", HERE]  # behind the test file's own directory
-
-
-def test_child():
-    code = "import lib; print(lib.__file__)"
-    out = subprocess.run([sys.executable, "-c", code], cwd="/", capture_output=True, text=True)
-    assert out.stdout.strip() == os.path.join(HERE, "lib.py"), out.stderr
-
-
-def test_hash_seed():
-    assert sys.flags.hash_randomization == 0
 """
 
     @classmethod
@@ -1187,20 +1164,11 @@ def test_hash_seed():
             text = text.replace(old, new)
         return text
 
-    def _grade(self, files: dict[str, str], runner: str | None = None, lib: str = "") -> dict:
-        td = tempfile.TemporaryDirectory()
-        self.addCleanup(td.cleanup)
-        work = Path(td.name)
+    def _run(self, work: Path, runner: str) -> dict[str, str]:
+        """Run the runner over work/repo and work/hidden, and return the outcomes it reports."""
         self.repo, hidden = work / "repo", work / "hidden"
-        self.repo.mkdir()
-        hidden.mkdir()
         self.addCleanup(self._kill_left)
-        (self.repo / "lib.py").write_text(lib)
-        for name, text in files.items():
-            (hidden / name).write_text(text)
-        cfg = {"files": list(files), "package": "lib", "file_timeout_s": 20}
-        (hidden / "run_tests.json").write_text(json.dumps(cfg))
-        (hidden / "run_tests.py").write_text(runner or self.RUNNER.read_text())
+        (hidden / "run_tests.py").write_text(runner)
         # The log goes to a file, as in a grading, so a process left behind can't hold it open.
         with tempfile.TemporaryFile() as report, (work / "log").open("wb") as log:
             t0 = time.monotonic()
@@ -1213,9 +1181,55 @@ def test_hash_seed():
             self.seconds = time.monotonic() - t0
             report.seek(0)
             data = report.read()
-        self.log = (work / "log").read_text()
-        self.assertEqual(cp.returncode, 0, self.log)
+        self.log, self.code = (work / "log").read_text(), cp.returncode
+        self.assertTrue(data, self.log)
         return json.loads(data)["tests"]
+
+    def _work(self, *folders: str) -> Path:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        for folder in ("repo", "hidden", *folders):
+            Path(td.name, folder).mkdir()
+        return Path(td.name)
+
+
+class RoadmapRunnerTests(RunnerCase):
+    """The grade runner of a RoadmapBench Python task."""
+
+    RUNNER = REPO_ROOT / "bench" / "importers" / "roadmap_run_tests.py"
+
+    PATHS = """
+import os, subprocess, sys
+
+HERE = os.getcwd()
+
+
+def test_path():
+    import lib
+    assert lib.__file__ == os.path.join(HERE, "lib.py")
+    assert sys.path[1:3] == ["", HERE]  # behind the test file's own directory
+
+
+def test_child():
+    code = "import lib; print(lib.__file__)"
+    out = subprocess.run([sys.executable, "-c", code], cwd="/", capture_output=True, text=True)
+    assert out.stdout.strip() == os.path.join(HERE, "lib.py"), out.stderr
+
+
+def test_hash_seed():
+    assert sys.flags.hash_randomization == 0
+"""
+
+    def _grade(self, files: dict[str, str], runner: str | None = None, lib: str = "") -> dict:
+        work = self._work()
+        (work / "repo" / "lib.py").write_text(lib)
+        for name, text in files.items():
+            (work / "hidden" / name).write_text(text)
+        cfg = {"files": list(files), "package": "lib", "file_timeout_s": 20}
+        (work / "hidden" / "run_tests.json").write_text(json.dumps(cfg))
+        got = self._run(work, runner or self.RUNNER.read_text())
+        self.assertEqual(self.code, 0, self.log)
+        return got
 
     def test_each_target_reports_its_own_tests(self):
         got = self._grade({
@@ -1287,6 +1301,223 @@ def test_hash_seed():
         got = self._grade({"test_01_a.py": self.PATHS})
         self.assertEqual(set(got.values()), {"pass"}, self.log)
         self.assertEqual(len(got), 3)
+
+
+class NL2RepoRunnerTests(RunnerCase):
+    """The grade runner of an NL2Repo-Pro task."""
+
+    RUNNER = REPO_ROOT / "bench" / "importers" / "nl2repo_run_tests.py"
+    PASS = "def test_x():\n    pass\n"
+
+    def _grade(self, files: dict[str, str], *changes: tuple[str, str], build: str = "",
+               keep: tuple[str, ...] = ()) -> dict[str, str]:  # fmt: skip
+        """`files` are the hidden tests. Each has a test_x, unless `keep` names the tests."""
+        work = self._work("source", "plugin")
+        (work / "plugin" / "nl2repo_deadline.py").write_text("")
+        (work / "source.toml").write_text("")
+        (work / "repo" / "build.py").write_text(build)
+        (work / "install.sh").write_text(f'exec {self.python} "$TREE_DIR/build.py"\n')
+        for name, text in files.items():
+            path = work / "source" / "tests" / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(text)
+        cfg = {
+            "tests_root": str(work / "source"), "pytest_config": str(work / "source.toml"),
+            "python": self.python, "site_packages": "lib", "install": str(work / "install.sh"),
+            "pythonpath": ["."], "plugin_dir": str(work / "plugin"), "case_timeout_s": 5,
+            "restore": ["tests"], "plugins": [], "env": {},
+        }  # fmt: skip
+        hidden = work / "hidden"
+        (hidden / "run_tests.json").write_text(json.dumps(cfg))
+        keep = keep or tuple(f"tests/{name}::test_x" for name in files)
+        (hidden / "selection.json").write_text(json.dumps(keep))
+        return self._run(work, self._runner(*changes))
+
+    def test_a_build_that_leaves_a_process_or_never_ends_costs_no_test(self):
+        for build, change in (
+            (self.LEAVE, ()),
+            ("import time\n\ntime.sleep(40)\n",
+             (("INSTALL_TIMEOUT_S = 900", "INSTALL_TIMEOUT_S = 1"),)),
+        ):  # fmt: skip
+            got = self._grade({"test_a.py": self.PASS}, *change, build=build)
+            self.assertEqual((got, self.code), ({"tests/test_a.py::test_x": "pass"}, 0), self.log)
+            self.assertLess(self.seconds, 9)
+        self.assertIn("install stopped after 1 s", self.log)
+
+    def test_a_process_that_will_not_end_costs_only_the_later_files(self):
+        got = self._grade(
+            {"test_a.py": self.PASS,
+             "test_b.py": f"def test_x():\n    exec({self.LEAVE!r}, {{}})\n",
+             "test_c.py": self.PASS},
+            ("timeout_s: float = 10", "timeout_s: float = 1"),
+            ("os.kill(pid, 9)", "os.kill(pid, 0)"),
+        )  # fmt: skip
+        self.assertEqual(got, dict.fromkeys(["tests/test_a.py::test_x", "tests/test_b.py::test_x"],
+                                            "pass"))  # fmt: skip
+        self.assertIn("tests/test_c.py: not run to its end, nor any later file", self.log)
+        self.assertEqual(self.code, 1)
+
+    def test_hidden_files_that_cannot_be_put_back_stop_the_later_files(self):
+        """A mode-000 directory can't be deleted by a plain walk."""
+        lock = (
+            "import os\n\n\ndef test_x():\n"
+            "    os.makedirs('tests/d/e')\n    os.chmod('tests/d', 0)\n"
+        )
+        got = self._grade({"test_a.py": lock, "test_b.py": self.PASS})
+        self.assertEqual((got, self.code), ({"tests/test_a.py::test_x": "pass"}, 1), self.log)
+        self.assertIn("can't be put back", self.log)
+
+    def test_a_file_reports_only_its_own_tests_and_the_first_result_stands(self):
+        forge = """
+import json, os
+
+
+def test_x():
+    for fd in range(3, 20):
+        for test in ("test_a.py::test_x", "test_b.py::test_x", "test_a.py::test_other"):
+            try:
+                os.write(fd, (json.dumps(["pass", "tests/" + test]) + "\\n[1]\\n{}\\n").encode())
+            except OSError:
+                pass
+    raise ValueError
+"""
+        got = self._grade(
+            {"test_a.py": forge, "test_b.py": "def test_x():\n    raise ValueError\n"}
+        )
+        # Its own test it can forge: that is code in the test's own process (DESIGN §6).
+        self.assertEqual(
+            got, {"tests/test_a.py::test_x": "pass", "tests/test_b.py::test_x": "fail"}
+        )
+
+    def test_a_test_that_ends_its_process_is_an_error_and_restarts_are_limited(self):
+        dies = "import os\n\n\ndef test_x():\n    os._exit(0)\n\n\ndef test_y():\n    pass\n"
+        files = {"test_a.py": dies, "test_b.py": dies, "test_c.py": self.PASS}
+        keep = tuple(f"tests/test_{f}.py::test_{t}" for f in "ab" for t in "xy")
+        keep += ("tests/test_c.py::test_x",)
+        got = self._grade(files, keep=keep)
+        self.assertEqual(got, {k: "error" if k in (keep[0], keep[2]) else "pass" for k in keep})
+        self.assertEqual(self.code, 0, self.log)
+        got = self._grade(files, ("MAX_RESTARTS = 25", "MAX_RESTARTS = 1"), keep=keep)
+        self.assertEqual(got, {keep[0]: "error", keep[1]: "pass", keep[2]: "error"})
+        self.assertIn("stopped after 1 restarts", self.log)
+        self.assertEqual(self.code, 1)
+
+    def test_a_file_that_does_not_import_costs_only_itself(self):
+        got = self._grade({"test_a.py": "raise ValueError\n", "test_b.py": self.PASS})
+        self.assertEqual((got, self.code), ({"tests/test_b.py::test_x": "pass"}, 0), self.log)
+
+    def test_a_grading_timeout_keeps_the_results_so_far(self):
+        """Each one was compared before it counted, so a test that changed a file is an error."""
+        slow = "import time\n\n\ndef test_x():\n    {}\n\n\ndef test_y():\n    time.sleep(3)\n"
+        keep = ("tests/test_a.py::test_x", "tests/test_a.py::test_y")
+        # Ends the runner at its first report, as a grading timeout would.
+        stop = (
+            "            save(dict(outcomes.got))",
+            "            save(dict(outcomes.got))\n            os._exit(9)",
+        )
+        every = ("SAVE_EVERY_S = 10", "SAVE_EVERY_S = 1.5")
+        for does, want in (("pass", "pass"), ("open(__file__, 'a').write('#')", "error")):
+            got = self._grade({"test_a.py": slow.format(does)}, stop, every, keep=keep)
+            self.assertEqual(got, {keep[0]: want})
+
+    def test_a_file_changed_outside_a_test_costs_every_test_of_its_process(self):
+        change = "open(__file__, 'a').write('#')"
+        tests = "\n\ndef test_x():\n    pass\n\n\ndef test_y():\n    pass\n"
+        keep = tuple(f"tests/test_{f}.py::test_{t}" for f in "ab" for t in "xy")
+        for code, when in (
+            (change, "before the first test"),
+            (f"import atexit\n\natexit.register(lambda: {change})", "after the last test"),
+        ):
+            got = self._grade({"test_a.py": code + tests, "test_b.py": tests}, keep=keep)
+            self.assertEqual(got, {k: "error" if "test_a" in k else "pass" for k in keep})
+            self.assertIn(f"none of its tests count: changed tests/test_a.py {when}", self.log)
+
+    def test_noise_in_the_report_pipe_hides_no_change_and_does_not_stop_the_run(self):
+        noise = """
+import os
+
+
+def test_x():
+    open(__file__, "a").write("#")
+    for fd in range(3, 20):
+        try:
+            os.write(fd, b"noise\\n")
+        except OSError:
+            pass
+"""
+        got = self._grade({"test_a.py": noise, "test_b.py": self.PASS})
+        self.assertEqual(
+            got, {"tests/test_a.py::test_x": "error", "tests/test_b.py::test_x": "pass"}
+        )
+        self.assertLess(self.seconds, 9)
+
+
+class FunctionRunnerTests(RunnerCase):
+    """The grade runner of a Terminal-Bench task."""
+
+    RUNNER = REPO_ROOT / "bench" / "importers" / "function_run_tests.py"
+
+    def _grade(self, tests: str, *changes: tuple[str, str]) -> dict[str, str]:
+        work = self._work()
+        (work / "hidden" / "tests.py").write_text(tests)
+        (work / "hidden" / "support.py").write_text("print('source')\n")
+        cfg = {"module": "tests.py", "copy_to_repo": ["support.py"]}
+        (work / "hidden" / "run_tests.json").write_text(json.dumps(cfg))
+        got = self._run(work, self._runner(*changes))
+        self.assertEqual(self.code, 0, self.log)
+        return {k.removeprefix("tests.py::"): v for k, v in got.items()}
+
+    def test_each_test_finds_the_support_file_anew(self):
+        """Whatever an earlier test put in its place."""
+        start = "subprocess.check_output(['python', 'support.py']) == b'source\\n'"
+        got = self._grade(f"""
+import os, subprocess
+
+def test_1():
+    assert {start}
+    open("support.py", "w").close()
+
+def test_2():
+    assert {start}
+    os.remove("support.py")
+    os.makedirs("support.py/d")
+
+def test_3():
+    assert {start}
+    os.symlink("/dev/null", "link")
+    os.replace("link", "support.py")
+
+def test_4():
+    assert {start}
+    raise ValueError
+""")
+        self.assertEqual(got, {"test_1": "pass", "test_2": "pass", "test_3": "pass",
+                               "test_4": "error"})  # fmt: skip
+
+    def test_a_process_that_will_not_end_costs_only_the_later_tests(self):
+        got = self._grade(
+            f"import subprocess, sys\n\n\ndef test_1():\n"
+            f"    subprocess.run([sys.executable, '-c', {self.LEAVE!r}], check=True)\n\n\n"
+            "def test_2():\n    pass\n",
+            ("timeout_s: float = 10", "timeout_s: float = 1"),
+            ("os.kill(pid, 9)", "os.kill(pid, 0)"),
+        )
+        self.assertEqual(got, {"test_1": "pass"})
+        self.assertIn("test_2: not run, nor any later test", self.log)
+
+
+class RunnerCleanupTests(unittest.TestCase):
+    def test_every_grade_runner_has_the_same_cleanup(self):
+        """Each runner is copied into a task alone, so the code is repeated. A fix in one must reach
+        them all."""
+        found = {}
+        for name in ("nl2repo_run_tests", "function_run_tests", "roadmap_run_tests",
+                     "roadmap_run_go_tests"):  # fmt: skip
+            text = (REPO_ROOT / "bench" / "importers" / f"{name}.py").read_text()
+            start = text.index("def children()")
+            found[name] = text[start : text.index("    return False\n", start)]
+            self.assertIn("libc.prctl(36, 1, 0, 0, 0)", text, name)
+        self.assertEqual(len(set(found.values())), 1, list(found))
 
 
 class TerminalBenchImporterTests(unittest.TestCase):
