@@ -21,6 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 from bench import grade, images, trial
+from bench.arm import load_arm
 from bench.egress import proxy
 from bench.errors import BenchError, UnsafePathError
 from bench.paths import REPO_ROOT, tree_sha256
@@ -441,6 +442,26 @@ class ClaudeRunnerTests(unittest.TestCase):
         p.write_text("sk-ant-api03-" + "a" * 40)
         with self.assertRaises(BenchError):
             claude_code.read_token(p)
+
+    def test_implementation_lead_example(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"HOME": td}):
+            skill = Path(td) / ".claude" / "skills" / "implementation-lead"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("test")
+            token = Path(td) / "tok"
+            token.write_text("sk-ant-oat01-" + "a" * 40)
+            token.chmod(0o600)
+            arm = load_arm(REPO_ROOT / "examples" / "arms" / "implementation-lead.yaml")
+            self.assertEqual((arm.id, arm.runner), ("implementation-lead", "claude-code"))
+            # M5 compares it with solo-claude at the same model and effort (DESIGN §10.1).
+            self.assertEqual(arm.claude, load_arm(REPO_ROOT / "arms" / "solo-claude.yaml").claude)
+            self.assertFalse(arm.uses_codex)
+            self.assertEqual(arm.probes, ())
+            spec = claude_code.spec(arm, token)
+            self.assertEqual(spec.env["BENCH_MODEL"], "claude-opus-5-5")
+            self.assertEqual(spec.env["BENCH_EFFORT"], "high")
+            self.assertIn("skills/implementation-lead", spec.seed_claude)
+            self.assertIn("implementation-lead skill", arm.invoke)
 
     def _stream(self, *events):
         return "\n".join(json.dumps(e) for e in events).encode()
