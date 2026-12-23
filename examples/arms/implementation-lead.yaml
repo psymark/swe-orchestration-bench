@@ -1,0 +1,9 @@
+# Copy to local/arms/ and point the skill path at a real directory: the loader refuses a symlink,
+# so if ~/.claude/skills/implementation-lead is one, use the directory it points to.
+id: implementation-lead
+runner: claude-code
+claude: { model: claude-opus-5-5, effort: high }
+install:
+  skills:
+    - ~/.claude/skills/implementation-lead
+invoke: "Use the implementation-lead skill to implement the spec below."
