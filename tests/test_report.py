@@ -207,7 +207,7 @@ class SummaryTests(unittest.TestCase):
         records.prices.cache_clear()
         self.addCleanup(records.prices.cache_clear)
         with mock.patch("bench.pricing.current", side_effect=AssertionError("fallback")):
-            for version in ("2026-12", "2026-12a"):
+            for version in ("2026-12", "2026-12a", "2026-12b"):
                 self.assertEqual(records.prices(version).version, version)
 
     def setUp(self):
