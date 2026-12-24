@@ -220,13 +220,14 @@ class TrialRow:
         """Unscored by the agent's doing, or perhaps: collection failed on what it left (a
         collect_error the harness didn't own, so also one from before causes were recorded), the
         watchdog couldn't watch it (the monitor, which reads the agent's files, stopped reporting,
-        or the window mode got no five-hour reading), or a window-mode trial got a quota stop
-        after its start, which a forged usage reading can cause (DESIGN §5.2, §6, §9)."""
+        or the window mode got no five-hour reading), its audit failed (the agent can write a
+        malformed or overage line into the audited files), or a window-mode trial got a quota
+        stop after its start, which a forged usage reading can cause (DESIGN §5.2, §6, §9)."""
         if self.exit_reason == "collect_error":
             return self.collect_cause != "harness"
         if self.exit_reason == "quota_stop":
             return self.window_mode and self.quota_stop != "start"
-        return self.exit_reason == "watchdog_error"
+        return self.exit_reason in ("audit_failed", "watchdog_error")
 
     @property
     def exit_label(self) -> str:

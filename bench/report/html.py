@@ -760,7 +760,8 @@ def header(s: dict, meta: dict, trials: list[TrialRow]) -> Safe:
             "counts (DESIGN §5.2, §6). ",
             h("span", {"class": "warning"}, WARNING),
             ", the reliability warning, marks an arm whose agent caused or may have caused some "
-            "of them: collection failed on what it left, or the monitor stopped reporting. The "
+            "of them: collection failed on what it left, the monitor stopped reporting, the audit "
+            "of its usage failed, or a window-mode trial got a quota stop after its start. The "
             "headline gives its score if those trials had failed.",
         ),
         h(

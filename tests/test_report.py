@@ -289,6 +289,7 @@ class SummaryTests(unittest.TestCase):
             (6, "collect_error", "<b>"),  # not a cause: as good as none
             (7, "watchdog_error", None),  # the monitor reads the agent's files
             (8, "harness_error", None),
+            (9, "audit_failed", None),  # the agent can write a bad usage line
         ):
             rec = record(repetition=repetition, exit_reason=reason)
             del rec["grade"]
@@ -297,10 +298,10 @@ class SummaryTests(unittest.TestCase):
             write_trial(self.root, rec)
         write_trial(self.root, record(arm="other", repetition=1))
         mine, other = sorted(self.summary()["arms"], key=lambda a: a["arm"] != "solo")
-        self.assertEqual((mine["scored"], mine["agent_caused"]), (3, 4))
+        self.assertEqual((mine["scored"], mine["agent_caused"]), (3, 5))
         self.assertEqual(mine["score"], 1.0)
-        # Task a: 2 resolved and 4 failures; task b: 1 resolved. Each task weighs the same.
-        self.assertAlmostEqual(mine["score_if_failed"], (2 / 6 + 1) / 2)
+        # Task a: 2 resolved and 5 failures; task b: 1 resolved. Each task weighs the same.
+        self.assertAlmostEqual(mine["score_if_failed"], (2 / 7 + 1) / 2)
         self.assertEqual((other["agent_caused"], other["score_if_failed"]), (0, None))
         rows = {t.repetition: t for t in self.load() if t.arm == "solo" and t.task == "suite/a"}
         self.assertEqual(
