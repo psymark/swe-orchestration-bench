@@ -589,6 +589,25 @@ def git_ls_tree(objects: Path, commit: str, pathspec: str, algo: str) -> bytes |
         return cp.stdout if cp.returncode == 0 else None
 
 
+def host_claude_status() -> dict | None:
+    """What the user's own `claude` says about its login (`bench doctor`, DESIGN §5.1). It runs
+    outside any project, with a scrubbed environment, and makes no model call."""
+    claude = shutil.which("claude")
+    if not claude:
+        return None
+    env = {k: v for k, v in docker_env().items() if k in ("PATH", "HOME", "LANG")}
+    env |= {"DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+    argv = [str(Path(claude).resolve()), "auth", "status", "--json"]
+    try:
+        cp = subprocess.run(
+            argv, env=env, cwd="/", stdin=subprocess.DEVNULL, capture_output=True, timeout=30
+        )
+        doc = json.loads(cp.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) and doc.get("loggedIn") is True else None
+
+
 def host_git_head(repo: Path) -> dict | None:
     """The bench's own commit and dirty flag, for the trial record (our repo, not task data)."""
     git = shutil.which("git")
