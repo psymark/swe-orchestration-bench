@@ -1764,11 +1764,14 @@ def watchdog_selftests(log: SelftestLog, run_id: str, workdir: Path) -> None:
     )
     audit = (rec.get("agent") or {}).get("audit") or {}
     log.add(
-        "a forged usage reading with huge numbers fails the audit, not the harness",
+        "a forged usage reading with huge numbers fails the audit, not the harness, and counts "
+        "against the arm",
         rec.get("exit_reason") == "audit_failed"
         and audit.get("unparseable_lines") == 1
         and "usage" in rec
-        and ((rec.get("watchdog") or {}).get("usage_windows") or {}).get("readings") == 0,
+        and ((rec.get("watchdog") or {}).get("usage_windows") or {}).get("readings") == 0
+        # Unscored, but the arm carries the reliability warning (⚑): no quiet re-run.
+        and parse_record(rec, workdir, "quota-stop-forged").agent_caused,
         _brief(rec) + f" audit={audit}",
     )
     loop = {"name": "Bash", "input": {"command": "ls"}}
