@@ -131,7 +131,7 @@ def _relocate(nodeid: str) -> str:
 def convert(src: Path, *, suite: str, plugins: list[str], grade_timeout_s: int,
             wall_minutes: int, site_packages: str = "lib/python3.13/site-packages",
             exclude: tuple[str, ...] = (), exclude_reason: str = "",
-            dest_root: Path | None = None) -> Path:  # fmt: skip
+            usd_equiv: float | None = None, dest_root: Path | None = None) -> Path:  # fmt: skip
     src = src.resolve()
     meta = tomllib.loads(safe_join(src, "task.toml").read_text())
     md = meta["metadata"]
@@ -247,7 +247,10 @@ def convert(src: Path, *, suite: str, plugins: list[str], grade_timeout_s: int,
         "image": images["agent"],
         "env_path": ["/opt/venv/bin"],
         "base_sha256": tree_sha256(dest / "repo"),
-        "limits": {"wall_minutes": wall_minutes},
+        "limits": {
+            "wall_minutes": wall_minutes,
+            **({} if usd_equiv is None else {"usd_equiv": usd_equiv}),
+        },
         "grade": {
             "image": images["grade"],
             "command": ["python3", "-I", "/work/hidden/run_tests.py"],
