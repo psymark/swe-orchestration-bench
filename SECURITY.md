@@ -2,7 +2,7 @@
 
 This bench runs AI agents with full permissions, code from third-party datasets, and code the agents write, all on your own computer. It's built so that none of that can reach your files, your other credentials, your network or your money. The full threat model is in [docs/DESIGN.md §5](docs/DESIGN.md#5-security).
 
-> **Status: M2.** The guarantees below are enforced by the harness, and `python3 -m bench selftest` checks them: it needs no credentials and makes no model calls.
+> **Status: M5.** The guarantees below are enforced by the harness, and `python3 -m bench selftest` checks them: it needs no credentials and makes no model calls.
 
 ## What the bench will never do
 

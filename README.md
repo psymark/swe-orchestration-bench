@@ -4,7 +4,7 @@ Adopt an agent orchestration workflow because the numbers say so, not because it
 
 Point the bench at your own skill, prompt or orchestration CLI. It runs your workflow and the built-in arms on the same coding tasks, each trial starting from an identical sandboxed state. It then grades the results with hidden acceptance tests and reports each workflow's score, how many tokens it burned (Claude and Codex) and how long it took.
 
-> **Status: M4 (the report).** What runs today, from the repo root:
+> **Status: M5 (the first comparison), paused.** The harness and the report work. The first comparison waits for tasks hard enough to tell its two arms apart ([DESIGN §13.7](docs/DESIGN.md#137-m5-calibration-from-2026-12-16)). What runs today, from the repo root:
 > ```bash
 > python3 -m bench image build                      # the pinned base image
 > python3 -m bench selftest                         # no credentials, no model calls
