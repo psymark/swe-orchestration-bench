@@ -1229,8 +1229,8 @@ The window probe's first real runs each returned one reading, in 2.2 s and 2.4 s
 
 **What they showed.**
 - **No large task graded so far leaves room above `solo-claude`.** It accepted all 7 features of Polars and of Fiber, and 4 of 5 on PyG. PyG's fifth failed on a point the spec left unclear (below). Cubed has never been tried, and pdm's one trial was stopped by its quota.
-- **The checks didn't catch either failure.** On PyG, `implementation-lead` cost 1.75 times `solo-claude`'s one trial and scored a feature less. That feature hangs on `test_coverage`, a gap in the spec, and it is one trial per arm, so this says nothing yet about which arm is better.
-- **A Max window is much bigger than a Pro one.** The two trials put a whole five-hour window at about $80 and $145 of API-equivalent dollars, against about $15 on Pro. Readings move in 1% steps, so this is rough.
+- **The arm's own verifier and reviewers got neither failure fixed.** On PyG, `implementation-lead` cost 1.75 times `solo-claude`'s one trial and scored a feature less. That feature hangs on `test_coverage`, a gap in the spec, and it is one trial per arm, so this says nothing yet about which arm is better.
+- **A Max window is much bigger than a Pro one.** The two trials put a whole five-hour window at about $80 and $145 of API-equivalent dollars, against about $15 on Pro. This is rough: readings move in 1% steps, and rounding alone doesn't explain the difference.
 
 **Specs checked against the hidden tests** (2026-12-25, §3.6 step 2), at the user's request. No trial ran.
 
@@ -1240,8 +1240,8 @@ The window probe's first real runs each returned one reading, in 2.2 s and 2.4 s
 | Polars 1.36.0 | One small gap, *open*: `test_show_signature_match` compares whole signatures, so the type annotations of `LazyFrame.show` and `DataFrame.show` must match too. The spec asks for the same names, order and defaults only. |
 | Fiber 3.0.0 | None beyond what its additions already cover. |
 | `cancel-async-tasks` | None. |
-| cubed | One gap, *open*: `test_check_runtime_memory_dask_no_workers` passes `compute_kwargs`, an option no spec file names. Four of the 75 features need that test (c01, c16, c31, c48). |
-| pdm | One gap, *open*: the 21 graded tests in `tests/resolver/test_resolve.py` build the resolver with keyword arguments. The spec describes those settings but gives no signature, and `update_strategy` appears in no spec file. Eleven of the 56 features need them (c01 to c05, c15, c17, c18, c26, c27, c36). |
+| cubed | One gap, *open*: `test_check_runtime_memory_dask_no_workers` passes `compute_kwargs`. The spec describes the option (FR-43.9) but never names it. Four of the 75 features need that test (c01, c16, c31, c48). |
+| pdm | One gap, *open*: 20 of the 21 graded tests in `tests/resolver/test_resolve.py` build the resolver with keyword arguments. The spec describes those settings but gives no signature, and `update_strategy` appears in no spec file. Ten of the 56 features need them (c01 to c05, c15, c17, c18, c26, c27). |
 
 - **How it was checked.** The hidden tests of the four smaller tasks were read in full against their specs. Cubed's and pdm's weren't: a script listed the package names and keyword arguments that the graded tests use and that neither `spec.md` nor the image's `/docs` mentions, and each hit was read. It can't find a gap in behaviour, or a missing name that also occurs elsewhere in the docs.
 - **Short of §3.6's rule.** The reader was a Claude model that already knew the PyG trials' results, not a fresh model from another family.
