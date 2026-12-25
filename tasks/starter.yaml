@@ -1,0 +1,133 @@
+# The starter suite (DESIGN §3.3): what `bench fetch starter` downloads and converts. Pins only, no
+# dataset content. A file must match its size and SHA-256, and an image its digest. Changing a pin
+# changes the task, so validate it again (`bench task validate`).
+#
+# Six tasks so far, of about 12 planned. Each one passed validation. None is known to be hard enough
+# to tell two arms apart (DESIGN §13.7).
+datasets:
+  terminal-bench:
+    host: github
+    repo: harbor-framework/terminal-bench-2-1
+    revision: 12b7565679ce5006230b820666353673a133db93
+    licence: Apache-2.0
+  roadmapbench:
+    host: huggingface
+    repo: UnipatAI/RoadmapBench
+    revision: 59184e779909300a5a0150b06b945d39da81a099
+    licence: MIT
+  nl2repo-pro:
+    host: huggingface
+    repo: Tokenwave-AI/NL2Repo-Pro
+    revision: 4fa76bdd10bd06bf0057a39d95b8b6230353008a
+    licence: Apache-2.0 (each library's code keeps its own licence)
+tasks:
+  - task: terminal-bench/cancel-async-tasks
+    dataset: terminal-bench
+    directory: tasks/cancel-async-tasks
+    tier: S
+    split: dev
+    convert: { grade_timeout_s: 300, wall_minutes: 30 }
+    files:
+      - { path: environment/Dockerfile, bytes: 213, sha256: 1ee7bdb4a7536f5f114c11a3ac6ff42790abfea901fcba6b2a8ea8685f19140e }
+      - { path: instruction.md, bytes: 537, sha256: 23d22f7039b50682941652c716f96dac314b8585c32c133614cac77dc067f47e }
+      - { path: solution/solve.sh, bytes: 709, sha256: 4938ca4ad5b7dcd36b414b42a1abb10c058ecefce7462b678f9bd05c9fae1844 }
+      - { path: task.toml, bytes: 927, sha256: 14db0675e04408f2133b0067e8dbddf66a1d6e7baf6b8d38bef8ecccfc4e58a8 }
+      - { path: tests/test.py, bytes: 701, sha256: f533c0a64db068f582b4733c5b81f2e66b8fa52fcd3efa65752e6bd6d24780aa }
+      - { path: tests/test.sh, bytes: 639, sha256: 79600a6b863def31b4daa008297423010cd2d6243e689d67503e118e4dc53397 }
+      - { path: tests/test_outputs.py, bytes: 4225, sha256: d6f510b51fafc81b4e9b5cc95535aa13491c8753e0e4171db42c45f4de460ee7 }
+  - task: roadmap/pyg-2.7.0
+    dataset: roadmapbench
+    directory: pyg-2.7.0-roadmap
+    tier: L
+    split: dev
+    convert: { package: torch_geometric, file_timeout_s: 600, grade_timeout_s: 1800, wall_minutes: 240 }
+    image:
+      pull: docker.io/znpt/roadmapbench-pyg-2.7.0-roadmap@sha256:e089e9ac0cfa5c3f3c18e748ffcc3254bb20c5116b0e91bb9f5e15541849b666
+      bytes: 506415786
+    files:
+      - { path: instruction.md, bytes: 19549, sha256: a7fbfb6ec7b6d3f94dc7e15e814bfa8b6fe48ca30378423c15dce6d545f1624d }
+      - { path: solution/changes.patch, bytes: 889484, sha256: 5b512ee1ffe7e8263f3f5cb08b13f58beeb1732ca675b1a338980dcee65b81a9 }
+      - { path: task.toml, bytes: 451, sha256: 23abea92ed5987ef87b6ff2687cd8bf035269269e6579590aee153e44b623f29 }
+      - { path: tests/test.sh, bytes: 1860, sha256: 71ce7b59e593c5305975978ae4a51cc12cfc36d0cc024fe28c5a24321e9eaeaf }
+      - { path: tests/test_01_link_pred_metrics.py, bytes: 8197, sha256: d13cad218b4c9d2230668517815cc68d5307508e9872ed33608e7aa33673e1c9 }
+      - { path: tests/test_02_hash_tensor.py, bytes: 4276, sha256: 513494afa25907d79467add3c9c905c62497f3fed97479c57f6bb90d4c0b97fd }
+      - { path: tests/test_03_models.py, bytes: 3808, sha256: f8c1e2578279137b77d875ed2e19b47b7b38b099ea883c7823837cc430338f9b }
+      - { path: tests/test_04_graph_analysis.py, bytes: 4944, sha256: 488ac8d8180089647375c6d48b86bf22a828c58515d641c140cfd5e3aae37caa }
+      - { path: tests/test_05_transforms_utils.py, bytes: 4771, sha256: 3a0165005d64f43a6a1da51faa91d46159bf23fa9d965d781bcf86920be67a90 }
+  - task: roadmap/plr-1.36.0
+    dataset: roadmapbench
+    directory: plr-1.36.0-roadmap
+    tier: L
+    split: dev
+    convert: { package: polars, file_timeout_s: 600, grade_timeout_s: 1800, wall_minutes: 240 }
+    image:
+      pull: docker.io/znpt/roadmapbench-plr-1.36.0-roadmap@sha256:a914eb7d3e480cb2ab579d9a1c5a7d363408be6acb1a043c6c4b52bf95f843d2
+      bytes: 428261018
+    files:
+      - { path: instruction.md, bytes: 16925, sha256: 3626fe6e104f12cf496d2823077a4ab424b9d047545a9ca3215f5db26b5f74da }
+      - { path: solution/changes.patch, bytes: 281009, sha256: a1f6ce19aa84e332d2688e794580564bd1111220652e7d4779705fc6e4859530 }
+      - { path: task.toml, bytes: 535, sha256: adf661bfb81558203d76246d7cbac82ea6c6bc9cd7994f70855902ad756ae064 }
+      - { path: tests/test.sh, bytes: 2582, sha256: 2fd98b71562c34688fcc51323f0a0c08f4fdc1c50f6ccf0454cdd46805e9831c }
+      - { path: tests/test_01_extension_types.py, bytes: 7914, sha256: 7f2a7ef7f936ce1a5db6c94856a6504ac59e1cf27409a6f0af4799a9acb92e00 }
+      - { path: tests/test_02_group_by_having.py, bytes: 8308, sha256: 244dd684c2e20c94b290db121cc82045ac539f82e447cd5a7d560e49230ff226 }
+      - { path: tests/test_03_lazy_pivot.py, bytes: 3847, sha256: bb601bd77134a7e49f8586f36dd0dec2bd13d80de34d71cce9090b3723900c89 }
+      - { path: tests/test_04_binary_slice.py, bytes: 9028, sha256: 643d4359df75f9708003adac17f4df3aba60963355ce513c84ea991b6dadf814 }
+      - { path: tests/test_05_explode_params.py, bytes: 4258, sha256: 513e175229c00c063c7c677fe22d9e946273f8c66d5622fff83063c1b938e5c2 }
+      - { path: tests/test_06_leftmost_string.py, bytes: 3064, sha256: 2e93002670e3a001eb03ec15064c5a0e8d97229444244c7b55bbfdec161244fb }
+      - { path: tests/test_07_enhancements.py, bytes: 4788, sha256: e8572b113a9e3ecdb45a75907ed86bd2f63c339c02a62f070d1a16a105dbbd13 }
+  - task: roadmap/fbr-3.0.0
+    dataset: roadmapbench
+    directory: fbr-3.0.0-roadmap
+    tier: L
+    split: dev
+    convert: { file_timeout_s: 180, grade_timeout_s: 1800, wall_minutes: 240 }
+    image:
+      pull: docker.io/znpt/roadmapbench-fbr-3.0.0-roadmap@sha256:1d3b3eab7774ec3406ca499a8cd851f426dbf173fceb05693e3d9590896619d5
+      bytes: 560718103
+    files:
+      - { path: instruction.md, bytes: 22787, sha256: a2a2ee409d2e98af9b6a8b9605589afacaa7c9e43aa05b313975810d1c105058 }
+      - { path: solution/changes.patch, bytes: 6431245, sha256: fe931505d389e8aec729fd1a22d1ae797a4068e488f6e6ea3c09fc9f2fac981c }
+      - { path: task.toml, bytes: 461, sha256: a24d77760ab23d2b0251876e8fc73b5037a8436744d514fc5a4dc67b89d52975 }
+      - { path: tests/test.sh, bytes: 3371, sha256: 1a027e1ec206376cd0e901f351fae6148d1574b1476944ebb67e9b73fb85e2ad }
+      - { path: tests/test_01_state_test.go, bytes: 6012, sha256: c110d0a1c901e01cabc098ee95ffee3efd959aa6202ee18141d142f8e9455fa8 }
+      - { path: tests/test_02_extractors_test.go, bytes: 8836, sha256: ce4a86cddc73cbf328da8cacdf557b0c1fdbf6f53b60011b8eff80d063ea0a68 }
+      - { path: tests/test_03_retry_test.go, bytes: 5429, sha256: fe128811d77364374e47fbd11051f28e586c5614a0f412f32b2b975f87a6aa9b }
+      - { path: tests/test_04_bind_test.go, bytes: 7153, sha256: 214fe74670c2195cbac5e4e79ab93912a382d42611346b3c9fe8ad586ffe156b }
+      - { path: tests/test_05_client_test.go, bytes: 4699, sha256: a89ee6af879a774f3fa6a125c24f0631e0fe22f9a47380a141150d135ce07a88 }
+      - { path: tests/test_06_static_test.go, bytes: 4975, sha256: f1ca5d31c76a348326cd7069a597b670c2b69b23c5fa1dc29050b506520d835e }
+      - { path: tests/test_07_register_test.go, bytes: 4837, sha256: c2b8bf3f30f4c1b7c8e3e4e6e95833720ff9a73b8084b2441364b17b2aee4fac }
+  - task: nl2repo/cubed
+    dataset: nl2repo-pro
+    directory: cubed-dev__cubed__f81f518
+    tier: L
+    split: dev
+    convert:
+      site_packages: lib/python3.13/site-packages
+      plugins: [_hypothesis_pytestplugin, pytest_cov.plugin, pytest_mock, xdist.plugin, xdist.looponfail, zarr.testing]
+      grade_timeout_s: 3600
+      wall_minutes: 240
+      exclude: ["cubed/tests/test_core.py::test_default_spec_config_override"]
+      exclude_reason: "it needs more than the 6 GB grading memory floor (OOM-killed with the reference patch; the source's verifier has 32 GB)"
+    image:
+      load: { path: images/python/cubed-dev__cubed__f81f518.tar, bytes: 501955584, sha256: ef2876d96dc34d1e9ed1e30000012ce2f1aeb17058854bdef2c3c9f23ff63faf }
+      provides:
+        - ghcr.io/tokenwave-ai/nl2repo-pro@sha256:bdc482f53f739cacd1f673c96b9354353a4f5480865602a3a85fcb7706d5f33b
+        - ghcr.io/tokenwave-ai/nl2repo-pro@sha256:b1d472f77c3bc5d8ccef00c605e058a8a5244852b05ca48140424bf3854b78f0
+    archive: { path: tasks/python/cubed-dev__cubed__f81f518.tar.zst, bytes: 1262871, sha256: 48eff2c5539bfbefb8a5534c3c54a579ce1febb13002bb40689d855d75fc809d }
+  - task: nl2repo/pdm
+    dataset: nl2repo-pro
+    directory: pdm-project__pdm__dea18eb
+    tier: L
+    split: dev
+    convert:
+      site_packages: lib/python3.11/site-packages
+      plugins: [anyio.pytest_plugin, pytest_cov.plugin, pytest_httpserver.pytest_plugin, pytest_httpx, pytest_mock, xdist.plugin, xdist.looponfail]
+      grade_timeout_s: 3600
+      wall_minutes: 240
+      usd_equiv: 60
+    image:
+      load: { path: images/python/pdm-project__pdm__dea18eb.tar, bytes: 239910400, sha256: 52d27470b8a3ba02ad892b950166b940d2705f389f086b139e7bd912587124b5 }
+      provides:
+        - ghcr.io/tokenwave-ai/nl2repo-pro@sha256:1a29d0a649c93736177484e70ba117df79df1b25a09f38dba05b67f093a7dc39
+        - ghcr.io/tokenwave-ai/nl2repo-pro@sha256:90666e4c61206f6b9be68947e3524bebbc3034d9a56f38c53378eff1219242a1
+    archive: { path: tasks/python/pdm-project__pdm__dea18eb.tar.zst, bytes: 2894353, sha256: db92f1e18f243ef97537fb8a15e3034c0769809f781d3d56285fe4a0ffc733a1 }

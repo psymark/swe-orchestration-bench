@@ -41,22 +41,25 @@ PACKAGE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
 MAX_BASE_BYTES = 512 << 20
 
 
-def _base_tree(image: str, dest: Path) -> None:
-    """Copy the image's /app out without starting a container: regular files and directories
-    only, no .git (§3.4: a fresh single-commit repo), extraction filtered as data."""
-    cp = sandbox.docker("create", "--pull", "never", "--network", "none", image, timeout=120)
+def _base_tree(image: str, dest: Path, name: str = "app") -> None:
+    """Copy the image's /app (or another directory of its root) out without starting a container:
+    regular files and directories only, no .git (§3.4: a fresh single-commit repo), extraction
+    filtered as data."""
+    cp = sandbox.docker(
+        "create", "--pull", "never", "--network", "none", image, "true", timeout=120
+    )
     ctr = cp.stdout.decode().strip()
     try:
-        data = sandbox.docker("cp", f"{ctr}:/app", "-", timeout=600).stdout
+        data = sandbox.docker("cp", f"{ctr}:/{name}", "-", timeout=600).stdout
     finally:
         sandbox.docker("rm", "-v", ctr, check=False)
     if len(data) > MAX_BASE_BYTES:
-        raise FormatError(f"{image}: /app is larger than {MAX_BASE_BYTES} bytes")
+        raise FormatError(f"{image}: /{name} is larger than {MAX_BASE_BYTES} bytes")
     with tarfile.open(fileobj=io.BytesIO(data)) as tf:
         members = []
         for m in tf.getmembers():
             parts = Path(m.name).parts
-            if parts[:1] != ("app",) or ".git" in parts or not (m.isfile() or m.isdir()):
+            if parts[:1] != (name,) or ".git" in parts or not (m.isfile() or m.isdir()):
                 continue
             m.name = "/".join(parts[1:]) or "."
             members.append(m)

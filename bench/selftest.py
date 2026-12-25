@@ -13,6 +13,7 @@ import base64
 import contextlib
 import dataclasses
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -25,12 +26,13 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.request
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from unittest import mock
 
-from bench import codex_auth, doctor, images, pricing, provenance, sandbox
+from bench import codex_auth, doctor, fetch, images, pricing, provenance, sandbox
 from bench.arm import Arm, ModelCfg, check_install_source, load_arm
 from bench.errors import BenchError, UnsafePathError
 from bench.importers import nl2repo_pro, roadmapbench, terminal_bench
@@ -1315,6 +1317,70 @@ def _leaked(out: Path) -> bool:
     return any(b"HOST-SECRET" in f.read_bytes() for f in files)
 
 
+def fetch_selftests(log: SelftestLog) -> None:
+    """What `bench fetch` downloads is untrusted until it matches its pin, and a server may
+    redirect it anywhere (DESIGN §3.3). No network: the server's answers are scripted."""
+    print("\nbench fetch (host side, scripted server, hostile archive):", flush=True)
+    with tempfile.TemporaryDirectory(prefix="bench-selftest-fetch-") as td:
+        root = Path(td)
+        good = b"pinned content\n"
+        pin = fetch.Pin("f", len(good), hashlib.sha256(good).hexdigest())
+        used = []
+        for what, body in (
+            ("changed", good[:-1] + b"X"),
+            ("longer", good + b"X"),
+            ("cut short", good[:-1]),
+            ("endless", b"\0" * (8 << 20)),
+        ):
+            dest = root / "out" / "f"
+            with mock.patch.object(fetch, "_open", return_value=io.BytesIO(body)):
+                with contextlib.suppress(BenchError):
+                    fetch.download("https://hf.co/f", pin, dest)
+                    used.append(what)
+            if any((root / "out").iterdir()):
+                used.append(f"{what}: left a file")
+        log.add("bench fetch uses no file that differs from its pin", not used, f"used: {used}")
+
+        followed = []
+        first = urllib.request.Request("https://huggingface.co/f")
+        for url in (
+            "http://hf.co/f",
+            "https://example.com/f",
+            "https://127.0.0.1/f",
+            "https://hf.co.example.com/f",
+            "file:///etc/passwd",
+        ):
+            with contextlib.suppress(BenchError):
+                fetch._Redirects().redirect_request(first, None, 302, "", {}, url)
+                followed.append(url)
+        log.add(
+            "bench fetch follows no redirect away from HTTPS and the dataset hosts",
+            not followed,
+            f"followed: {followed}",
+        )
+
+        canary = root / "host-secret.txt"
+        canary.write_text("HOST-SECRET\n")
+        archive = root / "task.tar"
+        with tarfile.open(archive, "w") as tf:
+            for name, link in (("t/ok.txt", None), ("t/link", str(canary)), ("outside", None)):
+                info = tarfile.TarInfo(name)
+                if link:
+                    info.type, info.linkname = tarfile.SYMTYPE, link
+                else:
+                    info.size = len(good)
+                tf.addfile(info, None if link else io.BytesIO(good))
+        out = root / "unpacked"
+        out.mkdir()
+        fetch._unpack(archive, "t", out)
+        left = sorted(p.relative_to(out).as_posix() for p in out.rglob("*"))
+        log.add(
+            "bench fetch unpacks regular files of the task's directory only, no links",
+            left == ["ok.txt"] and (out / "ok.txt").read_bytes() == good,
+            f"unpacked: {left}",
+        )
+
+
 def importer_selftests(log: SelftestLog) -> None:
     """The importers read untrusted dataset trees on the host: nothing outside the dataset is
     read through them, and no git metadata in a reference tree reaches the host's git (§3.3)."""
@@ -2355,6 +2421,7 @@ def run_selftest(only: str | None = None) -> int:
     static_selftests(log)
     accounting_selftests(log)
     importer_selftests(log)
+    fetch_selftests(log)
     codex_login_selftests(log)
     doctor_selftests(log)
     (REPO_ROOT / "local").mkdir(exist_ok=True, mode=0o700)

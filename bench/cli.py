@@ -1,5 +1,5 @@
-"""Command line: python3 -m bench <command>: doctor, arm new, image build, task tools, run, report
-and selftest."""
+"""Command line: python3 -m bench <command>: doctor, arm new, fetch, image build, task tools, run,
+report and selftest."""
 
 from __future__ import annotations
 
@@ -29,6 +29,12 @@ def cmd_arm_new(args: argparse.Namespace) -> int:
     print(f"invoke line: {arm.invoke}")
     print(f"try it: python3 -m bench run --arm {arm.id} --task starter/hello")
     return 0
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    from bench import fetch
+
+    return fetch.run(args.suite, only=args.task or (), yes=args.yes)
 
 
 def cmd_image_build(args: argparse.Namespace) -> int:
@@ -68,6 +74,7 @@ def cmd_import_nl2repo(args: argparse.Namespace) -> int:
         site_packages=args.site_packages,
         exclude=tuple(load_json(Path(args.exclude))) if args.exclude else (),
         exclude_reason=args.exclude_reason or "",
+        usd_equiv=args.usd_equiv,
     )
     t = load_task(dest)
     print(f"converted {t.ref} into {dest}: {len(t.grade.fail_to_pass)} graded tests, "
@@ -250,6 +257,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="the CLI that runs the workflow (default claude-code)",
     )
     an.set_defaults(fn=cmd_arm_new)
+    ft = sub.add_parser(
+        "fetch", help="download a suite's pinned tasks and convert them into local/tasks/"
+    )
+    ft.add_argument("suite", help="a manifest in tasks/, such as starter")
+    ft.add_argument(
+        "--task", action="append", metavar="SUITE/ID", help="only this task (can be repeated)"
+    )
+    ft.add_argument("--yes", action="store_true", help="don't ask before a large download")
+    ft.set_defaults(fn=cmd_fetch)
     img = sub.add_parser("image", help="build the base image")
     img_sub = img.add_subparsers(dest="image_cmd", required=True)
     img_sub.add_parser("build").set_defaults(fn=cmd_image_build)
@@ -282,6 +298,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ti.add_argument("--exclude", help="a JSON list of graded test ids not to run or grade")
     ti.add_argument("--exclude-reason", help="why: recorded in task.yaml")
+    ti.add_argument(
+        "--usd-equiv", type=float, help="the task's dollar limit (default: the watchdog's)"
+    )
     ti.set_defaults(fn=cmd_import_nl2repo)
     tr = task_sub.add_parser("import-roadmap", help="hand-convert one RoadmapBench task")
     tr.add_argument("src", help="the task directory (holds task.toml)")
