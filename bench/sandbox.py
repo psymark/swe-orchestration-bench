@@ -591,19 +591,23 @@ def git_ls_tree(objects: Path, commit: str, pathspec: str, algo: str) -> bytes |
 
 def host_claude_status() -> dict | None:
     """What the user's own `claude` says about its login (`bench doctor`, DESIGN §5.1). It runs
-    outside any project, with a scrubbed environment, and makes no model call."""
+    outside any project, with a scrubbed environment, and makes no model call. The CLI may update
+    its own state files in the user's home. None if there is no `claude`, login or usable answer."""
     claude = shutil.which("claude")
     if not claude:
         return None
-    env = {k: v for k, v in docker_env().items() if k in ("PATH", "HOME", "LANG")}
+    env = {
+        k: os.environ[k] for k in ("PATH", "HOME", "LANG", "CLAUDE_CONFIG_DIR") if k in os.environ
+    }
     env |= {"DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
-    argv = [str(Path(claude).resolve()), "auth", "status", "--json"]
+    # Not resolved: a version manager's shim goes by the name it was called with.
+    argv = [os.path.abspath(claude), "auth", "status", "--json"]
     try:
         cp = subprocess.run(
             argv, env=env, cwd="/", stdin=subprocess.DEVNULL, capture_output=True, timeout=30
         )
         doc = json.loads(cp.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
         return None
     return doc if isinstance(doc, dict) and doc.get("loggedIn") is True else None
 

@@ -96,6 +96,8 @@ class ArmNewTests(unittest.TestCase):
         leaky.mkdir()
         (leaky / "SKILL.md").write_text("x")
         (leaky / "key").symlink_to(self.home / ".ssh")
+        loop = self.home / "loop"
+        loop.symlink_to(loop)
         for arm_id, skill, error in (
             ("../up", self.skill, FormatError),
             ("mine\n", self.skill, FormatError),
@@ -103,6 +105,8 @@ class ArmNewTests(unittest.TestCase):
             ("mine", self.home / "missing", FormatError),
             ("mine", self.home / ".ssh", UnsafePathError),
             ("mine", self.home, UnsafePathError),
+            ("mine", Path("~no-such-user/x"), BenchError),
+            ("mine", loop, BenchError),
             ("mine", leaky, UnsafePathError),  # found only when the new file is loaded
         ):
             with self.subTest(arm_id=arm_id, skill=skill.name), self.assertRaises(error):
@@ -203,10 +207,43 @@ class DoctorTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("Claude token refused", out)
 
+    def test_login_paths_that_cannot_be_read(self):
+        def directory(path):
+            path.mkdir()
+
+        def dangling(path):
+            path.symlink_to(self.td / "missing")
+
+        for make in (directory, dangling):
+            with self.subTest(make.__name__):
+                make(self.token)
+                make(self.auth)
+                code, out = self.doctor()
+                self.assertEqual(code, 1)
+                self.assertIn("Claude token refused", out)
+                self.assertIn("Codex bench login refused", out)
+                for p in (self.token, self.auth):
+                    p.unlink() if p.is_symlink() else p.rmdir()
+        with mock.patch.object(Path, "exists", side_effect=PermissionError):
+            code, out = self.doctor()
+        self.assertEqual((code, out.count("cannot read")), (1, 2))
+
+    def test_the_token_steps_leave_a_private_file(self):
+        secrets = self.td / "local" / "secrets"
+        secrets.mkdir(parents=True)
+        self.write(secrets / "claude-oauth-token", b"old", 0o644)
+        for step in doctor.CLAUDE_STEPS:
+            if step.startswith("  ("):
+                subprocess.run(["/bin/sh", "-c", step], cwd=self.td, input=b"new", check=True)
+        token = secrets / "claude-oauth-token"
+        self.assertEqual((token.read_bytes(), token.stat().st_mode & 0o777), (b"new", 0o600))
+
     def test_codex_login_expiry(self):
         for left, code, text in (
             (-1, 1, "expired at"),
+            (300, 1, "too soon for any trial"),
             (3600, 0, "too soon for a four-hour trial"),
+            (10**18, 1, "login refused"),
             (86400, 0, "valid until"),
         ):
             with self.subTest(left=left):
@@ -220,6 +257,9 @@ class DoctorTests(unittest.TestCase):
         code, out = self.doctor(codex_host_problem="AppArmor blocks it")
         self.assertEqual(code, 1)
         self.assertIn("AppArmor blocks it", out)
+        self.auth.unlink()  # said before the user makes a login that can't be used here
+        self.assertIn("AppArmor blocks it", self.doctor(codex_host_problem="AppArmor blocks it")[1])
+        self.codex_login(NOW + 86400)
         code, out = self.doctor(engine_version="99.0.0")
         self.assertEqual(code, 0)
         self.assertIn("99.0.0", out)
@@ -251,13 +291,24 @@ class HostClaudeStatusTests(unittest.TestCase):
         doc, run = self.status(b'{"loggedIn": true, "authMethod": "claude.ai"}')
         self.assertEqual(doc["authMethod"], "claude.ai")
         self.assertEqual(run.call_args.args[0], ["/opt/claude", "auth", "status", "--json"])
-        self.assertNotIn("ANTHROPIC_API_KEY", run.call_args.kwargs["env"])
+        self.assertLessEqual(
+            set(run.call_args.kwargs["env"]),
+            {"PATH", "HOME", "LANG", "CLAUDE_CONFIG_DIR", "DISABLE_AUTOUPDATER"}
+            | {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"},
+        )
         self.assertEqual(run.call_args.kwargs["cwd"], "/")
 
     def test_no_usable_answer_is_none(self):
         for stdout in (b"", b"[]", b'{"loggedIn": false}', b"\xff"):
             with self.subTest(stdout=stdout):
                 self.assertIsNone(self.status(stdout)[0])
+        for error in (OSError("bad interpreter"), subprocess.TimeoutExpired("claude", 30)):
+            with (
+                self.subTest(error=error),
+                mock.patch.object(sandbox.shutil, "which", return_value="/opt/claude"),
+                mock.patch.object(sandbox.subprocess, "run", side_effect=error),
+            ):
+                self.assertIsNone(sandbox.host_claude_status())
         with mock.patch.object(sandbox.shutil, "which", return_value=None):
             self.assertIsNone(sandbox.host_claude_status())
 

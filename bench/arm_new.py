@@ -45,6 +45,13 @@ def _skill_dir(raw: Path) -> Path:
 
 def create(arm_id: str, skill: Path, runner: str = "claude-code") -> Arm:
     """Write local/arms/<arm_id>.yaml and return it loaded. Never overwrites a file."""
+    try:
+        return _create(arm_id, skill, runner)
+    except (OSError, RuntimeError, UnicodeError) as e:  # an unreadable path, a link loop, ~nobody
+        raise BenchError(f"cannot create arm {arm_id!r}: {e}") from None
+
+
+def _create(arm_id: str, skill: Path, runner: str) -> Arm:
     if not ID_RE.fullmatch(arm_id):
         raise FormatError(f"arm id {arm_id!r} must match {ID_RE.pattern}")
     if (REPO_ROOT / "arms" / f"{arm_id}.yaml").exists():

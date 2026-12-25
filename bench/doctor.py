@@ -1,7 +1,7 @@
 """`bench doctor`: is this machine ready to run trials, and if not, what to do (DESIGN §12).
 
 It starts no container and makes no model call, so it can't tell whether a provider still accepts
-a login: each trial's preflight does that. It never prints a token.
+a login: that shows at a trial's first model call. It never prints a token.
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from bench import codex_auth, images, sandbox
 from bench.errors import BenchError
@@ -18,12 +19,14 @@ from bench.security import profile
 OK, WARN, FAIL, NOTE = "ok", "warn", "FAIL", "note"
 # The converted large tasks' time limit: a Codex login must outlast the trial it starts (§5.1).
 LONG_TRIAL_S = 240 * 60
+SHORT_TRIAL_S = 15 * 60  # starter/hello's time limit
 PLAN_RE = re.compile(r"[A-Za-z0-9_ -]{1,40}")
 CLAUDE_STEPS = (
     "To create it (needs a Claude subscription):",
     "  claude setup-token",
-    "  (umask 077; mkdir -p local/secrets; cat > local/secrets/claude-oauth-token)",
-    "Paste the token into the second command, press Enter, then Ctrl-D.",
+    "  (umask 077; mkdir -p local/secrets && rm -f local/secrets/claude-oauth-token)",
+    "  (umask 077; cat > local/secrets/claude-oauth-token)",
+    "Paste the token into the last command, press Enter, then Ctrl-D.",
 )
 CODEX_STEPS = (
     "To create or renew it (needs a ChatGPT subscription):",
@@ -45,11 +48,16 @@ def _plan(value: object) -> str | None:
     return value if isinstance(value, str) and PLAN_RE.fullmatch(value) else None
 
 
+def _why(error: Exception, path: Path) -> str:
+    """The bench's own errors name no value. Any other could quote the file, so it isn't shown."""
+    return str(error) if isinstance(error, BenchError) else f"cannot read {path}"
+
+
 def check_engine() -> Check:
     try:
         return Check(OK, f"Docker Engine {sandbox.require_engine()}", ready=True)
     except BenchError as e:
-        return Check(FAIL, str(e), ("Start or install Docker, then run this again.",))
+        return Check(FAIL, str(e), ("Start, install or update Docker, then run this again.",))
 
 
 def check_base_image() -> Check:
@@ -61,21 +69,19 @@ def check_base_image() -> Check:
 
 def check_claude_login() -> Check:
     path = claude_code.TOKEN_FILE
-    if not path.exists():
-        return Check(NOTE, "no Claude token: Claude arms can't run", CLAUDE_STEPS)
     try:
+        if not path.exists() and not path.is_symlink():
+            return Check(NOTE, "no Claude token: Claude arms can't run", CLAUDE_STEPS)
         claude_code.read_token(path)
     except (BenchError, OSError, ValueError) as e:
-        # A decoding error quotes the bytes it met, so only the bench's own errors are shown.
-        why = str(e) if isinstance(e, BenchError) else f"cannot read {path}"
-        return Check(WARN, f"Claude token refused: {why}", CLAUDE_STEPS)
-    return Check(OK, "Claude token present (each trial checks that it still works)", ready=True)
+        return Check(WARN, f"Claude token refused: {_why(e, path)}", CLAUDE_STEPS)
+    return Check(OK, "Claude token present (only a trial shows that it still works)", ready=True)
 
 
 def check_claude_plan() -> Check:
     status = sandbox.host_claude_status()
     if status is None:
-        return Check(NOTE, "this machine's own `claude` reports no login, so its plan is unknown")
+        return Check(NOTE, "couldn't read a login from this machine's own `claude`")
     plan = _plan(status.get("subscriptionType"))
     if status.get("authMethod") != "claude.ai" or plan is None:
         return Check(NOTE, "this machine's own `claude` isn't on a subscription login")
@@ -88,16 +94,20 @@ def check_claude_plan() -> Check:
 def check_codex_login(now: float | None = None) -> Check:
     now = time.time() if now is None else now
     path = codex_auth.MASTER
-    if not path.exists() and not path.is_symlink():
-        return Check(NOTE, "no Codex bench login: Codex arms can't run", CODEX_STEPS)
     try:
+        if not path.exists() and not path.is_symlink():
+            return Check(NOTE, "no Codex bench login: Codex arms can't run", CODEX_STEPS)
         _, doc = codex_auth.load_master(path)
-    except BenchError as e:
-        return Check(WARN, f"Codex bench login refused: {e}", CODEX_STEPS)
-    exp = codex_auth.access_expiry(doc) or 0
-    when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(exp))
+        exp = codex_auth.access_expiry(doc) or 0
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(exp))
+    except (BenchError, OSError, ValueError, OverflowError) as e:
+        return Check(WARN, f"Codex bench login refused: {_why(e, path)}", CODEX_STEPS)
     if exp <= now:
         return Check(WARN, f"the Codex bench login expired at {when}", CODEX_STEPS)
+    if codex_auth.expiry_problem(doc, SHORT_TRIAL_S, now):
+        return Check(
+            WARN, f"the Codex bench login expires at {when}, too soon for any trial", CODEX_STEPS
+        )
     if codex_auth.expiry_problem(doc, LONG_TRIAL_S, now):
         return Check(
             WARN,
@@ -144,12 +154,14 @@ def _show(check: Check) -> Check:
 
 def run() -> int:
     """Print every check. 0 if at least one kind of arm can run."""
-    # Without an engine the image can't be looked up.
-    docker_ok = _show(check_engine()).ready and _show(check_base_image()).ready
+    # Without an engine there is no image to look up and no host to ask about Codex's sandbox.
+    engine = _show(check_engine()).ready
+    docker_ok = engine and _show(check_base_image()).ready
+    codex_host = engine and _show(check_codex_host()).ready
     claude = _show(check_claude_login()).ready
     _show(check_claude_plan())
     codex_login = _show(check_codex_login()).ready
-    codex = codex_login and docker_ok and _show(check_codex_host()).ready
+    codex = codex_login and codex_host
     if claude or codex_login:
         _show(overflow_reminder(claude, codex_login))
     kinds = [name for name, on in (("Claude", claude), ("Codex", codex)) if on]
