@@ -13,12 +13,14 @@ import base64
 import contextlib
 import dataclasses
 import fcntl
+import io
 import json
 import os
 import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -26,14 +28,15 @@ import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from unittest import mock
 
-from bench import codex_auth, images, pricing, provenance, sandbox
+from bench import codex_auth, doctor, images, pricing, provenance, sandbox
 from bench.arm import Arm, ModelCfg, check_install_source, load_arm
 from bench.errors import BenchError, UnsafePathError
 from bench.importers import nl2repo_pro, roadmapbench, terminal_bench
 from bench.paths import REPO_ROOT
 from bench.probes import super_team
-from bench.runners import fake
+from bench.runners import claude_code, fake
 from bench.security import profile
 from bench.security.redact import Redactor
 from bench.task import Task, load_task
@@ -2094,6 +2097,71 @@ def codex_login_selftests(log: SelftestLog) -> None:
         )
 
 
+FAKE_CLAUDE = """\
+#!{python}
+import json, os, sys
+with open({seen!r}, "w") as f:
+    json.dump({{"argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ)}}, f)
+print(json.dumps({{"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max",
+                  "email": "bench@example.invalid"}}))
+"""
+
+
+def doctor_selftests(log: SelftestLog) -> None:
+    print("\nbench doctor (host side, synthetic logins, a stand-in `claude`):", flush=True)
+    with tempfile.TemporaryDirectory() as td:
+        token, master = Path(td) / "claude-oauth-token", Path(td) / "codex-home" / "auth.json"
+        seen = Path(td) / "seen.json"
+        fake = Path(td) / "bin" / "claude"
+        fake.parent.mkdir()
+        fake.write_text(FAKE_CLAUDE.format(python=sys.executable, seen=str(seen)))
+        fake.chmod(0o755)
+        claude_secret, key = secrets.token_urlsafe(32), "sk-ant-api03-" + secrets.token_urlsafe(32)
+        login = synthetic_login()
+        private = [claude_secret, key, "bench@example.invalid", *codex_auth.secrets(login)]
+        shell = {
+            "PATH": f"{fake.parent}{os.pathsep}{os.environ.get('PATH', '')}",
+            "ANTHROPIC_API_KEY": key,
+        }
+        outputs = []
+        for prefix, mode, doc in (
+            (claude_code.TOKEN_PREFIX, 0o600, login),
+            (claude_code.TOKEN_PREFIX, 0o644, login | {"OPENAI_API_KEY": key}),
+            ("sk-ant-api03-", 0o600, login | {"last_refresh": key}),
+            ("\xff", 0o600, login | {"auth_mode": key}),
+        ):
+            token.write_bytes((prefix + claude_secret).encode("latin-1"))
+            token.chmod(mode)
+            _write_master(master, doc)
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, shell),
+                mock.patch.object(claude_code, "TOKEN_FILE", token),
+                mock.patch.object(codex_auth, "MASTER", master),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(out),
+            ):
+                doctor.run()
+            outputs.append(out.getvalue())
+        leaked = [i for i, text in enumerate(outputs) if any(p in text for p in private)]
+        log.add(
+            "bench doctor prints no part of a login, accepted or refused",
+            not leaked
+            and "Claude token present" in outputs[0]
+            and "Codex bench login, valid" in outputs[0]
+            and all(t.count("refused") == 2 for t in outputs[1:]),
+            f"leaked in cases {leaked}",
+        )
+        call = json.loads(seen.read_text()) if seen.exists() else {}
+        log.add(
+            "the host's `claude` is asked only for its login status, without the shell's API key",
+            call.get("argv") == ["auth", "status", "--json"]
+            and call.get("cwd") == "/"
+            and key not in json.dumps(call),
+            "",
+        )
+
+
 def stat_mode(path: Path) -> int:
     return path.stat().st_mode & 0o777
 
@@ -2288,6 +2356,7 @@ def run_selftest(only: str | None = None) -> int:
     accounting_selftests(log)
     importer_selftests(log)
     codex_login_selftests(log)
+    doctor_selftests(log)
     (REPO_ROOT / "local").mkdir(exist_ok=True, mode=0o700)
     workdir = Path(tempfile.mkdtemp(prefix="bench-selftest-", dir=REPO_ROOT / "local"))
     try:

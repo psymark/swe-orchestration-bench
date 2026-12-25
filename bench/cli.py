@@ -1,4 +1,5 @@
-"""Command line: python3 -m bench <command>: image build, task tools, run, report and selftest."""
+"""Command line: python3 -m bench <command>: doctor, arm new, image build, task tools, run, report
+and selftest."""
 
 from __future__ import annotations
 
@@ -12,6 +13,22 @@ from bench.arm import find_arm, load_arm
 from bench.data import load_json
 from bench.errors import BenchError
 from bench.task import find_task, load_task
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    from bench import doctor
+
+    return doctor.run()
+
+
+def cmd_arm_new(args: argparse.Namespace) -> int:
+    from bench import arm_new
+
+    arm = arm_new.create(args.id, args.skill, args.runner)
+    print(f"wrote {arm.source}")
+    print(f"invoke line: {arm.invoke}")
+    print(f"try it: python3 -m bench run --arm {arm.id} --task starter/hello")
+    return 0
 
 
 def cmd_image_build(args: argparse.Namespace) -> int:
@@ -217,6 +234,22 @@ def cmd_selftest(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="bench", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    doc = sub.add_parser(
+        "doctor", help="check Docker and the logins, and say how to fix what's missing"
+    )
+    doc.set_defaults(fn=cmd_doctor)
+    arm = sub.add_parser("arm", help="arm utilities")
+    arm_sub = arm.add_subparsers(dest="arm_cmd", required=True)
+    an = arm_sub.add_parser("new", help="write local/arms/<id>.yaml for a skill, for you to edit")
+    an.add_argument("id", help="the new arm's id")
+    an.add_argument("--skill", type=Path, required=True, help="the skill's directory")
+    an.add_argument(
+        "--runner",
+        choices=["claude-code", "codex"],
+        default="claude-code",
+        help="the CLI that runs the workflow (default claude-code)",
+    )
+    an.set_defaults(fn=cmd_arm_new)
     img = sub.add_parser("image", help="build the base image")
     img_sub = img.add_subparsers(dest="image_cmd", required=True)
     img_sub.add_parser("build").set_defaults(fn=cmd_image_build)
