@@ -262,7 +262,11 @@ def download(url: str, pin: Pin, dest: Path) -> None:
         if size != pin.size or h.hexdigest() != pin.sha256:
             raise BenchError(f"{url} doesn't match its pinned size and SHA-256: not used")
         os.replace(part, dest)
-    except (OSError, http.client.HTTPException) as e:
+    except (
+        OSError,
+        ValueError,
+        http.client.HTTPException,
+    ) as e:  # ValueError: a malformed redirect
         raise BenchError(f"cannot download {url}: {e}") from None
     finally:
         part.unlink(missing_ok=True)
@@ -322,10 +326,7 @@ def _get_images(entry: Entry, staging: Path) -> None:
         sandbox.docker("load", "--quiet", "--input", str(archive), timeout=1800)
         archive.unlink()
     if missing := _missing_images(entry):
-        raise BenchError(
-            f"Docker has no image {missing[0]} after loading it: the engine needs the containerd "
-            "image store, which keeps an image's digest"
-        )
+        raise BenchError(f"Docker has no image {missing[0]} after getting it")
 
 
 def _task_dir(entry: Entry) -> Path:
@@ -351,7 +352,12 @@ def fetch(entry: Entry) -> Task:
         if got != (entry.ref, entry.tier, entry.split) or not used <= set(entry.images):
             raise BenchError(f"{entry.ref}: the converted task isn't the one the manifest lists")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        os.rename(out, dest)  # refuses a directory that has something in it
+        try:
+            os.rename(out, dest)  # refuses a directory that has something in it
+        except OSError:
+            if dest.exists():
+                raise BenchError(f"{entry.ref} was added by something else meanwhile") from None
+            raise
     return load_task(dest)
 
 
@@ -374,11 +380,19 @@ def _confirmed(total: int, yes: bool) -> bool:
         return True
     try:
         return input(f"Download {_size_text(total)}? [y/N] ").strip().lower() in ("y", "yes")
-    except EOFError:
+    except (EOFError, RuntimeError):  # no input, or no stdin at all
         return False
 
 
 def run(suite: str, *, only: Sequence[str] = (), yes: bool = False) -> int:
+    try:
+        return _run(suite, only, yes)
+    except KeyboardInterrupt:
+        print("\nstopped: the tasks reported ready are complete, and nothing half-done was kept")
+        return 130
+
+
+def _run(suite: str, only: Sequence[str], yes: bool) -> int:
     entries = load_manifest(find_manifest(suite))
     if unknown := sorted(set(only) - {e.ref for e in entries}):
         raise BenchError(
@@ -395,6 +409,12 @@ def run(suite: str, *, only: Sequence[str] = (), yes: bool = False) -> int:
         return 0
     if any(e.images or e.archive for e in todo):
         sandbox.require_engine()
+    loads = [e.ref for e in todo if e.image_file and _missing_images(e)]
+    if loads and not sandbox.keeps_loaded_digests():
+        raise BenchError(
+            f"{' and '.join(loads)} need Docker's containerd image store, which this engine "
+            "doesn't use: turn it on in Docker's settings, or choose other tasks with --task"
+        )
     total = 0
     for e in todo:
         size = _download_size(e)

@@ -513,6 +513,13 @@ def security_options() -> list[str]:
         return [out]
 
 
+def keeps_loaded_digests() -> bool:
+    """Whether an image from `docker load` can be named by its digest. Only Docker's containerd
+    image store keeps the digest."""
+    out = docker("info", "--format", "{{json .DriverStatus}}").stdout.decode()
+    return "io.containerd.snapshotter" in out
+
+
 def codex_host_problem(options: list[str] | None = None) -> str | None:
     """Why this Docker host can't run Codex arms, or None (DESIGN §5.0.1). Docker's AppArmor
     profile denies the mounts bubblewrap needs; the bench never relaxes AppArmor, so it refuses

@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import dataclasses
+import email
 import fcntl
 import hashlib
 import io
@@ -27,6 +28,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import urllib.response
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1333,30 +1335,65 @@ def fetch_selftests(log: SelftestLog) -> None:
             ("endless", b"\0" * (8 << 20)),
         ):
             dest = root / "out" / "f"
-            with mock.patch.object(fetch, "_open", return_value=io.BytesIO(body)):
+            answer = mock.MagicMock()
+            answer.__enter__.return_value.read.side_effect = io.BytesIO(body).read
+            with mock.patch.object(fetch, "_open", return_value=answer):
                 with contextlib.suppress(BenchError):
                     fetch.download("https://hf.co/f", pin, dest)
                     used.append(what)
+            if answer.__enter__.return_value.read.call_count > 2:
+                used.append(f"{what}: read on past the pinned size")
             if any((root / "out").iterdir()):
                 used.append(f"{what}: left a file")
         log.add("bench fetch uses no file that differs from its pin", not used, f"used: {used}")
 
-        followed = []
-        first = urllib.request.Request("https://huggingface.co/f")
-        for url in (
+        opened = []
+
+        class Server(urllib.request.BaseHandler):
+            """Stands in for the network: the first address redirects, any other has the file."""
+
+            def https_open(self, req):
+                opened.append(req.full_url)
+                answer = urllib.response.addinfourl(
+                    io.BytesIO(good),
+                    email.message_from_string(f"Location: {target}\n\n"),
+                    req.full_url,
+                    302 if req.full_url == start else 200,
+                )
+                answer.msg = "scripted"
+                return answer
+
+            http_open = https_open
+
+        start = "https://huggingface.co/f"
+        wrong = []
+        patched = (
+            mock.patch.object(urllib.request, "HTTPSHandler", Server),
+            mock.patch.object(urllib.request, "HTTPHandler", Server),
+            mock.patch.object(urllib.request, "ProxyHandler", urllib.request.BaseHandler),
+        )
+        for target in (
+            "https://us.aws.cdn.hf.co/f",  # where Hugging Face really sends large files
             "http://hf.co/f",
             "https://example.com/f",
             "https://127.0.0.1/f",
             "https://hf.co.example.com/f",
+            "https://[x/",
             "file:///etc/passwd",
         ):
-            with contextlib.suppress(BenchError):
-                fetch._Redirects().redirect_request(first, None, 302, "", {}, url)
-                followed.append(url)
+            allowed = target == "https://us.aws.cdn.hf.co/f"
+            for url in (start, target):  # through a redirect, then asked for directly
+                opened.clear()
+                dest = root / "redirected"
+                with patched[0], patched[1], patched[2], contextlib.suppress(BenchError):
+                    fetch.download(url, pin, dest)
+                if (target in opened, dest.exists()) != (allowed, allowed):
+                    wrong.append(f"{url} -> {target}")
+                dest.unlink(missing_ok=True)
         log.add(
-            "bench fetch follows no redirect away from HTTPS and the dataset hosts",
-            not followed,
-            f"followed: {followed}",
+            "bench fetch opens only HTTPS addresses of the dataset hosts, redirects included",
+            not wrong,
+            f"wrong: {wrong}",
         )
 
         canary = root / "host-secret.txt"

@@ -33,7 +33,6 @@ tasks:
       - { path: solution/solve.sh, bytes: 709, sha256: 4938ca4ad5b7dcd36b414b42a1abb10c058ecefce7462b678f9bd05c9fae1844 }
       - { path: task.toml, bytes: 927, sha256: 14db0675e04408f2133b0067e8dbddf66a1d6e7baf6b8d38bef8ecccfc4e58a8 }
       - { path: tests/test.py, bytes: 701, sha256: f533c0a64db068f582b4733c5b81f2e66b8fa52fcd3efa65752e6bd6d24780aa }
-      - { path: tests/test.sh, bytes: 639, sha256: 79600a6b863def31b4daa008297423010cd2d6243e689d67503e118e4dc53397 }
       - { path: tests/test_outputs.py, bytes: 4225, sha256: d6f510b51fafc81b4e9b5cc95535aa13491c8753e0e4171db42c45f4de460ee7 }
   - task: roadmap/pyg-2.7.0
     dataset: roadmapbench

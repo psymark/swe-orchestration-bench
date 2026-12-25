@@ -11,6 +11,7 @@ from unittest import mock
 
 from bench import cli, fetch
 from bench.errors import BenchError, FormatError
+from bench.importers import terminal_bench
 from bench.paths import REPO_ROOT
 
 FILES = {
@@ -65,6 +66,7 @@ class FetchCase(unittest.TestCase):
             mock.patch.object(fetch, "REPO_ROOT", self.root),
             mock.patch.object(fetch, "_open", self.serve),
             mock.patch.object(fetch.sandbox, "require_engine", return_value="29.0.0"),
+            mock.patch.object(fetch.sandbox, "keeps_loaded_digests", return_value=True),
             mock.patch.object(fetch.sandbox, "image_id", return_value="sha256:1"),
             mock.patch.object(fetch.sandbox, "docker", side_effect=AssertionError("docker")),
         ):
@@ -112,12 +114,12 @@ class FetchTests(FetchCase):
     def test_kept_source_files_are_not_downloaded_again_unless_they_changed(self):
         self.write(manifest())
         self.run_cli()
-        (self.root / "local/sources/tb/small/instruction.md").write_text("changed")
+        (self.root / "local/sources/tb/small/instruction.md").write_text("Write /app/bad.py.\n")
         fetch.shutil.rmtree(self.task)
         self.asked.clear()
         self.assertEqual(self.run_cli()[0], 0)
         self.assertEqual([u.rsplit("/", 1)[1] for u in self.asked], ["instruction.md"])
-        self.assertNotIn("changed", (self.task / "spec.md").read_text())
+        self.assertNotIn("bad.py", (self.task / "spec.md").read_text())
 
     def test_a_file_that_differs_from_its_pin_is_never_used(self):
         url = next(u for u in self.served if u.endswith("instruction.md"))
@@ -153,7 +155,7 @@ class FetchTests(FetchCase):
     def test_asks_before_a_large_download(self):
         self.write(manifest(image={"pull": IMAGE, "bytes": 2 * 10**9}))
         with mock.patch.object(fetch.sandbox, "image_id", return_value=None):
-            for answer in ("", "n", EOFError):
+            for answer in ("", "n", EOFError, RuntimeError("lost sys.stdin")):
                 with mock.patch("builtins.input", side_effect=[answer]):
                     code, out = self.run_cli()
                 self.assertEqual((code, self.asked), (1, []), answer)
@@ -188,7 +190,65 @@ class FetchTests(FetchCase):
         ):
             code, out = self.run_cli("--yes")
         self.assertEqual(code, 1)
+        self.assertIn("Docker has no image", out)
+
+    def test_an_engine_that_drops_digests_is_refused_before_any_download(self):
+        self.write(manifest(image={"load": pin("images/x.tar", b"x"), "provides": [IMAGE]}))
+        with (
+            mock.patch.object(fetch.sandbox, "image_id", return_value=None),
+            mock.patch.object(fetch.sandbox, "keeps_loaded_digests", return_value=False),
+        ):
+            code, out = self.run_cli("--yes")
+        self.assertEqual((code, self.asked), (2, []))
         self.assertIn("containerd image store", out)
+
+    def test_docker_never_sees_an_archive_that_differs_from_its_pin(self):
+        # setUp makes any docker call an error.
+        base = f"https://raw.githubusercontent.com/org/tb/{REV}/"
+        self.served |= {base + "t.tar.zst": b"bad", base + "images/x.tar": b"bad"}
+        packed = manifest(archive=pin("t.tar.zst", b"new"))
+        del packed["tasks"][0]["files"]
+        image = {"load": pin("images/x.tar", b"new"), "provides": [IMAGE]}
+        for doc in (packed, manifest(image=image)):
+            self.write(doc)
+            with mock.patch.object(fetch.sandbox, "image_id", return_value=None):
+                code, out = self.run_cli("--yes")
+            self.assertEqual(code, 1)
+            self.assertIn("doesn't match its pinned size and SHA-256", out)
+
+    def test_a_task_that_appears_meanwhile_is_kept(self):
+        self.write(manifest())
+
+        def convert(*args, **kw):
+            self.task.mkdir(parents=True)
+            (self.task / "mine").write_text("x")
+            return terminal_bench.convert(*args, **kw)
+
+        with mock.patch.dict(fetch.CONVERTERS, {"terminal-bench": convert}):
+            code, out = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn("added by something else meanwhile", out)
+        self.assertEqual([p.name for p in self.task.iterdir()], ["mine"])
+
+    def test_a_task_with_an_image_the_manifest_lacks_is_refused(self):
+        def convert(*args, **kw):
+            out = terminal_bench.convert(*args, **kw)
+            text = (out / "task.yaml").read_text()
+            (out / "task.yaml").write_text(text.replace('"image": "base"', f'"image": "{IMAGE}"'))
+            return out
+
+        self.write(manifest())
+        with mock.patch.dict(fetch.CONVERTERS, {"terminal-bench": convert}):
+            code, out = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn("isn't the one the manifest lists", out)
+
+    def test_ctrl_c_stops_cleanly(self):
+        self.write(manifest())
+        with mock.patch.object(fetch, "_open", side_effect=KeyboardInterrupt):
+            code, out = self.run_cli()
+        self.assertEqual((code, self.leftovers()), (130, []))
+        self.assertIn("stopped", out)
 
     def test_choosing_tasks(self):
         self.write(manifest())
